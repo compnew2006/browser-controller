@@ -7,6 +7,7 @@ import { resolveTab, execDom } from '../lib/page-exec.js';
 import { getOpenDialog, clearOpenDialog, sendAttached } from '../lib/cdp-session.js';
 import { requireSender, locateTarget, focusByClick, selectFocused, releaseShield, cursorTo, cdpClickAt, cdpKeyPress, targetAim, targetChangedError, wordTargetRefMiss, assertInputReady, inputSession, dialogSummary, inputBlockedError } from '../lib/trusted-input.js';
 import { settleWithin, TIMED_OUT, sleep } from '../lib/timing.js';
+import { printRequestLine, printRequestTracker } from '../lib/print-guard.js';
 import { reboundNote } from '../lib/ref-errors.js';
 import { targetLabel } from '../lib/target.js';
 
@@ -443,8 +444,11 @@ export async function handleFill(params, _sessionId, _agentName, signal, activit
     inputCounts: { confirmed, uncertain, required },
   });
   const notes = [...rebound].map((ref) => reboundNote(ref));
+  // The page may have asked to print: the guard kept the native dialog off the tab.
+  const printed = printRequestLine(await printRequestTracker(tabId).take());
+  const printLines = printed ? [printed] : [];
   if (failed.length) {
-    return { success: false, error: [`FILL_FAILED: ${failed.length} of ${fields.length} fields failed`, ...failed, ...notes].join('\n') };
+    return { success: false, error: [`FILL_FAILED: ${failed.length} of ${fields.length} fields failed`, ...failed, ...printLines, ...notes].join('\n') };
   }
-  return { success: true, text: [`filled ${fields.length} fields`, ...notes].join('\n'), filled: fields.length };
+  return { success: true, text: [`filled ${fields.length} fields`, ...printLines, ...notes].join('\n'), filled: fields.length };
 }

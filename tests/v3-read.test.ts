@@ -9,6 +9,8 @@ import { installFakeFrame, installFakePage, type FakeDocument, type FakeElement 
 
 type Sent = { method: string; params: Record<string, any> };
 const cdp: Sent[] = [];
+/** Every page call (with its world) and every CDP command, in order. */
+const events: string[] = [];
 const cdpState = {
   attachError: null as Error | null,
   onWheel: null as null | ((params: Record<string, any>) => void),
@@ -24,13 +26,19 @@ const cdpState = {
   },
   windows: { get: async () => ({ width: 1280, height: 900 }) },
   // The page function runs in-process against the fake page.
-  scripting: { executeScript: async (o: { func: (...a: any[]) => unknown; args?: unknown[] }) => [{ result: await o.func(...(o.args ?? [])) }] },
+  scripting: {
+    executeScript: async (o: { func: (...a: any[]) => unknown; args?: unknown[]; world?: string }) => {
+      events.push(`script:${o.world ?? 'isolated'}`);
+      return [{ result: await o.func(...(o.args ?? [])) }];
+    },
+  },
   storage: { session: { get: async () => ({}), set: async () => {} }, local: { get: async () => ({}), set: async () => {} } },
   debugger: {
     attach: async () => { if (cdpState.attachError) throw cdpState.attachError; },
     detach: async () => {},
     sendCommand: async (_t: unknown, method: string, params: Record<string, any> = {}) => {
       cdp.push({ method, params });
+      events.push(`cdp:${method}`);
       if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseWheel') cdpState.onWheel?.(params);
       if (method === 'Runtime.evaluate') {
         // A parse check is a function expression that is never called: evaluating it runs nothing.
@@ -92,10 +100,14 @@ beforeEach(async () => {
   doc.defaultView.getComputedStyle = (el: FakeElement) => styled(el) as any;
   (globalThis as any).getComputedStyle = doc.defaultView.getComputedStyle;
   cdp.length = 0;
+  events.length = 0;
   cdpState.attachError = null;
   cdpState.onWheel = null;
   cdpState.objects.clear();
   cdpState.hang = false;
+  // The print guard lives in the page's own world and is installed once per
+  // document; the fake page is a new document in every test.
+  (globalThis as any).__bcPrintGuard = undefined;
   await detachCdp(1);
 });
 
@@ -536,6 +548,28 @@ describe('scroll', () => {
     cdpState.onWheel = (p) => { el.scrollLeft += p.deltaX; };
     const res = await handleScroll({ tabId: 1, dx: 120 });
     expect(res.text).toMatch(/^x: 120 y: 0 atEnd: /);
+  });
+
+  it('a wheel that makes the page print reports the request instead of leaving a native dialog', async () => {
+    const el = feed();
+    // The page asks to print while the wheel moves: the guard records it.
+    cdpState.onWheel = (p) => { el.scrollTop += p.deltaY; (globalThis as any).print(); };
+    const res = await handleScroll({ tabId: 1, dy: 500 });
+    expect(res.success).toBe(true);
+    expect(res.text).toContain('print: requested (window.print)');
+    // The guard was in the page before the wheel went out (specs/012 A2).
+    expect(events.indexOf('script:MAIN')).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf('script:MAIN')).toBeLessThan(events.indexOf('cdp:Input.dispatchMouseEvent'));
+    // The read clears the flag, so the next gesture does not report it again.
+    expect(doc.documentElement.getAttribute('data-bc-print')).toBeNull();
+  });
+
+  it('a wheel that prints nothing is unchanged', async () => {
+    const el = feed();
+    cdpState.onWheel = (p) => { el.scrollTop += p.deltaY; };
+    const res = await handleScroll({ tabId: 1, dy: 500 });
+    expect(res.success).toBe(true);
+    expect(res.text).toBe('y: 500 atEnd: false');
   });
 
   it('nothing moved: NOT_SCROLLABLE, not success', async () => {

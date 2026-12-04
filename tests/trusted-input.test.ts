@@ -48,6 +48,7 @@ const session = await import('../extension/lib/cdp-session.js');
 const { fallbackByTab } = await import('../extension/lib/state.js');
 const { handleClick, handleType, parseKeyCombo } = await import('../extension/handlers/interaction.js');
 const { hideLockShield, showLockShield } = await import('../extension/lib/overlay.js');
+const { PRINT_FLAG_ATTR } = await import('../extension/lib/print-guard.js');
 
 const inputs = () => cdp.filter((c) => c.method.startsWith('Input.'));
 
@@ -239,7 +240,11 @@ describe('trusted input (CDP)', () => {
     pageResults.push({ success: true, x: 100, y: 40, visible: true });
     await handleClick({ tabId: 5, target: '#go' });
     expect(pageArgs[0][2]).toBeNull();
-    expect(pageArgs).toHaveLength(2); // locate, then the release of the input window
+    // locate, the print guard (specs/012 A2), the release of the input window, then the two
+    // print reads: one right after the dispatch, one after the settle (a click that prints and
+    // then navigates keeps its report).
+    expect(pageArgs).toHaveLength(5);
+    expect(pageArgs[1]).toEqual([PRINT_FLAG_ATTR]);
   });
 
   it('click: the agent cursor glides first, then the target is measured again and clicked there', async () => {

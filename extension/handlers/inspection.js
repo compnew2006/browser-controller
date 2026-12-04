@@ -15,6 +15,7 @@ import { PAGE_FALLBACK_INSTALL } from '../utils/smart-selector.js';
 import { parseTarget, targetLabel } from '../lib/target.js';
 import { refErrorMessage, reboundNote } from '../lib/ref-errors.js';
 import { dispatchAgentInput } from '../lib/overlay.js';
+import { printGuard, printRequestLine, printRequestTracker } from '../lib/print-guard.js';
 
 /** browser_snapshot: the default and the largest `maxChars`. */
 export const SNAPSHOT_MAX_CHARS = 8_000;
@@ -160,7 +161,9 @@ export async function handleScroll(params, _sessionId, _agentName, _signal, acti
   }
 
   // Checked before anything moves on the page: a wheel needs the debugger, and nothing scrolls without it.
-  const send = await requireSender(tabId);
+  // The sender is guarded: the print guard goes into the page before the wheel, so a page that
+  // prints on scroll cannot leave the tab on a native dialog.
+  const send = printGuard(tabId, await requireSender(tabId));
   const aim = await execDom(tabId, scrollAimPage, [parsed, fb, dx, dy]);
   if (aim.success !== true) return failureOf(aim);
   const before = await execDom(tabId, scrollStatePage, [dx, dy]);
@@ -181,15 +184,19 @@ export async function handleScroll(params, _sessionId, _agentName, _signal, acti
   } finally {
     await releaseShield(tabId);
   }
+  // The wheel already went out, so the print requests are read before the early return below:
+  // a request left in the page would be reported by the next gesture instead of this one.
+  const printed = printRequestLine(await printRequestTracker(tabId).take());
   if (after.x === before.x && after.y === before.y) {
     const why = before.atEnd
       ? `already at the ${edgeOf(dx, dy)} edge of ${aim.container}`
       : `nothing scrollable at ${aim.x},${aim.y} toward the ${edgeOf(dx, dy)}`;
-    return { success: false, error: `NOT_SCROLLABLE: nothing moved (${why})`, moved: false, position: { x: after.x, y: after.y } };
+    const error = `NOT_SCROLLABLE: nothing moved (${why})`;
+    return { success: false, error: printed ? `${error}\n${printed}` : error, moved: false, position: { x: after.x, y: after.y } };
   }
   return {
     success: true,
-    text: positionLine(after, dx, after.atEnd) + reboundLine(aim.rebound),
+    text: positionLine(after, dx, after.atEnd) + reboundLine(aim.rebound) + (printed ? `\n${printed}` : ''),
     moved: true,
     position: { x: after.x, y: after.y },
     atEnd: after.atEnd,

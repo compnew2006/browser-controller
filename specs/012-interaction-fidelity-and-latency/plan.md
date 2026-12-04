@@ -156,15 +156,23 @@ python3 jq-verify-claims.py
 
 - **لا حماية اليوم**: `grep -rn "printRequested\|beforeprint\|execCommand" extension/ mcp-server/src/` يُرجع **صفر** نتائج. `browser_handle_dialog` يغطي `alert`/`confirm`/`prompt` فقط.
 - **⚠️ `Page.printRequested` غير موجود**: فحص بروتوكول CDP v1.3 الكامل (53 نطاقًا، 210 حدثًا، 598 أمرًا) يُظهر **صفر** حدث يحمل «print» في اسمه. نطاق `Page` فيه 28 حدثًا، none للطباعة. الأمر الوحيد المتعلق `Page.printToPDF` وهو أمر لا حدث. `beforeprint` حدث DOM يُطلَق **بعد** بدء الطلب، فلا يُلغي الإرسال المعلّق. **لا تُبنَ الآلية على حدث CDP.** انظر [research.md](research.md) §3.3.
-- **الملفات**: `extension/lib/cdp-session.js:367-380` (مستمع `chrome.debugger.onEvent` — للرجوع إليه في التوسع) و`extension/lib/trusted-input.js:471-480` (سباق `inputSession`) **ووحدة حقن جديدة**.
+- **الملفات**: `extension/lib/cdp-session.js:367-380` (مستمع `chrome.debugger.onEvent` — للرجوع إليه في التوسع) و`extension/lib/trusted-input.js` (`inputSession`) **ووحدة حقن جديدة**.
 - **التصميم — حارس محقون**: اعترض `window.print` و`document.execCommand('print'|'printpreview'|'saveas')` في الصفحة، وسجّل الطلب، وأرجع دون فتح النافذة الأصلية — مع تمرير كل أوامر `execCommand` الأخرى إلى التنفيذ الأصلي. هذه الطريقة **مثبتة**: `jq-lib.js:10-29` في Rig القياس استخدمتها وأبقت المسح دون تعليق.
 - **المقايضة الصريحة**: الحارس يغيّر سلوك الصفحة — الطباعة تصبح طلبًا مُسجَّلًا لا نافذة أصلية. وهي المقايضة نفسها التي يقبلها `browser_handle_dialog` للنوافذ. البديل (فحص `onclick` قبل النقر) هشّ ولا يغطي المستدعين غير المباشرين.
 - **لا أثر على البصمات**: الحارس يعدّل دوالًا ولا يحقن عنصرًا في DOM، فلا يضيف تغييرات زائفة إلى بصمة `[id]` الخام (بخلاف المؤشر — §3.4).
-- **قرار للمالك**: هل يُبلَّغ عن طلب الطباعة في نتيجة الإيماءة (مثل `dialog:` اليوم) أم تُرفض الإيماءة بخطأ؟ **المقترح الإبلاغ** — أنفع للوكيل وأقل كسرًا.
+- **قرار المالك — معتمد (2026-12-04): الإبلاغ**، أي سطر في نتيجة الإيماءة مثل `dialog:` اليوم. كان البديل رفض الإيماءة بخطأ واضح؛ سُجّل أن التبديل إليه تغيير صغير (يتحوّل السطر إلى `error` في نفس الموضع).
 - **اختبار red**: نقرة على زر Print في `controlgroup/toolbar.html` تعلّق حتى المهلة. **ملاحظة على المدة**: `REPORT.md:228` يثبت 20 ثانية لـ`agent-browser` ويقول إن `browser-controller` علّق «كذلك» **بلا مدة**؛ فلا يُدَّعى 20 ثانية لـbc حتى يُقاس.
 - **اختبار green**: الإيماءة تُرجع خلال ≤ 2 ثانية، ونتيجتها تُبلّغ عن طلب الطباعة.
 - **اختبارات حافة**: مسار `alert`/`confirm`/`prompt` لم يتغيّر؛ صفحة لا تطبع لا يتأثر زمن نقرتها؛ أوامر `execCommand` الأخرى (`bold`، `undo`…) تصل الصفحة.
 - **الوكيل**: `frontend-security-coder` (plugins/frontend-mobile-security) للتغيير، `security-auditor` (plugins/comprehensive-review) للمراجعة.
+
+**سجل التنفيذ (2026-12-04)**: الوحدة الجديدة `extension/lib/print-guard.js` (`installPrintGuardInPage` + `readPrintRequestsInPage` + `printGuard` + `printRequestTracker` + `printRequestLine`)، والتوصيل في `trusted-input.js` (`inputSession` يغلّف مرسِل الإدخال بـ`printGuard`، ومُرسِل منتقي الملفات يبقى خامًا)، وسطر الإبلاغ في `interaction.js` (click وtype وdrag وhover) و`interaction-advanced.js` (fill) و`inspection.js` (scroll). **الجسر**: السمة `data-bc-print` على `<html>`، **في كل الإطارات** (`safeExecAll` في `page-exec.js`). **التوقيت**: التثبيت قبل أول إرسال، والقراءة مرّتين (بعد الإرسال وبعد التهدئة) يدمجهما المتتبّع. **الاختبارات**: `tests/print-guard.test.ts` (23 اختبارًا)؛ المجموعة الكاملة 3258 خضراء.
+
+**قاعدة تعلّمها هذا البند**: الدالة التي تُحقَن في الصفحة تُحقَن **بنصّها** (`func.toString()`)، فعالم الصفحة لا يملك أي رابط من وحدة الامتداد. أول تنفيذ ربط `PRINT_COMMANDS` (ثابت على مستوى الوحدة) داخل الدالة المحقونة، فكان كل `document.execCommand(...)` بعد التثبيت يرمي `ReferenceError` في الصفحة — عيب لا يظهر في الاختبارات التي تنادي الدالة في Node. القاعدة مطابقةً لما يقوله `pageLocate` في `trusted-input.js` («Kept self-contained: it is serialized into the page by chrome.scripting»). الاختبار الحارس الآن ينفّذ `installPrintGuardInPage.toString()` في نطاق نظيف.
+
+**تغطية أوسع بعد المراجعة المستقلة الأولى**: الإطارات (الحارس والقراءة في كل إطار — لأن الامتداد ينقر داخل إطارات same-origin)، وسطر الإبلاغ في hover وscroll، وقائمة مصادر مسموحة (الصفحة تكتب السمة بنفسها، فلا يُبلَّغ إلا ما يمكن أن يسجّله حارس)، وحدّ لعدد الطلبات المعلّقة. التفاصيل في [research.md](research.md) §3.7.
+
+**لم يُقَس بعد**: «≤ 2 ثانية» على Chrome حقيقي (SC-006)، وتكلفة الاستدعاءات الإضافية لكل إيماءة.
 
 **بوابة Phase A**: `SC-001` محقّق (`resizable` ينجح في الوضع الدلالي)، و`SC-006` محقّق (نقرة الطباعة تُرجع خلال ≤ 2 ثانية وتُبلّغ عن طلب الطباعة)، و`SC-010` محقّق (المجموعة الكاملة خضراء بلا انحدار)، ومراجعة مستقلة. **ثم دمج.**
 

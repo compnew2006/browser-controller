@@ -113,6 +113,37 @@ export async function assertResponsive(tabId) {
  * one must catch its own errors and return { __bcScriptError: message }.
  */
 export async function safeExec(tabId, func, args = [], opts = {}) {
+  const { results, startedAt } = await execScripts(tabId, func, args, opts);
+  const res = results[0]?.result;
+  // A page function that throws comes back as a bare null (no error, no
+  // rejection). Two ways it reports itself instead: an in-band
+  // { __bcScriptError } object, or the uncaught error lib/page-dom.js recorded
+  // in the isolated world. Either becomes a failure for every caller.
+  if (res && typeof res === 'object' && typeof res.__bcScriptError === 'string') throw scriptError(res.__bcScriptError);
+  if (res == null && opts.world !== 'MAIN') {
+    const thrown = await takePageError(tabId, startedAt);
+    if (thrown) throw scriptError(thrown);
+  }
+  return res;
+}
+
+/**
+ * The same call in every frame of the tab: one result per frame, in the order
+ * Chrome reports them. A frame that cannot host the script either has no
+ * result or fails the whole call, so the caller decides what to do about it.
+ * The print guard and its reader need this: the extension clicks inside
+ * same-origin frames, and each frame has its own `window.print`.
+ */
+export async function safeExecAll(tabId, func, args = [], opts = {}) {
+  const { results } = await execScripts(tabId, func, args, { ...opts, allFrames: true });
+  return results.map((entry) => entry?.result).filter((value) => value !== undefined && value !== null);
+}
+
+/**
+ * The script run itself, shared by safeExec (the top frame, one result) and
+ * safeExecAll (every frame, one result each).
+ */
+async function execScripts(tabId, func, args, opts) {
   const tab = await resolveTab(tabId);
   if (/^(chrome|chrome-extension|devtools|edge|about):/i.test(tab.url || '')) {
     throw new Error(`INVALID_ARGUMENT: Cannot access protected page (${tab.url}). Tab ${tabId} is a browser-internal page.`);
@@ -128,10 +159,9 @@ export async function safeExec(tabId, func, args = [], opts = {}) {
   // call after it waited too (benchmark: 2 × 125 s on one JSON page).
   const ms = opts.timeoutMs ?? PAGE_EXEC_TIMEOUT_MS;
   const startedAt = Date.now();
-  let res;
   try {
     const results = await withTimeout(chrome.scripting.executeScript({
-      target: { tabId },
+      target: opts.allFrames ? { tabId, allFrames: true } : { tabId },
       func,
       args: sanitized,
       ...(opts.world ? { world: opts.world } : {}),
@@ -139,7 +169,7 @@ export async function safeExec(tabId, func, args = [], opts = {}) {
       wedgedTabs.set(tabId, Date.now());
       return wedgedError(tabId, ms);
     });
-    res = results[0]?.result;
+    return { results, startedAt };
   } catch (err) {
     if (err && err.code === 'TAB_WEDGED') throw err;
     const msg = err?.message || String(err);
@@ -148,16 +178,6 @@ export async function safeExec(tabId, func, args = [], opts = {}) {
     }
     throw err;
   }
-  // A page function that throws comes back as a bare null (no error, no
-  // rejection). Two ways it reports itself instead: an in-band
-  // { __bcScriptError } object, or the uncaught error lib/page-dom.js recorded
-  // in the isolated world. Either becomes a failure for every caller.
-  if (res && typeof res === 'object' && typeof res.__bcScriptError === 'string') throw scriptError(res.__bcScriptError);
-  if (res == null && opts.world !== 'MAIN') {
-    const thrown = await takePageError(tabId, startedAt);
-    if (thrown) throw scriptError(thrown);
-  }
-  return res;
 }
 
 function scriptError(message) {

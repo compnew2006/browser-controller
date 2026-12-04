@@ -15,6 +15,7 @@ import { sleep } from '../lib/timing.js';
 import { reboundNote } from '../lib/ref-errors.js';
 import { clearSelection, withFrames, interceptDrags } from '../lib/drag-input.js';
 import { watchMainFrame, untilResponse, downloadLine } from '../lib/main-frame.js';
+import { printRequestLine, printRequestNote, printRequestTracker } from '../lib/print-guard.js';
 
 const BUTTONS = new Set(['left', 'right', 'middle']);
 /** Modifier names a click or a drag takes ("Control" and "ctrl" both work) and their CDP names. */
@@ -161,7 +162,9 @@ async function hoverTo(tabId, input, target) {
   const settled = input.blocked ? await settle(tabId, urlBefore) : null;
   const { x, y } = pointOf(loc);
   if (after.moveSeen === false) return { success: false, error: inputBlockedError(`the mouse move to ${x},${y} on ${targetLabel(target)}`), at: { x, y } };
-  return inputResult([`hovered ${targetLabel(target)}`, ...outsideLines(loc)], settled, { input: 'cdp', at: { x, y } }, reboundNotes(loc, [target]));
+  // The page may have asked to print while the pointer moved over it.
+  const printed = printRequestLine(await printRequestTracker(tabId).take());
+  return inputResult([`hovered ${targetLabel(target)}`, ...outsideLines(loc), ...(printed ? [printed] : [])], settled, { input: 'cdp', at: { x, y } }, reboundNotes(loc, [target]));
 }
 
 /**
@@ -200,6 +203,7 @@ async function dragBetween(tabId, input, from, to) {
   }
   const { a, b } = points;
   const urlBefore = await tabUrl(tabId);
+  const prints = printRequestTracker(tabId);
   await clearSelection(tabId);
   let at = a;
   let pressed = false;
@@ -245,8 +249,12 @@ async function dragBetween(tabId, input, from, to) {
     await drag.stop();
     if (!input.blocked) await releaseShield(tabId);
   }
+  // The print the drag caused is read before the settle: a drag that prints and
+  // then navigates would lose the request in the new document.
+  await prints.take();
   const settled = await settle(tabId, urlBefore);
-  const lines = [`dragged ${targetLabel(from)} → ${targetLabel(to)}`, ...(html5 ? ['html5: the page started a drag; dragenter, dragover and drop were sent'] : [])];
+  const printed = printRequestLine(await prints.take());
+  const lines = [`dragged ${targetLabel(from)} → ${targetLabel(to)}`, ...(html5 ? ['html5: the page started a drag; dragenter, dragover and drop were sent'] : []), ...(printed ? [printed] : [])];
   return inputResult(lines, settled, { input: 'cdp', from: pointOf(a), to: pointOf(b), ...(html5 ? { html5: true } : {}) }, rebound);
 }
 
@@ -287,6 +295,7 @@ export async function handleClick(params, _sessionId, _agentName, signal, activi
     let after = {};
     // A link whose response is a file is a download, not a navigation: the response says which.
     const main = watchMainFrame(tabId, () => {});
+    const prints = printRequestTracker(tabId);
     let settled;
     try {
       try {
@@ -294,6 +303,9 @@ export async function handleClick(params, _sessionId, _agentName, signal, activi
       } finally {
         if (!input.blocked) after = await releaseShield(tabId);
       }
+      // The print the click caused is read before the settle: a click that prints
+      // and then navigates would lose the request in the new document.
+      await prints.take();
       settled = await measure('settle_ms', async () => {
         let state = await settle(tabId, urlBefore);
         if (!state.navigated && !state.dialog && main.facts.started) {
@@ -308,14 +320,17 @@ export async function handleClick(params, _sessionId, _agentName, signal, activi
       main.stop();
     }
     const downloaded = main.facts.download ? [downloadLine(main.facts)] : [];
+    // The page may have asked to print: the guard kept the native dialog off the tab, and the
+    // request is read after the settle so a print scheduled a moment later is in the answer too.
+    const printed = printRequestLine(await prints.take());
     // The target moved between its measurement and the press: the click went to something else.
-    if (after.missed) return withTimings({ success: false, error: missedError(target, loc, after.missed, settled), at: pointOf(loc) });
+    if (after.missed) return withTimings({ success: false, error: `${missedError(target, loc, after.missed, settled)}${printRequestNote(printed)}`, at: pointOf(loc) });
     // The page got no part of the click: something outside it took the input.
     if (after.pressSeen === false && !settled.navigated) {
       const { x, y } = pointOf(loc);
-      return withTimings({ success: false, error: inputBlockedError(`the click at ${x},${y} on ${targetLabel(target)}`), at: { x, y } });
+      return withTimings({ success: false, error: `${inputBlockedError(`the click at ${x},${y} on ${targetLabel(target)}`)}${printRequestNote(printed)}`, at: { x, y } });
     }
-    return withTimings(inputResult([`clicked ${targetLabel(target)}${loc.onLabel ? ' via label' : ''}`, ...outsideLines(loc), ...downloaded], settled, {
+    return withTimings(inputResult([`clicked ${targetLabel(target)}${loc.onLabel ? ' via label' : ''}`, ...outsideLines(loc), ...downloaded, ...(printed ? [printed] : [])], settled, {
       input: 'cdp', at: pointOf(loc), ...(main.facts.download ? { download: { url: main.facts.url, filename: main.facts.filename } } : {}),
     }, reboundNotes(loc, [target])));
   } finally {
@@ -374,29 +389,37 @@ export async function handleType(params, _sessionId, _agentName, signal, activit
     } finally {
       if (!input.blocked) after = await releaseShield(tabId, typed != null ? String(text) : null);
     }
+    // The print the typing caused is read before the settle: an Enter that prints
+    // and then submits would lose the request in the new document.
+    const prints = printRequestTracker(tabId);
+    await prints.take();
     const settled = combos || submit || input.blocked ? await settle(tabId, urlBefore) : null;
 
     const value = after?.value ?? null;
     const shown = (v) => (after?.secret && (after?.hasValue || v) ? '••••' : v);
     // An empty secret field holds nothing to mask, so it reads "" (as browser_fill shows kept "").
     const outputValue = after?.secret ? (after?.hasValue ? '••••' : '') : value;
+    // Read before the failure checks below: the read consumes the request, so a
+    // failure that dropped it would lose the fact for good.
+    const printed = printRequestLine(await prints.take());
     // The page got none of the input: a dialog of Chrome's own covers the tab.
     if (loc.clicked && after.pressSeen === false) {
       const { x, y } = pointOf(loc);
-      return { success: false, error: inputBlockedError(`the click that focuses ${targetLabel(target)} at ${x},${y}`) };
+      return { success: false, error: `${inputBlockedError(`the click that focuses ${targetLabel(target)} at ${x},${y}`)}${printRequestNote(printed)}` };
     }
     if ((combos || submit) && after.keysSeen === false && !settled?.navigated) {
-      return { success: false, error: inputBlockedError(`the keys (${[key, submit ? 'Enter' : null].filter(Boolean).join(' ')})`) };
+      return { success: false, error: `${inputBlockedError(`the keys (${[key, submit ? 'Enter' : null].filter(Boolean).join(' ')})`)}${printRequestNote(printed)}` };
     }
     // Text that left the field as it was went nowhere. Keys after it may change the value
     // themselves (Enter in a chat box clears it), so only text alone is judged.
     if (typed != null && !combos && !submit && after.changed === false && !after.holdsTyped) {
       const full = after.full ? `; the field is full: maxlength ${after.full}` : '';
-      return { success: false, error: `VALUE_NOT_SET: typed ${typed} chars into ${where}, but its value did not change (kept "${shown(value ?? '')}"${full})` };
+      return { success: false, error: `VALUE_NOT_SET: typed ${typed} chars into ${where}, but its value did not change (kept "${shown(value ?? '')}"${full})${printRequestNote(printed)}` };
     }
     if (outputValue != null) lines.push(after.secret && after.hasValue ? 'value: ••••' : 'value: "' + outputValue + '"');
     // The focusing click went to something else (the field moved): the input followed the focus.
     if (after?.missed) lines.push(`warning: the click that focuses ${targetLabel(target)} landed on ${after.missed}; the input went where the focus is`);
+    if (printed) lines.push(printed);
     return inputResult(lines, settled, {
       input: 'cdp',
       ...(typed != null ? { typed } : {}),

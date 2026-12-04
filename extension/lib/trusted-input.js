@@ -17,6 +17,7 @@ import { parseTarget } from './target.js';
 import { refErrorMessage } from './ref-errors.js';
 import { sleep } from './timing.js';
 import { releaseShield, inputBlockedError } from './input-outcome.js';
+import { printGuard } from './print-guard.js';
 
 export { modifierBits, keyDefinition, cdpKeyPress } from './keys.js';
 export { releaseShield, inputBlockedError };
@@ -462,13 +463,12 @@ export function assertInputReady(tabId, signal) {
  *    `blocked` holds the dialog.
  *  - A renderer that never acks at all: after INPUT_BUDGET_MS the tab is marked wedged
  *    (wedgedTabs, as safeExec does) and the call fails with the wedged-tab text.
- * A cancelled call (`signal`, the bridge timed it out) starts no new dispatch; a release
- * still goes out, so no button or key is left down. `send(method, params)` resolves true
- * when the dispatch was sent and false when a dialog already blocks the page. A file chooser
- * the input opens is intercepted, not shown (holdFileChooser). close() ends the dialog watch
- * and the interception hold: call it when the input is over.
+ * A cancelled call (`signal`, the bridge timed it out) starts no new dispatch; a release still
+ * goes out, so no button or key is left down. `send(method, params)` resolves true when the
+ * dispatch was sent and false when a dialog already blocks the page. A file chooser the input
+ * opens is intercepted, not shown (holdFileChooser); close() ends the watch and the hold.
  */
-export function inputSession(tabId, send, signal, activityRecorder) {
+export function inputSession(tabId, cdpSend, signal, activityRecorder) {
   assertInputReady(tabId, signal);
   let blocked = null;
   let wake;
@@ -478,10 +478,11 @@ export function inputSession(tabId, send, signal, activityRecorder) {
     blocked = getOpenDialog(tabId) ?? { type: 'dialog', message: '' };
     wake();
   });
-  const chooser = holdFileChooser(tabId, send);
+  const chooser = holdFileChooser(tabId, cdpSend); // the bare sender: its switch-on must not wait for the guard
+  const send = printGuard(tabId, cdpSend); // the print guard goes into the page before the first dispatch
   return {
     get blocked() { return blocked; },
-    /** The bare sender, for calls that are not input dispatches (file upload, the value probe). */
+    /** The sender as it is (guarded, like the dispatches), for calls that are not input dispatches (file upload, the screencast, the drag interception). */
     raw: send,
     async send(method, params = {}) {
       if (blocked) return false;
