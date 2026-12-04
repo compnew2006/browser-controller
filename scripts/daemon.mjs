@@ -48,7 +48,16 @@ async function daemonStatus(info, timeoutMs = 1500) {
     return null;
   }
 }
-/** Does a Browser Controller daemon answer on the IPC socket? (Any protocol frame back proves it.) */
+/**
+ * Does a Browser Controller daemon answer on the IPC socket? (Any protocol
+ * frame back proves it.)
+ *
+ * The frame must be one the daemon ANSWERS: it destroys a connection that
+ * sends a frame its validation rejects, without replying, so the made-up
+ * 'probe' kind made a live daemon look dead. 'pong' is a valid client frame
+ * and the daemon answers any valid first frame that is not 'hello' with
+ * {kind:"denied", reason:"first frame must be hello"}.
+ */
 function ipcAnswers(socketPath, timeoutMs = 1500) {
   if (!socketPath) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -58,8 +67,7 @@ function ipcAnswers(socketPath, timeoutMs = 1500) {
     const t = setTimeout(() => finish(false), timeoutMs);
     let buf = '';
     sock.setEncoding('utf8');
-    // Not a hello: the daemon answers {kind:"denied", reason:"first frame must be hello"}.
-    sock.on('connect', () => sock.write(JSON.stringify({ kind: 'probe' }) + '\n'));
+    sock.on('connect', () => sock.write(JSON.stringify({ kind: 'pong' }) + '\n'));
     sock.on('data', (c) => {
       buf += c;
       const line = buf.split('\n')[0];

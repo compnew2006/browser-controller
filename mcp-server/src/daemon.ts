@@ -43,6 +43,14 @@ import {
   type IpcDaemonMessage,
 } from './daemon-config.js';
 import {
+  claimIpcSocketPath,
+  createOwnership,
+  markSocketOwned,
+  releaseOwnedInfo,
+  releaseOwnedSocket,
+  publishDaemonInfo,
+} from './daemon-ownership.js';
+import {
   DAEMON_INSTANCE_ID,
   OLDER_CLIENT_IPC_REASON,
   buildIpcWelcome,
@@ -128,6 +136,8 @@ class Daemon {
   private startedAt = Date.now();
   /** Heartbeat timer — evicts half-open IPC sockets (see startHeartbeat). */
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  /** What shared state this daemon owns — see daemon-ownership.ts. */
+  private ownership = createOwnership();
 
   private async initialize(): Promise<void> {
     this.token = loadOrCreateToken().token;
@@ -174,11 +184,12 @@ class Daemon {
       this.bridge.registerHttpHandler((req, url) => this.handleHttp(req, url));
 
       // 2) IPC server for thin MCP clients.
+      // Claim the socket path first: a socket a live daemon is serving must not
+      // be taken over, and a leftover from a crashed daemon must be replaced.
+      await claimIpcSocketPath(IPC_SOCKET_PATH);
       this.ipcServer = this.createIpcServer();
       this.heartbeatTimer = this.startHeartbeat();
-      this.writeDaemonInfo();
 
-      log.info(`listening. WS=${DEFAULT_WS_HOST}:${DEFAULT_WS_PORT} IPC=${IPC_SOCKET_PATH}`);
       log.info(`auth token at ${TOKEN_FILE}`);
       log.info(`enrollment secret stored at ${ENROLLMENT_FILE}`);
 
@@ -198,14 +209,22 @@ class Daemon {
   private createIpcServer(): net.Server {
     const server = net.createServer((socket) => this.handleNewClient(socket));
 
-    // Re-bind: remove any stale socket file first (daemon previously killed).
-    if (process.platform !== 'win32') {
+    // The socket path was claimed in start() (a live daemon's socket is never
+    // taken over). This daemon owns the path from the moment it binds it — and
+    // it publishes its metadata only then: a daemon that fails to bind must
+    // not replace a live daemon's daemon.json.
+    server.on('listening', () => {
+      markSocketOwned(IPC_SOCKET_PATH, this.ownership);
       try {
-        fs.unlinkSync(IPC_SOCKET_PATH);
-      } catch {
-        // nonexistent is fine
+        this.writeDaemonInfo();
+      } catch (err) {
+        log.error('Fatal: could not publish daemon.json —', err);
+        this.stop();
+        process.exit(1);
       }
-    }
+      // Logged only now: the IPC socket is bound and the metadata published.
+      log.info(`listening. WS=${DEFAULT_WS_HOST}:${DEFAULT_WS_PORT} IPC=${IPC_SOCKET_PATH}`);
+    });
 
     server.listen(IPC_SOCKET_PATH);
     server.on('error', (err: NodeJS.ErrnoException) => {
@@ -531,21 +550,9 @@ class Daemon {
   }
 
   private writeDaemonInfo(): void {
-    const info = {
-      pid: process.pid,
-      socket: IPC_SOCKET_PATH,
-      port: DEFAULT_WS_PORT,
-      host: DEFAULT_WS_HOST,
-      startedAt: this.startedAt,
-      version: APP_VERSION,
-    };
-    // Write-then-rename so a concurrent thin client never reads a partially
-    // written daemon.json: JSON.parse of a truncated file throws, the client's
-    // daemonLooksAlive() swallows it, returns false, and it spawns a COMPETING
-    // daemon — the exact kill-loop this file tries to prevent.
-    const tmp = `${DAEMON_INFO_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(info, null, 2));
-    fs.renameSync(tmp, DAEMON_INFO_FILE);
+    publishDaemonInfo(DAEMON_INFO_FILE, IPC_SOCKET_PATH, this.ownership, {
+      port: DEFAULT_WS_PORT, host: DEFAULT_WS_HOST, startedAt: this.startedAt, version: APP_VERSION,
+    });
   }
 
   /** @internal exposed for tests: number of connected MCP clients. */
@@ -556,6 +563,12 @@ class Daemon {
   stop(): void {
     this.vaultService?.lockAll();
     this.bridge?.stop();
+    // Shared state is removed only when this daemon owns it: a daemon that
+    // lost the start race must not delete a live daemon's socket or info file.
+    // The socket goes before the server closes, because Node removes the path
+    // itself on close — without an ownership check.
+    releaseOwnedSocket(IPC_SOCKET_PATH, this.ownership);
+    releaseOwnedInfo(DAEMON_INFO_FILE, this.ownership);
     this.ipcServer?.close();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -563,12 +576,6 @@ class Daemon {
     }
     this.clients.forEach((c) => c.socket.destroy());
     this.clients.clear();
-    try {
-      fs.unlinkSync(IPC_SOCKET_PATH);
-    } catch {}
-    try {
-      fs.unlinkSync(DAEMON_INFO_FILE);
-    } catch {}
     releaseDaemonLock();
   }
 }
