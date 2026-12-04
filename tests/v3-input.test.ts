@@ -194,7 +194,11 @@ describe('browser_click', () => {
     const types = inputs().map((c) => c.params.type);
     const press = types.indexOf('mousePressed');
     const release = types.indexOf('mouseReleased');
-    expect(types.slice(press + 1, release).filter((t) => t === 'mouseMoved')).toHaveLength(10);
+    // Eleven moves between the press and the release: the one that starts the
+    // gesture inside the pressed element (specs/012 A1: a widget reads its
+    // direction from the element the pointer is on, so the gesture must start
+    // there), then the ten steps to the drop point.
+    expect(types.slice(press + 1, release).filter((t) => t === 'mouseMoved')).toHaveLength(11);
     expect(cdp.filter((c) => c.params.type === 'mouseReleased')[0].params).toMatchObject({ x: 250, y: 220 });
   });
 
@@ -273,7 +277,7 @@ describe('browser_click', () => {
     expect(res.text).toMatch(/^dragged #src → #dst\nhtml5: /);
     const steps = cdp.filter((c) => c.method === 'Input.dispatchMouseEvent' || c.method === 'Input.dispatchDragEvent')
       .map((c) => (c.method === 'Input.dispatchDragEvent' ? `drag:${c.params.type}` : c.params.type));
-    expect(steps.filter((t) => t === 'mouseMoved')).toHaveLength(2); // to the press point, and the first step
+    expect(steps.filter((t) => t === 'mouseMoved')).toHaveLength(3); // to the press point, the one inside it, the first step
     expect(steps.slice(steps.indexOf('drag:dragEnter'))).toEqual(['drag:dragEnter', ...Array(9).fill('drag:dragOver'), 'drag:drop']);
     expect(steps).not.toContain('mouseReleased');
     const drop = cdp.find((c) => c.method === 'Input.dispatchDragEvent' && c.params.type === 'drop')!;

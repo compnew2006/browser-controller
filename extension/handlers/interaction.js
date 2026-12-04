@@ -10,10 +10,11 @@
 import { resolveTab } from '../lib/page-exec.js';
 import { getOpenDialog } from '../lib/cdp-session.js';
 import { parseTarget, targetLabel } from '../lib/target.js';
-import { requireSender, locateTarget, locatePointer, expectedFingerprint, focusByClick, measureTarget, selectFocused, releaseShield, cdpClickAt, cdpKeyPress, keyDefinition, modifierBits, cursorTo, assertInputReady, inputSession, dialogSummary, inputBlockedError } from '../lib/trusted-input.js';
+import { requireSender, locateTarget, locatePointer, expectedFingerprint, focusByClick, selectFocused, releaseShield, cdpClickAt, cdpKeyPress, keyDefinition, modifierBits, cursorTo, assertInputReady, inputSession, dialogSummary, inputBlockedError } from '../lib/trusted-input.js';
 import { sleep } from '../lib/timing.js';
 import { reboundNote } from '../lib/ref-errors.js';
 import { clearSelection, withFrames, interceptDrags } from '../lib/drag-input.js';
+import { measureTarget } from '../lib/drag-axis.js';
 import { watchMainFrame, untilResponse, downloadLine } from '../lib/main-frame.js';
 import { printRequestLine, printRequestNote, printRequestTracker } from '../lib/print-guard.js';
 
@@ -202,6 +203,15 @@ async function dragBetween(tabId, input, from, to) {
     return { success: false, error: 'TARGET_OFFSCREEN: the drag source and drop target cannot be in the viewport together; move one closer or drag in steps.' };
   }
   const { a, b } = points;
+  // Where the gesture may start: a pixel from the press point, inside the
+  // pressed element. A widget that reads its direction from the element under
+  // the pointer starts on the first move that leaves it, and the first step of
+  // a drag usually does (a handle is smaller than a tenth of the drag). One
+  // move inside the pressed element starts the gesture there, so the widget
+  // reads the direction of the element it was pressed on. An element too small
+  // to hold such a point has none: the gesture starts on the first step, as
+  // it did before.
+  const inside = a.inside;
   const urlBefore = await tabUrl(tabId);
   const prints = printRequestTracker(tabId);
   await clearSelection(tabId);
@@ -216,6 +226,11 @@ async function dragBetween(tabId, input, from, to) {
     await withFrames(tabId, input.raw, async () => {
       await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y });
       pressed = await input.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', clickCount: 1 });
+      // The first move of the gesture stays on the pressed element.
+      if (inside && !input.blocked) {
+        at = inside;
+        await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y, button: 'left' });
+      }
       // The agent cursor (when shown) carries the drag: moves are paced over its glide.
       const glideMs = input.blocked ? 0 : await cursorTo(tabId, b.x, b.y, 'up');
       const t0 = Date.now();

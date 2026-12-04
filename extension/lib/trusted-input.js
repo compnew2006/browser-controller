@@ -537,26 +537,6 @@ export async function focusByClick(tabId, input, target, { edit = false, expect 
   return { ...loc, clicked: true };
 }
 
-/** Page-side: where a target is now. No scroll, no focus, no actionability check. */
-function pageMeasure(t, fb) {
-  const D = globalThis.__bcDom;
-  if (!D || !D.resolveTarget) return { __needDom: true };
-  const r = D.resolveTarget(t, fb);
-  if (r.error) return { error: r.error };
-  const p = r.point ? { x: r.point.x, y: r.point.y } : D.centerOf(r.el);
-  return { x: p.x, y: p.y, inView: p.x >= 0 && p.y >= 0 && p.x <= window.innerWidth && p.y <= window.innerHeight };
-}
-
-/**
- * Where a target's centre is right now, as measured by the page, and whether that
- * point is inside the viewport. Measures only: use it after the last scroll.
- */
-export async function measureTarget(tabId, target) {
-  const { parsed, fb } = targetAim(tabId, target);
-  const m = await execDom(tabId, pageMeasure, [parsed, fb]);
-  return wordTargetRefMiss(tabId, parsed, m);
-}
-
 /** Page-side: select everything in the field that has focus (a DOM selection, no key events). */
 function pageSelectFocused() {
   let a = document.activeElement;
