@@ -208,6 +208,10 @@ export function withExpectedFingerprints(params: Record<string, unknown>, outcom
 
 export const actionOptionsShape = {
   observe: z.enum(['diff']).optional(),
+  // Short on purpose: this shape is published in three tools of tools/list,
+  // and the budget there is a hard contract (see docs/audit/09, F8-8:
+  // trim, not raise).
+  settle: z.enum(['fast', 'full', 'none']).optional().describe('Settle: fast/full/none'),
   expect: z.object({
     urlIncludes: z.string().optional(),
     textIncludes: z.string().optional(),

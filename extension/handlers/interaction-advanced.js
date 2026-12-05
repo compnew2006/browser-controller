@@ -7,8 +7,10 @@ import { resolveTab, execDom } from '../lib/page-exec.js';
 import { getOpenDialog, clearOpenDialog, sendAttached } from '../lib/cdp-session.js';
 import { requireSender, locateTarget, focusByClick, selectFocused, releaseShield, cursorTo, cdpClickAt, cdpKeyPress, targetAim, targetChangedError, wordTargetRefMiss, assertInputReady, inputSession, dialogSummary, inputBlockedError } from '../lib/trusted-input.js';
 import { settleWithin, TIMED_OUT, sleep } from '../lib/timing.js';
+import { watchMainFrame } from '../lib/main-frame.js';
 import { printRequestLine, printRequestTracker } from '../lib/print-guard.js';
 import { reboundNote } from '../lib/ref-errors.js';
+import { settle, settleMode, tabUrl } from './interaction.js';
 import { targetLabel } from '../lib/target.js';
 
 /** One answer to a dialog. A page that never accepts it returns TIMEOUT instead of holding the tab. */
@@ -396,59 +398,70 @@ export async function handleFill(params, _sessionId, _agentName, signal, activit
   await refuseMissingFiles(tabId, fields);
   const expected = await checkFieldFingerprints(tabId, fields, params.expectFingerprints);
   const input = inputSession(tabId, await requireSender(tabId), signal);
+  const urlBefore = await tabUrl(tabId);
+  // The focus click may navigate: the main frame is watched from before the fill,
+  // so a navigation the fill started is seen even when the tab shows it later.
+  const main = watchMainFrame(tabId);
   const failed = [];
   const rebound = new Set();
   let stopped = null;
   let confirmed = 0;
   let uncertain = 0;
   try {
-    for (const [index, field] of fields.entries()) {
-      const target = targetLabel(field?.target ?? '(no target)');
-      if (stopped) { failed.push(`${target}: ${stopped}`); continue; }
-      if (input.blocked) {
-        stopped = 'DIALOG_OPEN: not filled, a dialog is open';
-        failed.push(`${target}: ${stopped}`);
-        continue;
+    try {
+      for (const [index, field] of fields.entries()) {
+        const target = targetLabel(field?.target ?? '(no target)');
+        if (stopped) { failed.push(`${target}: ${stopped}`); continue; }
+        if (input.blocked) {
+          stopped = 'DIALOG_OPEN: not filled, a dialog is open';
+          failed.push(`${target}: ${stopped}`);
+          continue;
+        }
+        const fieldActivity = {
+          noteDispatch(status) {
+            if (status === 'sent') confirmed++;
+            else if (status === 'unknown') uncertain++;
+          },
+        };
+        let error = null;
+        try {
+          error = await fillField(tabId, input, field ?? {}, rebound, expected?.[index] ?? null, fieldActivity);
+        } catch (err) {
+          error = String(err?.message || err);
+          // A wedged tab or a cancelled call: the rest of the call is not attempted.
+          if (err?.code === 'TAB_WEDGED' || signal?.aborted) stopped = 'TIMEOUT: not attempted, the call stopped first';
+        }
+        if (input.blocked) {
+          const dialog = getOpenDialog(tabId) ?? { type: 'dialog', message: '' };
+          error = `DIALOG_OPEN: ${dialogSummary(dialog)} opened while filling; answer it with browser_handle_dialog, then fill the rest`;
+        }
+        if (error) failed.push(`${target}: ${error}`);
       }
-      const fieldActivity = {
-        noteDispatch(status) {
-          if (status === 'sent') confirmed++;
-          else if (status === 'unknown') uncertain++;
-        },
-      };
-      let error = null;
-      try {
-        error = await fillField(tabId, input, field ?? {}, rebound, expected?.[index] ?? null, fieldActivity);
-      } catch (err) {
-        error = String(err?.message || err);
-        // A wedged tab or a cancelled call: the rest of the call is not attempted.
-        if (err?.code === 'TAB_WEDGED' || signal?.aborted) stopped = 'TIMEOUT: not attempted, the call stopped first';
-      }
-      if (input.blocked) {
-        const dialog = getOpenDialog(tabId) ?? { type: 'dialog', message: '' };
-        error = `DIALOG_OPEN: ${dialogSummary(dialog)} opened while filling; answer it with browser_handle_dialog, then fill the rest`;
-      }
-      if (error) failed.push(`${target}: ${error}`);
+    } finally {
+      if (!input.blocked) await releaseShield(tabId);
+      input.close();
     }
+    const required = fields.length;
+    const dispatchStatus = uncertain > 0 ? 'unknown'
+      : confirmed === required ? 'sent'
+        : confirmed > 0 ? 'partially_sent'
+          : 'not_sent';
+    activityRecorder?.setSummary?.({
+      dispatchStatus,
+      inputCounts: { confirmed, uncertain, required },
+    });
+    const notes = [...rebound].map((ref) => reboundNote(ref));
+    // The page may have asked to print: the guard kept the native dialog off the tab.
+    const printed = printRequestLine(await printRequestTracker(tabId).take());
+    const printLines = printed ? [printed] : [];
+    // The focus click may have navigated: the settle reports it, like the other actions.
+    const settled = await settle(tabId, urlBefore, null, settleMode(params), () => main.facts.started);
+    const settledLines = settled.navigated ? [`navigated: ${settled.navigated}`] : [];
+    if (failed.length) {
+      return { success: false, error: [`FILL_FAILED: ${failed.length} of ${fields.length} fields failed`, ...failed, ...settledLines, ...printLines, ...notes].join('\n') };
+    }
+    return { success: true, text: [`filled ${fields.length} fields`, ...settledLines, ...printLines, ...notes].join('\n'), filled: fields.length, ...(settled.navigated ? { navigated: settled.navigated } : {}) };
   } finally {
-    if (!input.blocked) await releaseShield(tabId);
-    input.close();
+    main.stop();
   }
-  const required = fields.length;
-  const dispatchStatus = uncertain > 0 ? 'unknown'
-    : confirmed === required ? 'sent'
-      : confirmed > 0 ? 'partially_sent'
-        : 'not_sent';
-  activityRecorder?.setSummary?.({
-    dispatchStatus,
-    inputCounts: { confirmed, uncertain, required },
-  });
-  const notes = [...rebound].map((ref) => reboundNote(ref));
-  // The page may have asked to print: the guard kept the native dialog off the tab.
-  const printed = printRequestLine(await printRequestTracker(tabId).take());
-  const printLines = printed ? [printed] : [];
-  if (failed.length) {
-    return { success: false, error: [`FILL_FAILED: ${failed.length} of ${fields.length} fields failed`, ...failed, ...printLines, ...notes].join('\n') };
-  }
-  return { success: true, text: [`filled ${fields.length} fields`, ...printLines, ...notes].join('\n'), filled: fields.length };
 }

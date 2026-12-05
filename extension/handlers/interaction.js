@@ -25,6 +25,10 @@ const MODIFIER_NAMES = { Alt: 'alt', Control: 'ctrl', Meta: 'meta', Shift: 'shif
 const DRAG_STEPS = 10;
 /** How long an input may take to show a navigation or a dialog; the result reports what it did. */
 const SETTLE_MS = 300;
+/** A fast settle waits this long for a navigation to start before it gives up on it. */
+const SETTLE_GRACE_MS = 30;
+/** How often the settle looks at the tab. */
+const SETTLE_POLL_MS = 10;
 
 /** Modifier bits for a list of names. */
 function modifiersOf(names = []) {
@@ -75,7 +79,7 @@ function keyCombosOf(key) {
 }
 
 /** The tab's URL, or null when the tab is gone. */
-async function tabUrl(tabId) {
+export async function tabUrl(tabId) {
   try { return (await chrome.tabs.get(tabId)).url ?? null; } catch { return null; }
 }
 
@@ -83,17 +87,45 @@ async function tabUrl(tabId) {
  * What an input did within SETTLE_MS: a top-level navigation, or a JS dialog that
  * was not open before the input. Returns as soon as either shows; the input has
  * already returned, so nothing here waits for the page to load.
+ *
+ * The mode decides how long it waits:
+ *   - 'fast' (the default): it waits SETTLE_GRACE_MS for a navigation to start
+ *     (navigationStarted reports one) and returns as soon as that grace window
+ *     passes without one. A navigation that starts later is not reported;
+ *     'full' is the way to wait for it. The window is measured from the start
+ *     of the settle, not from the last change of the page.
+ *   - 'full': the whole SETTLE_MS window, as before.
+ *   - 'none': no wait at all — not even for a navigation the caller already
+ *     knows about (the caller must not wait for one either).
+ *
+ * `navigationStarted` reports whether the main frame sent its request: the
+ * caller watches the main frame itself, so a navigation that started inside the
+ * grace window is waited for instead of being lost.
  */
-async function settle(tabId, urlBefore, dialogBefore = null) {
-  const deadline = Date.now() + SETTLE_MS;
+export async function settle(tabId, urlBefore, dialogBefore = null, mode = 'fast', navigationStarted = null) {
+  if (mode === 'none') return { navigated: null, dialog: null };
+  const started = Date.now();
+  const deadline = started + SETTLE_MS;
   for (;;) {
     const dialog = getOpenDialog(tabId);
     const url = await tabUrl(tabId);
     const navigated = url && url !== urlBefore ? url : null;
     const fresh = dialog && !(dialogBefore && dialogBefore.type === dialog.type && dialogBefore.message === dialog.message) ? dialog : null;
-    if (navigated || fresh || Date.now() >= deadline) return { navigated, dialog: fresh };
-    await sleep(25);
+    if (navigated || fresh) return { navigated, dialog: fresh };
+    const now = Date.now();
+    if (now >= deadline) return { navigated, dialog: fresh };
+    // The grace window in which a navigation would have started has passed.
+    if (mode === 'fast' && !navigationStarted?.() && now - started >= SETTLE_GRACE_MS) {
+      return { navigated, dialog: fresh };
+    }
+    await sleep(SETTLE_POLL_MS);
   }
+}
+
+/** The settle a call asked for: 'fast' (the default), 'full' or 'none'. */
+export function settleMode(params) {
+  const mode = params?.settle;
+  return mode === 'full' || mode === 'none' ? mode : 'fast';
 }
 
 /**
@@ -145,27 +177,34 @@ async function refused(tabId, loc) {
  * (a background tab otherwise holds it until its next frame), and a move the page never got
  * is INPUT_BLOCKED.
  */
-async function hoverTo(tabId, input, target) {
+async function hoverTo(tabId, input, target, mode = 'fast') {
   const urlBefore = await tabUrl(tabId);
-  const loc = await locatePointer(tabId, { target, check: 'hover' }, 'move');
-  if (!loc.success) return refused(tabId, loc);
-  const isPoint = parseTarget(target).kind === 'point';
-  if (loc.visible === false && !isPoint) {
-    await releaseShield(tabId);
-    return { success: false, error: `ELEMENT_HIDDEN: ${targetLabel(target)} has no size on the page, so there is nothing to hover` };
-  }
-  let after = {};
+  // The main frame is watched from before the move and until the settle is over:
+  // a navigation the move started is seen, and no exit path leaves a listener behind.
+  const main = watchMainFrame(tabId);
   try {
-    await withFrames(tabId, input.raw, () => input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: loc.x, y: loc.y }));
+    const loc = await locatePointer(tabId, { target, check: 'hover' }, 'move');
+    if (!loc.success) return refused(tabId, loc);
+    const isPoint = parseTarget(target).kind === 'point';
+    if (loc.visible === false && !isPoint) {
+      await releaseShield(tabId);
+      return { success: false, error: `ELEMENT_HIDDEN: ${targetLabel(target)} has no size on the page, so there is nothing to hover` };
+    }
+    let after = {};
+    try {
+      await withFrames(tabId, input.raw, () => input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: loc.x, y: loc.y }));
+    } finally {
+      if (!input.blocked) after = await releaseShield(tabId);
+    }
+    const settled = input.blocked ? await settle(tabId, urlBefore, null, mode, () => main.facts.started) : null;
+    const { x, y } = pointOf(loc);
+    if (after.moveSeen === false) return { success: false, error: inputBlockedError(`the mouse move to ${x},${y} on ${targetLabel(target)}`), at: { x, y } };
+    // The page may have asked to print while the pointer moved over it.
+    const printed = printRequestLine(await printRequestTracker(tabId).take());
+    return inputResult([`hovered ${targetLabel(target)}`, ...outsideLines(loc), ...(printed ? [printed] : [])], settled, { input: 'cdp', at: { x, y } }, reboundNotes(loc, [target]));
   } finally {
-    if (!input.blocked) after = await releaseShield(tabId);
+    main.stop();
   }
-  const settled = input.blocked ? await settle(tabId, urlBefore) : null;
-  const { x, y } = pointOf(loc);
-  if (after.moveSeen === false) return { success: false, error: inputBlockedError(`the mouse move to ${x},${y} on ${targetLabel(target)}`), at: { x, y } };
-  // The page may have asked to print while the pointer moved over it.
-  const printed = printRequestLine(await printRequestTracker(tabId).take());
-  return inputResult([`hovered ${targetLabel(target)}`, ...outsideLines(loc), ...(printed ? [printed] : [])], settled, { input: 'cdp', at: { x, y } }, reboundNotes(loc, [target]));
 }
 
 /**
@@ -180,7 +219,7 @@ async function hoverTo(tabId, input, target) {
  * over instead of starting its own (interceptDrags) and the rest of the gesture is
  * dragenter / dragover / drop at the same points.
  */
-async function dragBetween(tabId, input, from, to) {
+async function dragBetween(tabId, input, from, to, mode = 'fast') {
   const pair = async () => {
     const a = await measureTarget(tabId, from);
     if (a.error) return { error: a.error };
@@ -222,55 +261,63 @@ async function dragBetween(tabId, input, from, to) {
   let html5 = false;
   const drag = await interceptDrags(tabId, input.raw);
   const dragEvent = (type, p) => input.send('Input.dispatchDragEvent', { type, x: p.x, y: p.y, data: drag.data });
+  // The main frame is watched from before the gesture and until the settle is
+  // over: a navigation the drop started is seen, and no exit path leaves a
+  // listener behind.
+  const main = watchMainFrame(tabId);
   try {
-    await withFrames(tabId, input.raw, async () => {
-      await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y });
-      pressed = await input.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', clickCount: 1 });
-      // The first move of the gesture stays on the pressed element.
-      if (inside && !input.blocked) {
-        at = inside;
-        await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y, button: 'left' });
-      }
-      // The agent cursor (when shown) carries the drag: moves are paced over its glide.
-      const glideMs = input.blocked ? 0 : await cursorTo(tabId, b.x, b.y, 'up');
-      const t0 = Date.now();
-      for (let i = 1; i <= DRAG_STEPS && !input.blocked; i++) {
-        if (glideMs) await sleep(t0 + (glideMs * i) / DRAG_STEPS - Date.now());
-        at = { x: Math.round(a.x + ((b.x - a.x) * i) / DRAG_STEPS), y: Math.round(a.y + ((b.y - a.y) * i) / DRAG_STEPS) };
-        if (html5) {
-          await dragEvent('dragOver', at);
-        } else {
+    try {
+      await withFrames(tabId, input.raw, async () => {
+        await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y });
+        pressed = await input.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', clickCount: 1 });
+        // The first move of the gesture stays on the pressed element.
+        if (inside && !input.blocked) {
+          at = inside;
           await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y, button: 'left' });
-          if (drag.data) { html5 = true; await dragEvent('dragEnter', at); }
         }
+        // The agent cursor (when shown) carries the drag: moves are paced over its glide.
+        const glideMs = input.blocked ? 0 : await cursorTo(tabId, b.x, b.y, 'up');
+        const t0 = Date.now();
+        for (let i = 1; i <= DRAG_STEPS && !input.blocked; i++) {
+          if (glideMs) await sleep(t0 + (glideMs * i) / DRAG_STEPS - Date.now());
+          at = { x: Math.round(a.x + ((b.x - a.x) * i) / DRAG_STEPS), y: Math.round(a.y + ((b.y - a.y) * i) / DRAG_STEPS) };
+          if (html5) {
+            await dragEvent('dragOver', at);
+          } else {
+            await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y, button: 'left' });
+            if (drag.data) { html5 = true; await dragEvent('dragEnter', at); }
+          }
+        }
+        at = b;
+        // Chrome can hand the drag over after the last move's answer.
+        if (!html5 && !input.blocked && await drag.started()) { html5 = true; await dragEvent('dragEnter', b); }
+        releasing = true;
+        if (html5) await dragEvent('drop', b);
+        else await input.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', clickCount: 1 });
+      });
+    } catch (err) {
+      // A failed drag must not leave the button down (or an HTML5 drag open): end it where the press is now.
+      if (pressed && !releasing && err?.code !== 'TAB_WEDGED') {
+        const end = html5
+          ? input.send('Input.dispatchDragEvent', { type: 'cancel', x: at.x, y: at.y, data: drag.data })
+          : input.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+        await end.catch(() => {});
       }
-      at = b;
-      // Chrome can hand the drag over after the last move's answer.
-      if (!html5 && !input.blocked && await drag.started()) { html5 = true; await dragEvent('dragEnter', b); }
-      releasing = true;
-      if (html5) await dragEvent('drop', b);
-      else await input.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', clickCount: 1 });
-    });
-  } catch (err) {
-    // A failed drag must not leave the button down (or an HTML5 drag open): end it where the press is now.
-    if (pressed && !releasing && err?.code !== 'TAB_WEDGED') {
-      const end = html5
-        ? input.send('Input.dispatchDragEvent', { type: 'cancel', x: at.x, y: at.y, data: drag.data })
-        : input.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
-      await end.catch(() => {});
+      throw err;
+    } finally {
+      await drag.stop();
+      if (!input.blocked) await releaseShield(tabId);
     }
-    throw err;
+    // The print the drag caused is read before the settle: a drag that prints and
+    // then navigates would lose the request in the new document.
+    await prints.take();
+    const settled = await settle(tabId, urlBefore, null, mode, () => main.facts.started);
+    const printed = printRequestLine(await prints.take());
+    const lines = [`dragged ${targetLabel(from)} → ${targetLabel(to)}`, ...(html5 ? ['html5: the page started a drag; dragenter, dragover and drop were sent'] : []), ...(printed ? [printed] : [])];
+    return inputResult(lines, settled, { input: 'cdp', from: pointOf(a), to: pointOf(b), ...(html5 ? { html5: true } : {}) }, rebound);
   } finally {
-    await drag.stop();
-    if (!input.blocked) await releaseShield(tabId);
+    main.stop();
   }
-  // The print the drag caused is read before the settle: a drag that prints and
-  // then navigates would lose the request in the new document.
-  await prints.take();
-  const settled = await settle(tabId, urlBefore);
-  const printed = printRequestLine(await prints.take());
-  const lines = [`dragged ${targetLabel(from)} → ${targetLabel(to)}`, ...(html5 ? ['html5: the page started a drag; dragenter, dragover and drop were sent'] : []), ...(printed ? [printed] : [])];
-  return inputResult(lines, settled, { input: 'cdp', from: pointOf(a), to: pointOf(b), ...(html5 ? { html5: true } : {}) }, rebound);
 }
 
 /**
@@ -280,6 +327,7 @@ async function dragBetween(tabId, input, from, to) {
  */
 export async function handleClick(params, _sessionId, _agentName, signal, activityRecorder) {
   const { tabId, target, button = 'left', count, modifiers = [], hover = false, dragTo } = params;
+  const mode = settleMode(params);
   const timings = params.timings === true ? {} : null;
   const measure = async (name, fn) => {
     if (!timings) return fn();
@@ -299,8 +347,8 @@ export async function handleClick(params, _sessionId, _agentName, signal, activi
   assertInputReady(tabId, signal);
   const input = inputSession(tabId, await requireSender(tabId, timings), signal, activityRecorder);
   try {
-    if (hover) return withTimings(await measure('interaction_ms', () => hoverTo(tabId, input, target)));
-    if (dragTo != null) return withTimings(await measure('interaction_ms', () => dragBetween(tabId, input, target, dragTo)));
+    if (hover) return withTimings(await measure('interaction_ms', () => hoverTo(tabId, input, target, mode)));
+    if (dragTo != null) return withTimings(await measure('interaction_ms', () => dragBetween(tabId, input, target, dragTo, mode)));
 
     const urlBefore = await tabUrl(tabId);
     const loc = await measure('target_resolution_ms', () => locatePointer(tabId, { target, expect }, 'click', clickCount));
@@ -309,7 +357,7 @@ export async function handleClick(params, _sessionId, _agentName, signal, activi
     if (typeof loc.activityElementId === 'string') activityRecorder?.setTargetElementId?.(loc.activityElementId);
     let after = {};
     // A link whose response is a file is a download, not a navigation: the response says which.
-    const main = watchMainFrame(tabId, () => {});
+    const main = watchMainFrame(tabId);
     const prints = printRequestTracker(tabId);
     let settled;
     try {
@@ -321,16 +369,16 @@ export async function handleClick(params, _sessionId, _agentName, signal, activi
       // The print the click caused is read before the settle: a click that prints
       // and then navigates would lose the request in the new document.
       await prints.take();
-      settled = await measure('settle_ms', async () => {
-        let state = await settle(tabId, urlBefore);
-        if (!state.navigated && !state.dialog && main.facts.started) {
-          await untilResponse(main.facts);
-          // A navigation slower than the settle window has its response by now; the tab may show its URL.
-          const now = main.facts.download ? null : await tabUrl(tabId);
-          if (now && now !== urlBefore) state = { ...state, navigated: now };
-        }
-        return state;
-      });
+      settled = await measure('settle_ms', () => settle(tabId, urlBefore, null, mode, () => main.facts.started));
+      // The settle is over; what the navigation turned out to be is still worth
+      // knowing: a link whose response is a file is a download, not a navigation.
+      // That wait is not the settle, so it is not inside the settle's 300 ms ceiling.
+      if (mode !== 'none' && !settled.navigated && !settled.dialog && main.facts.started) {
+        await untilResponse(main.facts);
+        // A navigation slower than the settle window has its response by now; the tab may show its URL.
+        const now = main.facts.download ? null : await tabUrl(tabId);
+        if (now && now !== urlBefore) settled = { ...settled, navigated: now };
+      }
     } finally {
       main.stop();
     }
@@ -369,6 +417,7 @@ export async function handleType(params, _sessionId, _agentName, signal, activit
   await resolveTab(tabId);
   assertInputReady(tabId, signal);
   const input = inputSession(tabId, await requireSender(tabId), signal, activityRecorder);
+  const main = watchMainFrame(tabId);
   try {
     const urlBefore = await tabUrl(tabId);
     let loc;
@@ -408,7 +457,9 @@ export async function handleType(params, _sessionId, _agentName, signal, activit
     // and then submits would lose the request in the new document.
     const prints = printRequestTracker(tabId);
     await prints.take();
-    const settled = combos || submit || input.blocked ? await settle(tabId, urlBefore) : null;
+    const settled = combos || submit || input.blocked
+      ? await settle(tabId, urlBefore, null, settleMode(params), () => main.facts.started)
+      : null;
 
     const value = after?.value ?? null;
     const shown = (v) => (after?.secret && (after?.hasValue || v) ? '••••' : v);
@@ -441,6 +492,7 @@ export async function handleType(params, _sessionId, _agentName, signal, activit
       ...(outputValue != null ? { value: outputValue } : {}),
     }, target === undefined ? [] : reboundNotes(loc, [target]));
   } finally {
+    main.stop();
     input.close();
   }
 }

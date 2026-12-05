@@ -11,6 +11,7 @@ import { classifyMainResponse } from '../utils/navigation.js';
  * error, a 204/205, or a download. None of those makes the tab report
  * `complete` for the new page, so waiting for it hung to the timeout.
  * `started` is set when a main-frame request begins, before any response.
+ * The signal is optional: a caller that only reads the facts passes none.
  */
 export function watchMainFrame(tabId, onSignal) {
   const facts = { started: false, status: null, url: null, noContent: false, download: false, filename: null, error: null };
@@ -29,13 +30,13 @@ export function watchMainFrame(tabId, onSignal) {
     Object.assign(facts, {
       status: d.statusCode, url: d.url, noContent: kind.noContent, download: kind.download, filename: kind.filename,
     });
-    if (kind.noContent || kind.download) onSignal();
+    if (kind.noContent || kind.download) onSignal?.();
   };
   const onError = (d) => {
     if (d.tabId !== tabId) return;
     facts.error = d.error;
     // ERR_ABORTED also follows a navigation the page superseded: only a real failure ends the wait.
-    if (d.error !== 'net::ERR_ABORTED') onSignal();
+    if (d.error !== 'net::ERR_ABORTED') onSignal?.();
   };
   wr.onBeforeRequest?.addListener?.(onStart, filter);
   wr.onHeadersReceived.addListener(onHeaders, filter, ['responseHeaders']);

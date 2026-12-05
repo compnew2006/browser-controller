@@ -99,6 +99,30 @@ describe("browser_type requires something to do", () => {
   });
 });
 
+describe("the settle option", () => {
+  const click = toolMap.get("browser_click")!;
+  const type = toolMap.get("browser_type")!;
+  const fill = toolMap.get("browser_fill")!;
+
+  it("is accepted by the three action tools, in its three values", () => {
+    for (const mode of ["fast", "full", "none"]) {
+      expect(click.inputSchema.safeParse({ tabId: 1, target: "#a", settle: mode }).success, `click ${mode}`).toBe(true);
+      expect(type.inputSchema.safeParse({ tabId: 1, target: "#a", text: "hi", settle: mode }).success, `type ${mode}`).toBe(true);
+      expect(fill.inputSchema.safeParse({ tabId: 1, fields: [{ target: "#a", value: "v" }], settle: mode }).success, `fill ${mode}`).toBe(true);
+    }
+  });
+
+  it("is rejected outside its enum", () => {
+    expect(click.inputSchema.safeParse({ tabId: 1, target: "#a", settle: "slow" }).success).toBe(false);
+    expect(click.inputSchema.safeParse({ tabId: 1, target: "#a", settle: 0 }).success).toBe(false);
+    expect(click.inputSchema.safeParse({ tabId: 1, target: "#a", settle: true }).success).toBe(false);
+  });
+
+  it("is optional: a call without it still parses", () => {
+    expect(click.inputSchema.safeParse({ tabId: 1, target: "#a" }).success).toBe(true);
+  });
+});
+
 describe("unknownParameterHint (one hint map for every tool)", () => {
   it("gives the 3.0 replacement for a removed 2.x name", () => {
     expect(unknownParameterHint("ref")).toBe("use target with the ref from browser_snapshot");
