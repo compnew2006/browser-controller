@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { installFakePage, type FakeDocument, type FakeElement } from './helpers/fake-dom.js';
+import { matchesOverlaySelector } from './helpers/fake-cursor.js';
 
 // Trusted-path mock: executeScript runs the page function in-process against the fake
 // page, and the debugger records every CDP command (the clicks that were really sent).
@@ -32,7 +33,12 @@ function stackAt(...topmostFirst: FakeElement[]) {
 /** Stand-in for the extension's own lock shield (id __bc-*, pointer-events:auto). */
 function lockShield(): FakeElement {
   const shield = doc.el('div', { id: '__bc-lock-shield' });
-  shield.closest = (sel: string) => (sel === '[id^="__bc-"]' ? shield : null) as any;
+  // The runtime recognises its own overlays by a selector list, so the fake
+  // answers `closest` by the element's own attributes, not by one literal
+  // selector string (spec 012, T4: the cursor is marked by an attribute, the
+  // shield by its id). The matcher is the shared one, so the next selector
+  // change lands in a single place.
+  shield.closest = ((sel: string) => (matchesOverlaySelector(shield, sel) ? shield : null)) as any;
   doc.body.append(shield);
   return shield;
 }

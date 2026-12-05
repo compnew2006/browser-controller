@@ -252,7 +252,7 @@ async function injectLockShield(tabId, options, frameId = null, expiresAt = null
           el = null;
         }
         if (isTopFrame && cursorActive) {
-          const cursor = document.getElementById('__bc-agent-cursor');
+          const cursor = document.querySelector('[data-bc-cursor]');
           if (cursor) {
             clearTimeout(cursor.__bcIdle);
             cursor.style.opacity = '1';
@@ -326,7 +326,7 @@ async function injectLockShield(tabId, options, frameId = null, expiresAt = null
               if (isTopFrame) {
                 clearTimeout(window.__bcShieldBadgeTimer);
                 el.remove();
-                const cursor = document.getElementById('__bc-agent-cursor');
+                const cursor = document.querySelector('[data-bc-cursor]');
                 if (cursor) cursor.style.opacity = '0';
               }
             }, Math.max(0, at - Date.now()));
@@ -489,7 +489,7 @@ export async function hideLockShield(tabId, lingerMs = 0) {
         if (linger) {
           // The frame may remain as a visual cue, but never retains hit-testing.
           if (linger > 0) el.__bcVisualTimer = setTimeout(() => el.remove(), linger);
-          const cursor = document.getElementById('__bc-agent-cursor');
+          const cursor = document.querySelector('[data-bc-cursor]');
           if (cursor) {
             clearTimeout(cursor.__bcIdle);
             if (linger > 0) cursor.__bcIdle = setTimeout(() => { cursor.style.opacity = '0'; }, linger);
@@ -523,7 +523,7 @@ export async function clearAgentCursor(tabId) {
     await chrome.scripting.executeScript({
       target: { tabId },
       func: () => {
-        const cursor = document.getElementById('__bc-agent-cursor');
+        const cursor = document.querySelector('[data-bc-cursor]');
         if (cursor) {
           clearTimeout(cursor.__bcIdle);
           cursor.remove();
@@ -546,7 +546,7 @@ export async function setAgentCursorHidden(tabId, hidden) {
         target: { tabId },
         func: (h) => {
           // display, not visibility: the cursor's parts reset inherited styles.
-          const el = document.getElementById('__bc-agent-cursor');
+          const el = document.querySelector('[data-bc-cursor]');
           if (el) el.style.display = h ? 'none' : 'block';
         },
         args: [hidden],

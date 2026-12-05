@@ -555,7 +555,7 @@ Evidence column: `D` = purpose taken from the doc comment in the source; `R` = p
 | 128 | function | hideLockShield (exp, async) | ~ hide lock shield | N |
 | 132 | object-function | func | ~ func | N |
 | 159 | function | setAgentCursorHidden (exp, async) | Hide or restore the agent cursor (lib/page-DOM.js) around a screenshot, so it never covers what the agent is looking at. … | D |
-| 165 | object-function | func | `const el = document.getElementById('__bc-agent-cursor');` | B |
+| 165 | object-function | func | `const el = document.querySelector('[data-bc-cursor]');` | B |
 
 ## extension/lib/page-dom.js
 

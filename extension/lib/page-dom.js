@@ -52,11 +52,30 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
   /**
    * Elements the extension injects into pages (lib/overlay.js, the agent cursor
    * below). They are never page content: find, snapshot and text skip them.
+   *
+   * The lock shield keeps its id (lib/overlay.js looks it up by it, six
+   * places). The agent cursor must NOT carry one: an id puts it in the page's
+   * [id] space, and an outside agent that reads `document.querySelectorAll('[id]')`
+   * and compares rectangles would read the cursor's movement as a page change
+   * (spec 012, T4 / FR-004). So the cursor is marked by an attribute instead.
    */
-  const EXTENSION_IDS = new Set(['__bc-lock-shield', '__bc-agent-cursor']);
+  const EXTENSION_IDS = new Set(['__bc-lock-shield']);
+  /**
+   * Attributes that mark an injected element. The list is exact on purpose: a
+   * `data-bc-*` prefix would swallow real page content — the upload marker
+   * (`data-bc-upload`) sits on the file input the agent fills, and the print
+   * guard writes its flag (`data-bc-print`) on <html>.
+   */
+  const EXTENSION_ATTRS = new Set(['data-bc-cursor']);
+  function hasExtensionAttr(el) {
+    if (!el || typeof el.getAttribute !== 'function') return false;
+    for (const name of EXTENSION_ATTRS) if (el.getAttribute(name) != null) return true;
+    return false;
+  }
   function isExtensionNode(el) {
     for (let cur = el, guard = 0; cur && cur.nodeType === 1 && guard < 512; guard++) {
       if (EXTENSION_IDS.has(cur.id)) return true;
+      if (hasExtensionAttr(cur)) return true;
       cur = cur.parentElement || (cur.parentNode && cur.parentNode.host) || null;
     }
     return false;
@@ -762,11 +781,13 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
   }
 
   /**
-   * The extension's own overlays (lock shield, agent cursor: ids __bc-*) are
-   * transparent to hit-testing: a click is judged against the page underneath.
+   * The extension's own overlays (lock shield, agent cursor) are transparent to
+   * hit-testing: a click is judged against the page underneath. The shield is
+   * found by its id; the cursor carries no id (spec 012, T4 — an id would put
+   * it in the page's [id] space), so it is found by the marker attribute.
    */
   function isOwnOverlay(n) {
-    return !!(n && typeof n.closest === 'function' && n.closest('[id^="__bc-"]'));
+    return !!(n && typeof n.closest === 'function' && n.closest('[id^="__bc-"], [data-bc-cursor]'));
   }
   /** Topmost page element at a point in one document or shadow root. */
   function topAt(root, x, y) {
@@ -967,7 +988,7 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
       }
       if (n.nodeType === 11 || n.nodeType === 9) { for (const c of flatChildren(n)) walk(c, pre); return; }
       if (n.nodeType !== 1) return;
-      if (EXTENSION_IDS.has(n.id)) return; // the lock shield's label is not page text
+      if (EXTENSION_IDS.has(n.id) || hasExtensionAttr(n)) return; // the extension's own nodes are not page text (the lock shield's label, the agent cursor)
       const tag = n.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'svg' || tag === 'SVG') return;
       if (tag === 'BR') { push('\n'); return; }
@@ -1009,13 +1030,16 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
    *   effect: 'move' | 'click' (count rings) | 'down' / 'up' (drag press and
    *   release) | 'track' (snap to a re-measured point, no glide, no effect)
    */
-  const CURSOR_ID = '__bc-agent-cursor';
+  const CURSOR_ATTR = 'data-bc-cursor';
   const CURSOR_IDLE_MS = 30_000;
   const CURSOR_COLOR = '37,99,235'; // the agent-control frame's blue (lib/overlay.js)
 
   function makeCursor() {
     const el = document.createElement('div');
-    el.id = CURSOR_ID;
+    // No id: an id would put the cursor in the page's [id] space, and an
+    // outside agent that fingerprints that space would read the pointer's
+    // movement as a page change (spec 012, T4).
+    el.setAttribute(CURSOR_ATTR, '1');
     el.setAttribute('aria-hidden', 'true');
     // `all:initial` first: page CSS (resets like `svg { max-width:100% }`,
     // which would collapse the arrow inside this 0×0 box) must not reach it.
@@ -1068,7 +1092,7 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
     try {
       const root = document.documentElement;
       if (!root || !Number.isFinite(x) || !Number.isFinite(y)) return 0;
-      let el = document.getElementById(CURSOR_ID);
+      let el = document.querySelector(`[${CURSOR_ATTR}]`);
       const from = el && el.__bcPos;
       const fresh = !el;
       if (fresh) el = makeCursor();
