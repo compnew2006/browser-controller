@@ -10,7 +10,7 @@ import { settleWithin, TIMED_OUT, sleep } from '../lib/timing.js';
 import { watchMainFrame } from '../lib/main-frame.js';
 import { printRequestLine, printRequestTracker } from '../lib/print-guard.js';
 import { reboundNote } from '../lib/ref-errors.js';
-import { settle, settleMode, tabUrl } from './interaction.js';
+import { settle, settleMode, effectiveSettle, tabUrl } from './interaction.js';
 import { targetLabel } from '../lib/target.js';
 
 /** One answer to a dialog. A page that never accepts it returns TIMEOUT instead of holding the tab. */
@@ -388,7 +388,7 @@ async function fillField(tabId, input, field, rebound, expect = null, activityRe
  * field that fails does not stop the others. Nothing is submitted. A dialog that a
  * field's input opens stops the fill: the field after it is not filled.
  */
-export async function handleFill(params, _sessionId, _agentName, signal, activityRecorder) {
+export async function handleFill(params, _sessionId, _agentName, signal, activityRecorder, activityContext) {
   const { tabId, fields } = params;
   if (!Array.isArray(fields) || fields.length < 1 || fields.length > 50) {
     throw new Error('INVALID_ARGUMENT: fields needs 1 to 50 entries');
@@ -455,7 +455,7 @@ export async function handleFill(params, _sessionId, _agentName, signal, activit
     const printed = printRequestLine(await printRequestTracker(tabId).take());
     const printLines = printed ? [printed] : [];
     // The focus click may have navigated: the settle reports it, like the other actions.
-    const settled = await settle(tabId, urlBefore, null, settleMode(params), () => main.facts.started);
+    const settled = await settle(tabId, urlBefore, null, await effectiveSettle(settleMode(params), activityContext, () => main.facts.started), () => main.facts.started);
     const settledLines = settled.navigated ? [`navigated: ${settled.navigated}`] : [];
     if (failed.length) {
       return { success: false, error: [`FILL_FAILED: ${failed.length} of ${fields.length} fields failed`, ...failed, ...settledLines, ...printLines, ...notes].join('\n') };

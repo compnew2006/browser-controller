@@ -16,6 +16,7 @@ import { agentCursorEnabled, dispatchAgentInput } from './overlay.js';
 import { parseTarget } from './target.js';
 import { refErrorMessage } from './ref-errors.js';
 import { sleep } from './timing.js';
+import { untilStill, stablePlace } from './aim-stability.js';
 import { releaseShield, inputBlockedError } from './input-outcome.js';
 import { printGuard } from './print-guard.js';
 
@@ -365,43 +366,27 @@ export async function locateTarget(tabId, { target, mode = 'none', cursor = null
   return wordTargetRefMiss(tabId, parsed, loc);
 }
 
-/** After a scroll or while it animates, how long a target may take to hold still, and how often it is measured until then. */
-const STILL_BUDGET_MS = 1_000;
-const STILL_POLL_MS = 50;
-
 /**
- * The scroll that brought a target into view ran the page's scroll handlers, which can move
- * it (a menu that follows the scroll animates to its new place), and a running animation or
- * transition moves it (a dialog that grows into place). Measure it again until two
- * measurements agree, so the input goes where it is, not where it was. Past the budget the
- * last measurement stands; a failed one (the target went or got covered) is the answer.
+ * locateTarget for mouse input: the target's place, measured. With the agent
+ * cursor switched on, the cursor starts its glide to that point (`effect`:
+ * 'move' | 'click'). The glide is cosmetic, so the caller waits for it apart
+ * from the resolution — see glideTo.
  */
-async function untilStill(measure, first) {
-  let last = first;
-  const deadline = Date.now() + STILL_BUDGET_MS;
-  while (Date.now() < deadline) {
-    await sleep(STILL_POLL_MS);
-    const now = await measure();
-    if (!now?.success) return now;
-    const still = Math.abs(now.x - last.x) < 1 && Math.abs(now.y - last.y) < 1;
-    last = first.via === 'fallback' ? { ...now, via: 'fallback' } : now;
-    if (still) break;
-  }
-  return last;
+export async function locatePointer(tabId, target, effect, count = 1) {
+  const aim = pointerAim(target, effect);
+  if (!(await agentCursorEnabled())) return locateTarget(tabId, aim);
+  return await locateTarget(tabId, { ...aim, cursor: { effect, count } });
 }
 
 /**
- * locateTarget for mouse input. With the agent cursor switched on, it glides
- * to the target first (`effect`: 'move' | 'click'); the glide takes time, so
- * the target is measured again once the cursor has arrived: a layout shift
- * during the animation must not make the click miss.
+ * The end of the agent cursor's glide: the cursor arrives, and the target is
+ * measured again — a layout shift during the animation must not make the click
+ * miss. The location to act on is the one measured now, never the first one.
+ * The wait is the glide's own time: it is not part of resolving the target.
  */
-export async function locatePointer(tabId, target, effect, count = 1) {
-  // A click is only sent to a target that can take it (hidden/disabled/covered: fails).
-  const aim = effect === 'click' ? { ...target, check: 'click' } : target;
-  if (!(await agentCursorEnabled())) return locateTarget(tabId, aim);
-  const loc = await locateTarget(tabId, { ...aim, cursor: { effect, count } });
+export async function glideTo(tabId, target, effect, loc) {
   if (!loc?.success || !(loc.cursorMs > 0)) return loc;
+  const aim = pointerAim(target, effect);
   await sleep(loc.cursorMs);
   // A throw here (the target changed) must not leave the press watch armed.
   const again = await locateTarget(tabId, { ...aim, cursor: { effect: 'track' } }).catch(async (err) => { await releaseShield(tabId); throw err; });
@@ -410,6 +395,25 @@ export async function locatePointer(tabId, target, effect, count = 1) {
   if (!again?.success) { await releaseShield(tabId); return again; }
   // The first measurement re-found a stale ref; the second one reads the re-bound registry entry.
   return loc.via === 'fallback' ? { ...again, via: 'fallback' } : again;
+}
+
+/** The aim for a pointer effect: a click is checked against the target, a move is not. */
+function pointerAim(target, effect) {
+  return effect === 'click' ? { ...target, check: 'click' } : target;
+}
+
+/**
+ * The place the input goes to: the target's place, measured once more when the
+ * page is moving it, and acted on only where it holds still (spec 012, US4 AS2).
+ * The rule and its wait live in lib/aim-stability.js; this is the measurement
+ * the rule needs.
+ */
+export async function stablePoint(tabId, target, effect, prev, loc) {
+  const aim = pointerAim(target, effect);
+  // A throw here (the target changed) must not leave the press watch armed.
+  const measure = () => locateTarget(tabId, { ...aim, cursor: { effect: 'track' } })
+    .catch(async (err) => { await releaseShield(tabId); throw err; });
+  return stablePlace(measure, prev, loc, { cursorOn: await agentCursorEnabled() });
 }
 
 /**

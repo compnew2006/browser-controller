@@ -528,6 +528,9 @@ describe('scroll', () => {
   it('the tab draws frames while the wheel settles (a background tab holds the wheel for its next frame)', async () => {
     const el = feed();
     cdpState.onWheel = (p) => { el.scrollTop += p.deltaY; };
+    // A background tab is the one that needs the frames (spec 012, FR-008): a
+    // visible tab paints on its own and gets no screencast.
+    doc.visibilityState = 'hidden';
     await handleScroll({ tabId: 1, dy: 500 });
     const order = cdp.map((c) => (c.method === 'Input.dispatchMouseEvent' ? c.params.type : c.method));
     expect(order.indexOf('Page.startScreencast')).toBeLessThan(order.indexOf('mouseWheel'));

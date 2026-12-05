@@ -169,7 +169,7 @@ describe('trusted input (CDP)', () => {
     pageResults.push({ success: true, x: 100, y: 40, visible: true });
     const cold = await handleClick({ tabId: 5, target: '#go', timings: true });
     expect(cold.timings).toMatchObject({ connection_state: 0 });
-    expect(Object.keys(cold.timings).sort()).toEqual(['connection_ms', 'connection_state', 'input_dispatch_ms', 'settle_ms', 'tab_lookup_ms', 'target_resolution_ms']);
+    expect(Object.keys(cold.timings).sort()).toEqual(['connection_ms', 'connection_state', 'cursor_glide_ms', 'input_dispatch_ms', 'settle_ms', 'tab_lookup_ms', 'target_resolution_ms', 'target_stability_ms']);
     for (const value of Object.values(cold.timings)) expect(value).toEqual(expect.any(Number));
     pageResults.push({ success: true, x: 100, y: 40, visible: true });
     const warm = await handleClick({ tabId: 5, target: '#go', timings: true });
@@ -252,6 +252,9 @@ describe('trusted input (CDP)', () => {
     // The page reports a 30 ms glide; a layout shift moves the button meanwhile.
     pageResults.push({ success: true, x: 100, y: 40, visible: true, cursorMs: 30 });
     pageResults.push({ success: true, x: 100, y: 90, visible: true });
+    // The moved target is measured once more: it holds still there, so that is
+    // the place the press goes to (spec 012, US4 AS2).
+    pageResults.push({ success: true, x: 100, y: 90, visible: true });
     const t0 = Date.now();
     const res = await handleClick({ tabId: 5, target: '#go', count: 2 });
     expect(Date.now() - t0).toBeGreaterThanOrEqual(25);
@@ -274,7 +277,11 @@ describe('trusted input (CDP)', () => {
     cursorOn = true;
     pageResults.push({ success: true, x: 100, y: 40, visible: true, cursorMs: 5 });
     pageResults.push({ success: false, error: 'SAFETY_TARGET_CHANGED' });
-    await expect(ti.locatePointer(5, { target: '#go', expect: 'e1:button:' }, 'click')).rejects.toThrow(/^SAFETY_TARGET_CHANGED/);
+    // The track measurement is the one after the glide (spec 012, B2: the glide
+    // is cosmetic, so the target is measured again when it ends).
+    const aim = { target: '#go', expect: 'e1:button:' };
+    const loc = await ti.locatePointer(5, aim, 'click');
+    await expect(ti.glideTo(5, aim, 'click', loc)).rejects.toThrow(/^SAFETY_TARGET_CHANGED/);
     // locate, track (threw), then the release that closes __bcAgentInputUntil and the press watch.
     expect(pageArgs).toHaveLength(3);
     expect(pageArgs[2]).toEqual([null]);

@@ -115,6 +115,27 @@ describe('browser_batch', () => {
     });
   });
 
+  it('a batch step passes settle to the inner tool, the same parameter the direct call takes', async () => {
+    // Spec 012, FR-009: a batch step may ask for settle:none. The parameter is
+    // the inner tool's own (one definition, two positions — law 1), so the
+    // batch validates it exactly as the direct call does.
+    const { host, calls, activityFrames } = fakeHost();
+    await run(host, { tabId: 9, actions: [
+      { tool: 'browser_click', params: { target: '#a' } },
+      { tool: 'browser_click', params: { target: '#b', settle: 'none' } },
+    ] });
+    const clicks = calls.filter((call) => call.tool === 'browser_click');
+    expect(clicks.map((call) => call.params.settle)).toEqual([undefined, 'none']);
+    expect(toolMap.get('browser_click')!.inputSchema.shape.settle).toBe(toolMap.get('browser_type')!.inputSchema.shape.settle);
+    // The step's number travels with the call: the extension applies the batch
+    // rule (the first step and a step that navigated keep the default settle).
+    const children = activityFrames.filter((item) => 'eventId' in item.activity);
+    expect(children.map(({ activity }) => (activity as { batchStepIndex?: number }).batchStepIndex)).toEqual([1, 2]);
+    // A value the inner tool does not take is refused, as it is in a direct call.
+    const bad = await run(host, { tabId: 9, actions: [{ tool: 'browser_click', params: { target: '#a', settle: 'slow' } }] });
+    expect(textOf(bad)).toContain('INVALID_ARGUMENT');
+  });
+
   it('reports opt-in step timings and nearest-rank percentiles without changing default results', async () => {
     const { host } = fakeHost();
     const actions = [{ tool: 'browser_text', params: {} }, { tool: 'browser_snapshot', params: {} }];

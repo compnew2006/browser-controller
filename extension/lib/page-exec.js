@@ -197,7 +197,10 @@ async function takePageError(tabId, since) {
       args: [since],
       func: (sinceMs) => {
         const recorded = globalThis.__bcPageError ?? null;
-        globalThis.__bcPageError = null;
+        // Only an error this call could have caused is taken and cleared. An
+        // older one belongs to the call that caused it, and that call may
+        // still have to read it.
+        if (recorded && recorded.at >= sinceMs) globalThis.__bcPageError = null;
         return recorded && recorded.at >= sinceMs ? recorded.message : null;
       },
     }), WEDGE_PROBE_MS, () => new Error('page error probe timed out'));

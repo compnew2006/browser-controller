@@ -128,7 +128,7 @@ async function clearAgentInputPermit(tabId, permitId, { restoreMouseTarget, fram
 
 /**
  * The agent cursor is opt-in (popup → Settings): its glide holds mouse
- * actions up to 650 ms on a visible tab. Read per action, so the switch applies
+ * actions up to 150 ms on a visible tab. Read per action, so the switch applies
  * at once; off when the setting can't be read.
  */
 export async function agentCursorEnabled() {

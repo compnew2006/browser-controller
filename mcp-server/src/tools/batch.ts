@@ -272,16 +272,20 @@ const freezePreflightSchema = z.object({
 export const batchTool: ToolDefinition = {
   name: 'browser_batch',
   summary: 'Run up to 50 browser actions in one call',
-  description: 'Run up to 50 {tool,params} calls in order. Stops on failure unless onError=continue; fills missing step tabIds except browser_tabs. Each step returns its result.',
+  description: 'Run up to 50 {tool,params} calls in order. Stops on failure unless onError=continue; fills missing step tabIds except browser_tabs. Each step returns its result; a step may pass settle:none.',
   inputSchema: z.object({
     tabId: tabIdParam.optional(),
-    maxChars: z.number().int().min(1_000).max(500_000).optional().describe('Cap on the batch\'s whole text; later steps are cut past it (default 120000)'),
-    onError: z.enum(['stop', 'continue']).optional().describe('What a failing step does: stop the batch (default) or run the rest and report every failure'),
+    maxChars: z.number().int().min(1_000).max(500_000).optional().describe('Cap on the batch\'s text; later steps are cut past it (default 120000)'),
+    onError: z.enum(['stop', 'continue']).optional().describe('stop the batch (default) or run the rest and report every failure'),
     timings: z.boolean().optional().describe('Include step and batch timings'),
     preflight: z.record(z.string(), z.unknown()).optional().describe('Caller evidence: kind, frozenColumns, mergedColumns, evidence; not a live check.'),
     actions: z
       .array(z.object({
         tool: z.string(),
+        // The step's own params: the tool's own schema validates them, so a
+        // step takes the same parameters a direct call takes — `settle` among
+        // them (spec 012, FR-009). The extension applies the batch rule: the
+        // first step and a step that navigated keep the default settle.
         params: z.record(z.string(), z.unknown()).optional(),
       }).strict())
       .min(1)

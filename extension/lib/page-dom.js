@@ -1090,9 +1090,13 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
         if (moved && el.getAnimations) for (const a of el.getAnimations()) a.cancel();
       } else if (from && !still) {
         const dist = Math.hypot(x - from.x, y - from.y);
-        if (dist > 2) ms = Math.round(Math.min(650, 260 + dist * 0.4));
+        // The glide is cosmetic, so it is short: at most 150 ms. The target's
+        // resolution does not wait for it (spec 012, B2): only the press waits,
+        // until the cursor has arrived, and the drag's moves never do.
+        if (dist > 2) ms = Math.round(Math.min(150, 60 + dist * 0.2));
         if (ms) {
-          // A drag ('up') glides linearly, in step with its evenly spaced real moves.
+          // A drag ('up') glides linearly. The real moves do not wait for it:
+          // the glide is what the user sees, the drag is what the page gets.
           el.animate([{ transform: `translate(${from.x}px,${from.y}px)` }, { transform: to }],
             { duration: ms, easing: effect === 'up' ? 'linear' : 'cubic-bezier(.3,.7,.4,1)' });
         }

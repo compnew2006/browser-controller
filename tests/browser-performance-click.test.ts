@@ -22,4 +22,19 @@ describe('opt-in click timings', () => {
     const result = await clickTool.handler(host, { tabId: 1, target: '#button' });
     expect(result.structuredContent).not.toHaveProperty('receipt.timings');
   });
+
+  it('forwards the stability phase the click waited for', async () => {
+    // The stability phase is the wait for a target the page is still moving to
+    // hold still (spec 012, B2-bis). The receipt carries it, so a caller can
+    // tell a click that waited from one that did not.
+    const host: ToolHost = {
+      async callTool(tool) {
+        if (tool === 'browser_evaluate') return { success: true, text: 'settled' };
+        return { success: true, text: 'clicked', timings: { target_stability_ms: 42.5, cursor_glide_ms: 80 } };
+      },
+    };
+    const params = clickTool.inputSchema.parse({ tabId: 1, target: '#button', timings: true });
+    const result = await clickTool.handler(host, params);
+    expect(result.structuredContent).toMatchObject({ receipt: { timings: { target_stability_ms: 42.5, cursor_glide_ms: 80 } } });
+  });
 });

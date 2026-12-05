@@ -307,6 +307,9 @@ describe('input the page never gets: a Chrome dialog over the tab takes it (INPU
     placed(avatar, { top: 60 });
     viewport(() => [avatar]);
     chromeDialog = true;
+    // The frames are the background tab's need (spec 012, FR-008): a visible tab
+    // paints on its own and gets no screencast.
+    doc.visibilityState = 'hidden';
     const res = await handleClick({ tabId: 1, target: '#avatar', hover: true });
     expect(res.success).toBe(false);
     expect(res.error).toMatch(/^INPUT_BLOCKED: the page got none of the mouse move to 60,70 on #avatar/);
