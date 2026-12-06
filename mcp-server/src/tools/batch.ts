@@ -7,6 +7,7 @@ import { prepareToolParams } from './params.js';
 import { BATCH_BUDGET_MS, BATCH_MAX_DELAY_MS, BATCH_MAX_STEPS, BATCH_MAX_OUTPUT_CHARS, NOT_BATCHABLE, NO_DEFAULT_TAB, TAB_OR_ORIGIN } from './batch-limits.js';
 import { noteOwnedTab, sessionGate } from './session-mode.js';
 import { ERROR_CODES, formatError } from '../core/error-codes.js';
+import { RATE_LIMITED_PATTERN } from '../core/rate-limit.js';
 
 /**
  * Resolve a sibling tool by name. tools/registry.ts installs the map at load;
@@ -21,7 +22,6 @@ export function useToolRegistry(resolve: (name: string) => ToolDefinition | unde
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const RATE_LIMITED = /Rate limit exceeded.*Retry in ~(\d+)s/;
 const MAX_RATE_RETRIES = 3;
 
 /** What {@link untilDeadline} returns when the batch budget ends first. */
@@ -62,7 +62,7 @@ async function runStep(def: ToolDefinition, host: ToolHost, params: Record<strin
     try {
       return await def.handler(host, stepParams);
     } catch (err) {
-      const m = RATE_LIMITED.exec(err instanceof Error ? err.message : String(err));
+      const m = RATE_LIMITED_PATTERN.exec(err instanceof Error ? err.message : String(err));
       if (!m || attempt >= MAX_RATE_RETRIES) throw err;
       const waitMs = (Number(m[1]) + 1) * 1000;
       if (Date.now() + waitMs > deadline) throw err;

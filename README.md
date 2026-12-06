@@ -305,7 +305,7 @@ Failure codes:
 |---|---|---|
 | `INVALID_ARGUMENT` | A parameter is wrong, unknown or missing, or the tool name is unknown. A removed 2.x name gets a hint. A missing `tabId` reads `tabId is required. Call browser_tabs {action:"list"} first.` | Fix the call. |
 | `NOT_CONNECTED` | No Chrome extension is connected, or the browser chosen for the session is not connected. | Check that the extension is installed and enabled. |
-| `RATE_LIMITED` | The session made more than 120 calls in a minute. | Wait the seconds the message gives. |
+| `RATE_LIMITED` | The session made more than 600 calls in a minute (the default budget; `BC_RATE_LIMIT_PER_MIN` changes it). | Wait the seconds the message gives. |
 | `TIMEOUT` | A wait condition was not met, a call or the batch budget ran out, a dialog was not answered in time, or a call was cancelled. A cancelled input presses nothing. | Retry, or raise `timeout`. |
 | `NOT_FOUND` | A `target` matches nothing: no visible text, or no element for the selector. | Take a new snapshot, or fix the text or selector. |
 | `AMBIGUOUS` | `text=…` matches several elements. The message lists up to five refs. | Use one of the refs. |
@@ -744,7 +744,7 @@ Only the read-only tools are **retried on timeout**: `browser_snapshot`, `browse
 | `WS_PORT` | `7225` | WebSocket port the daemon uses for the extension connection |
 | `MCP_AGENT_NAME` | (auto: IDE name) | Override the agent name shown in the popup (same as `--agent`) |
 | `BROWSER_CONTROLLER_DAEMON_MODE` | `spawn` | `connect` (or `managed`): the MCP client only connects to a daemon that a supervisor runs; it never starts one. See `deploy/systemd/` |
-| `BC_RATE_LIMIT_PER_MIN` | `120` | Calls per minute per session; `0` disables the limit |
+| `BC_RATE_LIMIT_PER_MIN` | `600` | Calls per minute per client connection; `0` disables the limit. `BC_RATE_LIMIT_WINDOW_MS` (default `60000`) is the window it is spent in. |
 | `BC_RECONNECT_WAIT_MS` | `15000` | Within 60 s of the daemon start or of an extension drop, how long a call waits for the extension before `NOT_CONNECTED` (otherwise 5 s); `0` keeps the 5 s wait |
 | `BC_MAX_WS_MESSAGE_BYTES` | `1000000` | Largest extension frame; a bigger response fails that call with `RESPONSE_TOO_LARGE` |
 
@@ -766,7 +766,7 @@ To fully reset: stop your MCP clients, delete the folder, and the next run recre
 
 - The daemon is **auto-spawned** the first time any client runs and left running detached. A client that loses it reconnects, and starts it again when none is alive (see [Runtime lifecycle](#runtime-lifecycle-authoritative-daemon)).
 - Connection drops use exponential backoff (1s → 30s), ping/pong health checks every 10s; a client that misses 3 pongs is evicted.
-- Per-session rate limit of 120 calls/min protects the daemon from a runaway agent loop. Each step of a batch counts as one call.
+- Per-client rate limit of 600 calls/min (`BC_RATE_LIMIT_PER_MIN`) protects the browser from a runaway client loop: a refused call never reaches the extension, so it cannot freeze a page. Each step of a batch counts as one call.
 - Per-tool timeouts (see [Timeouts and retries](#timeouts-and-retries)), co-located with each tool's definition so they can't drift from the registry.
 - **Idempotent read tools** (snapshot, text, screenshot, inspect_element) are retried on timeout; **every other tool** is never retried, so a click can't fire twice.
 - A browser response over the WebSocket message limit fails that one call with `RESPONSE_TOO_LARGE`; the connection stays up.

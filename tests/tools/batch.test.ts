@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { toolMap } from '../../mcp-server/src/tools/index.js';
 import { BATCH_BUDGET_MS } from '../../mcp-server/src/tools/batch-limits.js';
+import { rateLimitMessage } from '../../mcp-server/src/core/rate-limit.js';
 import type { ActivityContext, BatchFinished, ToolHost } from '../../mcp-server/src/tools/types.js';
 import { withoutStabilityProbe, isStabilityProbe } from '../helpers/stability-probe.js';
 
@@ -531,7 +532,7 @@ describe('browser_batch', () => {
       async callTool(tool, params, activity) {
         if (activity && 'kind' in activity && activity.kind === 'batch-finished') return { success: true };
         calls.push({ tool, params });
-        if (tool === 'browser_click' && limited-- > 0) throw new Error('Rate limit exceeded (120 calls/min). Retry in ~0s.');
+        if (tool === 'browser_click' && limited-- > 0) throw new Error(rateLimitMessage(600, 0));
         return { success: true, text: 'ok' };
       },
     };
@@ -649,7 +650,7 @@ describe('browser_batch', () => {
       async callTool(tool, _params, activity) {
         if (activity && 'kind' in activity && activity.kind === 'batch-finished') return { success: true };
         calls.push(tool);
-        throw new Error('Rate limit exceeded (120 calls/min). Retry in ~60s.');
+        throw new Error(rateLimitMessage(600, 60));
       },
     };
     const res = await run(host, { tabId: 1, actions: [{ tool: 'browser_click', params: { target: '#a' } }] });
