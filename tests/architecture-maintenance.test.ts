@@ -110,6 +110,20 @@ describe('maintenance quality gates', () => {
     }));
   });
 
+  it('keeps the unused-symbol checks on in the compiler that owns them', () => {
+    // ESLint deliberately turns `no-unused-vars` off for TypeScript ("the
+    // TypeScript compiler owns symbol and type validation"), so these two
+    // compiler flags are the ONLY thing that catches an unused local or an
+    // unused parameter. Flipping either one off opens a silent dead-symbol
+    // hole that no other gate in this repository would notice, and the
+    // deletion work this branch exists to finish would quietly stop being
+    // enforced. The point of this test is that the gate cannot be removed
+    // silently: it fails the moment somebody turns a flag off.
+    const tsconfig = readJson('mcp-server/tsconfig.json');
+    expect(tsconfig.compilerOptions.noUnusedLocals).toBe(true);
+    expect(tsconfig.compilerOptions.noUnusedParameters).toBe(true);
+  });
+
   it('enforces the quality and security commands in CI', () => {
     const ci = fs.readFileSync(path.join(ROOT, '.github/workflows/ci.yml'), 'utf8');
     expect(ci).toContain('npm run lint');
