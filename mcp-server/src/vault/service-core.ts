@@ -1,13 +1,13 @@
 import crypto from 'node:crypto';
-import { CredentialVaultStore, VaultStorageError, scopeForBrowser } from './store.js';
+import { CredentialVaultStore, scopeForBrowser } from './store.js';
 import { VaultRedactionRegistry } from './redaction.js';
-import { canonicalizeOrigin, randomId, type VaultPrivateRequest } from './types.js';
+import { canonicalizeOrigin, randomId } from './types.js';
 import { OperationRegistry } from './operations.js';
 import { GrantRegistry } from './grants.js';
 import { RequestJournal } from './requests.js';
 import { FillWorkflow } from './fill.js';
 import {
-  VaultServiceError, publicError, safeCode, safeMessage, type VaultBrowserContext,
+  VaultServiceError, publicError, safeMessage, type VaultBrowserContext,
   type VaultInspection, type VaultTransport, type ProtectedDocument, type InternalPending,
   type PrivateConnection, type PendingOperation,
 } from './service-common.js';
