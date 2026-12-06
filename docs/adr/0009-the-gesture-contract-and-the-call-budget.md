@@ -71,10 +71,18 @@ reads back, because zod then yields `false` where the caller used to read
 - The sweep's cost is bounded by the limit rather than by it: measured on the
   216-page mirror sweep, 120 calls/min gave 2333 calls with 19 rejections in
   19.3 minutes, and 600 gave 2314 calls with zero rejections in 3.9 minutes.
+  The call and rejection counts are readable in the sweep artefacts
+  (`rig.calls` / `rig.rateLimited`); the two wall times came from that run's
+  own report, which no artefact carries — `research.md` §3.5 records the
+  provenance and the arithmetic cross-check (2333 ÷ 120 = 19.4 minutes,
+  2314 ÷ 600 = 3.86).
 - The payload stays under its ceiling: `tools/list` is 21 959 characters with
-  the new options in it. The five trimmed parameter descriptions carried the
-  same words in the tool's own description; no parameter, bound, default or
-  behaviour changed. The next option has to bring its own trim.
+  the new options in it. Three of the five trimmed parameter descriptions
+  repeated words the tool's own description already carried; the other two
+  (`timings` on `browser_click` and `browser_batch`) are described by the
+  parameter's name alone, and the batch's "step and batch" scope is no longer
+  stated anywhere. No parameter, bound, default or behaviour changed. The next
+  option has to bring its own trim.
 - **`SC-007` measured**: `brief` is the first line in 9 of 9 gestures on the
   mirror; the median result is 19 bytes against 27 for the full answer. The
   saving is 0 bytes on the six single-line gestures and 55–57 bytes on the
