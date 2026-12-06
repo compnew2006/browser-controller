@@ -26,6 +26,14 @@ export interface DaemonOwnership {
   socketIdentity: FileIdentity | null;
   /** dev/ino of the daemon.json this daemon wrote — see releaseOwnedInfo. */
   infoIdentity: FileIdentity | null;
+  /**
+   * Open descriptor on the file this daemon owns, so its inode cannot be freed
+   * while the ownership is still being claimed — see pinOwnedFile. Null when
+   * the path cannot be opened (a unix socket path answers ENXIO) or on win32.
+   */
+  socketPin: number | null;
+  /** The same pin for daemon.json. */
+  infoPin: number | null;
 }
 
 /** Identity of a file on disk (device + inode), the way lock-file.ts uses it. */
@@ -45,7 +53,14 @@ export interface DaemonInfo {
 }
 
 export function createOwnership(): DaemonOwnership {
-  return { socket: false, info: false, socketIdentity: null, infoIdentity: null };
+  return {
+    socket: false,
+    info: false,
+    socketIdentity: null,
+    infoIdentity: null,
+    socketPin: null,
+    infoPin: null,
+  };
 }
 
 /** dev/ino of a path, or null when it does not exist. */
@@ -59,12 +74,67 @@ function statIdentity(path: string): FileIdentity | null {
 }
 
 /**
+ * Keep an open descriptor on a file this daemon owns.
+ *
+ * dev+ino alone is not a proof of ownership: an inode number is reused as soon
+ * as the inode is freed, so a file that replaced ours at the same path can
+ * wear our number (lock-file.ts notes the same hazard and defends against it
+ * with mtime, which does not help here — both files are written microseconds
+ * apart, inside one kernel tick). An open descriptor keeps the inode
+ * allocated, so nothing else can be given its number while we hold it, and
+ * fstat() on the descriptor stays a statement about OUR file.
+ *
+ * Returns null when the path cannot be opened — a bound unix socket answers
+ * ENXIO — or on win32, where an open handle would block another process from
+ * renaming over the file. The socket path in the daemon is still pinned: its
+ * listening descriptor keeps that inode alive for as long as the daemon serves
+ * it, and releaseOwnedSocket runs before the IPC server closes.
+ */
+function pinOwnedFile(path: string): number | null {
+  if (process.platform === 'win32') return null;
+  try {
+    return fs.openSync(path, 'r');
+  } catch {
+    return null;
+  }
+}
+
+function closePin(pin: number | null): void {
+  if (pin === null) return;
+  try {
+    fs.closeSync(pin);
+  } catch {
+    // Already closed.
+  }
+}
+
+/** Is the file at `path` the one this daemon pinned (or, unpinned, recorded)? */
+function stillOurs(
+  path: string,
+  recorded: FileIdentity | null,
+  pin: number | null,
+): boolean {
+  const current = statIdentity(path);
+  if (!current) return false;
+  if (pin !== null) {
+    try {
+      const mine = fs.fstatSync(pin);
+      return mine.dev === current.dev && mine.ino === current.ino;
+    } catch {
+      return false;
+    }
+  }
+  return !!recorded && recorded.dev === current.dev && recorded.ino === current.ino;
+}
+
+/**
  * Record that this daemon now owns the socket file it just bound. The file's
  * identity is kept so the removal can compare it (see releaseOwnedSocket).
  */
 export function markSocketOwned(socketPath: string, ownership: DaemonOwnership): void {
   ownership.socket = true;
   ownership.socketIdentity = statIdentity(socketPath);
+  ownership.socketPin = pinOwnedFile(socketPath);
 }
 
 /**
@@ -85,8 +155,11 @@ export function publishDaemonInfo(
   const tmp = `${infoPath}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(info, null, 2));
   fs.renameSync(tmp, infoPath);
+  // The previous publish's pin described the file this one just replaced.
+  closePin(ownership.infoPin);
   ownership.info = true;
   ownership.infoIdentity = statIdentity(infoPath);
+  ownership.infoPin = pinOwnedFile(infoPath);
 }
 
 /**
@@ -128,23 +201,31 @@ export function socketHasLiveOwner(socketPath: string): Promise<boolean> {
  *
  * Compare before remove: if the file was replaced after this daemon bound it
  * (same path, different inode), the file now belongs to somebody else and
- * this function leaves it alone. This is the same discipline lock-file.ts
- * applies to daemon.lock. When the identity cannot be established at all,
- * nothing is removed: an unproven file is somebody else's.
+ * this function leaves it alone. When the identity cannot be established at
+ * all, nothing is removed: an unproven file is somebody else's.
+ *
+ * The comparison is against the pinned descriptor when one could be opened
+ * (see pinOwnedFile) — dev+ino read from a path alone is not a proof, because
+ * a freed inode number is handed to the next file created at that path.
  *
  * Note: the daemon removes its own path BEFORE closing the IPC server,
  * because Node deletes the path itself when the server closes — and that
  * removal has no ownership check.
+ *
+ * Known limit: the check and the unlink are two steps, so a replacement that
+ * lands between them is still removed. Closing that window needs the
+ * rename-to-tombstone discipline reclaimLock uses; it is not done here.
  */
 export function releaseOwnedSocket(socketPath: string, ownership: DaemonOwnership): void {
   if (!ownership.socket) return;
-  const mine = ownership.socketIdentity;
-  const current = statIdentity(socketPath);
+  const recorded = ownership.socketIdentity;
+  const pin = ownership.socketPin;
   ownership.socket = false;
   ownership.socketIdentity = null;
-  if (!mine || !current || mine.dev !== current.dev || mine.ino !== current.ino) {
-    return;
-  }
+  ownership.socketPin = null;
+  const ours = stillOurs(socketPath, recorded, pin);
+  closePin(pin);
+  if (!ours) return;
   try {
     fs.unlinkSync(socketPath);
   } catch {
@@ -161,13 +242,14 @@ export function releaseOwnedSocket(socketPath: string, ownership: DaemonOwnershi
  */
 export function releaseOwnedInfo(infoPath: string, ownership: DaemonOwnership): void {
   if (!ownership.info) return;
-  const mine = ownership.infoIdentity;
-  const current = statIdentity(infoPath);
+  const recorded = ownership.infoIdentity;
+  const pin = ownership.infoPin;
   ownership.info = false;
   ownership.infoIdentity = null;
-  if (!mine || !current || mine.dev !== current.dev || mine.ino !== current.ino) {
-    return;
-  }
+  ownership.infoPin = null;
+  const ours = stillOurs(infoPath, recorded, pin);
+  closePin(pin);
+  if (!ours) return;
   try {
     fs.unlinkSync(infoPath);
   } catch {
