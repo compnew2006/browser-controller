@@ -114,14 +114,18 @@ describe('maintenance quality gates', () => {
     // ESLint deliberately turns `no-unused-vars` off for TypeScript ("the
     // TypeScript compiler owns symbol and type validation"), so these two
     // compiler flags are the ONLY thing that catches an unused local or an
-    // unused parameter. Flipping either one off opens a silent dead-symbol
-    // hole that no other gate in this repository would notice, and the
-    // deletion work this branch exists to finish would quietly stop being
-    // enforced. The point of this test is that the gate cannot be removed
-    // silently: it fails the moment somebody turns a flag off.
+    // unused parameter in the `mcp-server/src` program. They do NOT catch an
+    // export nobody imports: `noUnusedLocals` ignores exported declarations,
+    // so `getSessionPolicy` (mcp-server/src/tools/session-mode.ts:27) passes
+    // the gate silently, as no module imports it today. This test exists so
+    // the gate cannot be removed silently: it fails the moment somebody turns
+    // a flag off or repoints the build away from this tsconfig.
     const tsconfig = readJson('mcp-server/tsconfig.json');
     expect(tsconfig.compilerOptions.noUnusedLocals).toBe(true);
     expect(tsconfig.compilerOptions.noUnusedParameters).toBe(true);
+    const pkg = readJson('package.json');
+    expect(pkg.scripts.build).toContain('-p mcp-server/tsconfig.json');
+    expect(pkg.scripts.typecheck).toContain('-p mcp-server/tsconfig.json');
   });
 
   it('enforces the quality and security commands in CI', () => {
