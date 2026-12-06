@@ -62,13 +62,16 @@ export default defineConfig({
           statements: 82,
         },
 
-        // Measured 95.48% / 96.16% / 85.74% / 90.91% over the 47 memory
+        // Measured 95.45% / 96.41% / 85.44% / 90.84% over the 41 memory
         // sources: the capture, policy and queue paths are well exercised.
-        // 32 of 833 memory functions are still unreached, 10 of them in the
-        // knowledge-* modules, which no tool is wired to yet, so nothing
-        // outside their own tests calls their store adapters. That leaves only
-        // 0.16pp between reality and the 96 floor: the next memory module that
-        // lands untested trips this gate.
+        // 27 of 754 memory functions are still unreached. Every memory module
+        // left in the tree is reachable from a production entry point, so what
+        // is missing is untested branches inside live code, not code that
+        // nothing calls. map-admin.ts contributes one function that some runs
+        // reach and others do not, so the measured figures move about 0.15pp
+        // from run to run. That leaves only about 0.41pp between reality and
+        // the 96 floor: the next memory module that lands untested trips this
+        // gate.
         'mcp-server/src/memory/**/*.ts': {
           lines: 94,
           functions: 96,

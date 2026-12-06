@@ -25,9 +25,9 @@ describe('isolated site knowledge store', () => {
 
   it('can recheck trusted asynchronous policy state under the store lock', async () => {
     // The knowledge policy store went with the unwired knowledge surface. What
-    // this test still proves is the store's own contract: the commit guard may
-    // be asynchronous and is re-read while the write holds the shared queue.
-    let policy = { enabled: true };
+    // this test still proves is narrower: a commit guard may be asynchronous,
+    // and the store awaits it before it writes the record.
+    const policy = { enabled: true };
     const store = new JsonKnowledgeStore(dir);
     await expect(store.put(record(), 0, { ...approved, validateCommit: async () => policy.enabled })).resolves.toBeUndefined();
     expect(await store.get('profile-a', record().origin)).toEqual(record());

@@ -4,6 +4,19 @@ description: "Dependency-ordered tasks for profile-scoped site knowledge"
 
 # المهام: ملف معرفة منظم لكل موقع
 
+> **Superseded — do not recreate the knowledge surface.** On branch
+> `chore/dead-code-and-gates` the site-knowledge read/write surface was deleted
+> from the tree: `mcp-server/src/memory/knowledge-context.ts`,
+> `knowledge-draft.ts`, `knowledge-policy-store.ts`, `knowledge-policy.ts`,
+> `knowledge-route.ts`, `knowledge-scope.ts` and `knowledge-service.ts` were
+> removed together with the exports they orphaned. Every unchecked task below
+> describes that surface and must **not** be used to bring it back; the
+> remaining knowledge modules (`knowledge-admin`, `knowledge-coordinator`,
+> `knowledge-deletion-coordinator`, `knowledge-deletion-journal`,
+> `knowledge-entry`, `knowledge-legacy-deletion`, `knowledge-record`,
+> `knowledge-store`) stay. This file is kept as the record of the intended
+> design, not as a work order.
+
 **Input**: [spec.md](spec.md)، [plan.md](plan.md)، [research.md](research.md)، [data-model.md](data-model.md)، [contracts/site-knowledge.md](contracts/site-knowledge.md)، [quickstart.md](quickstart.md)، [checklists/security.md](checklists/security.md).
 
 **الحالة**: قائمة للمراجعة؛ لا تفوّض التنفيذ أو النشر أو استخدام بيانات فعلية. الأسماء الجديدة للملفات والأدوات أدناه مسارات تنفيذ مقترحة، وليست ملفات قائمة.
