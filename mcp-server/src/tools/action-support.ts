@@ -212,6 +212,10 @@ export const actionOptionsShape = {
   // and the budget there is a hard contract (see docs/audit/09, F8-8:
   // trim, not raise).
   settle: z.enum(['fast', 'full', 'none']).optional().describe('Settle: fast/full/none'),
+  // The gesture result, shortened to its first line. Optional: without it the
+  // answer keeps every line it has today. The extension may still add a safety
+  // line after it (an open dialog, an intercepted file chooser).
+  brief: z.boolean().optional().describe('Brief: first line only'),
   expect: z.object({
     urlIncludes: z.string().optional(),
     textIncludes: z.string().optional(),

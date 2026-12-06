@@ -277,7 +277,7 @@ export const batchTool: ToolDefinition = {
     tabId: tabIdParam.optional(),
     maxChars: z.number().int().min(1_000).max(500_000).optional().describe('Cap on the batch\'s text; later steps are cut past it (default 120000)'),
     onError: z.enum(['stop', 'continue']).optional().describe('stop the batch (default) or run the rest and report every failure'),
-    timings: z.boolean().optional().describe('Include step and batch timings'),
+    timings: z.boolean().optional(),
     preflight: z.record(z.string(), z.unknown()).optional().describe('Caller evidence: kind, frozenColumns, mergedColumns, evidence; not a live check.'),
     actions: z
       .array(z.object({

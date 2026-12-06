@@ -390,6 +390,9 @@ async function fillField(tabId, input, field, rebound, expect = null, activityRe
  */
 export async function handleFill(params, _sessionId, _agentName, signal, activityRecorder, activityContext) {
   const { tabId, fields } = params;
+  // brief: the gesture result is shortened to its first line (spec 012, D2 /
+  // T7). The router may still add a safety line after it.
+  const brief = params.brief === true;
   if (!Array.isArray(fields) || fields.length < 1 || fields.length > 50) {
     throw new Error('INVALID_ARGUMENT: fields needs 1 to 50 entries');
   }
@@ -460,7 +463,8 @@ export async function handleFill(params, _sessionId, _agentName, signal, activit
     if (failed.length) {
       return { success: false, error: [`FILL_FAILED: ${failed.length} of ${fields.length} fields failed`, ...failed, ...settledLines, ...printLines, ...notes].join('\n') };
     }
-    return { success: true, text: [`filled ${fields.length} fields`, ...settledLines, ...printLines, ...notes].join('\n'), filled: fields.length, ...(settled.navigated ? { navigated: settled.navigated } : {}) };
+    const filledLines = [`filled ${fields.length} fields`, ...settledLines, ...printLines, ...notes];
+    return { success: true, text: brief ? filledLines[0] : filledLines.join('\n'), filled: fields.length, ...(settled.navigated ? { navigated: settled.navigated } : {}) };
   } finally {
     main.stop();
   }

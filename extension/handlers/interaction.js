@@ -178,15 +178,23 @@ async function watchedNavigation(navigationStarted) {
 /**
  * The answer of an input: its own lines, then what it navigated or opened, then the
  * notes (a ref re-found after the page changed: the last line of the reply).
+ *
+ * `brief` shortens the gesture result to its first line — the gesture itself,
+ * without what it navigated, opened or re-found, and without a later line of its
+ * own (the print request, the warning that a point is outside the viewport).
+ * The router may still add a safety line after it (an open dialog, an
+ * intercepted file chooser): those say what the page did, so they are not
+ * dropped.
  */
-function inputResult(lines, settled, data = {}, notes = []) {
+function inputResult(lines, settled, data = {}, notes = [], brief = false) {
   const out = [...lines];
   if (settled?.navigated) out.push(`navigated: ${settled.navigated}`);
   if (settled?.dialog) out.push(`dialog: ${dialogSummary(settled.dialog)}`);
   out.push(...notes);
   return {
     success: true,
-    text: out.join('\n'),
+    // The guard keeps an empty answer an empty string, as it was before brief.
+    text: brief ? (out[0] ?? '') : out.join('\n'),
     ...data,
     ...(settled?.navigated ? { navigated: settled.navigated } : {}),
     ...(settled?.dialog ? { dialog: settled.dialog } : {}),
@@ -224,7 +232,7 @@ async function refused(tabId, loc) {
  * (a background tab otherwise holds it until its next frame), and a move the page never got
  * is INPUT_BLOCKED.
  */
-async function hoverTo(tabId, input, target, mode = 'fast', activityContext) {
+async function hoverTo(tabId, input, target, mode = 'fast', activityContext, brief = false) {
   const urlBefore = await tabUrl(tabId);
   // The main frame is watched from before the move and until the settle is over:
   // a navigation the move started is seen, and no exit path leaves a listener behind.
@@ -254,7 +262,7 @@ async function hoverTo(tabId, input, target, mode = 'fast', activityContext) {
     if (after.moveSeen === false) return { success: false, error: inputBlockedError(`the mouse move to ${x},${y} on ${targetLabel(target)}`), at: { x, y } };
     // The page may have asked to print while the pointer moved over it.
     const printed = printRequestLine(await printRequestTracker(tabId).take());
-    return inputResult([`hovered ${targetLabel(target)}`, ...outsideLines(loc), ...(printed ? [printed] : [])], settled, { input: 'cdp', at: { x, y } }, reboundNotes(loc, [target]));
+    return inputResult([`hovered ${targetLabel(target)}`, ...outsideLines(loc), ...(printed ? [printed] : [])], settled, { input: 'cdp', at: { x, y } }, reboundNotes(loc, [target]), brief);
   } finally {
     main.stop();
   }
@@ -272,7 +280,7 @@ async function hoverTo(tabId, input, target, mode = 'fast', activityContext) {
  * over instead of starting its own (interceptDrags) and the rest of the gesture is
  * dragenter / dragover / drop at the same points.
  */
-async function dragBetween(tabId, input, from, to, mode = 'fast', activityContext) {
+async function dragBetween(tabId, input, from, to, mode = 'fast', activityContext, brief = false) {
   const pair = async () => {
     const a = await measureTarget(tabId, from);
     if (a.error) return { error: a.error };
@@ -382,7 +390,7 @@ async function dragBetween(tabId, input, from, to, mode = 'fast', activityContex
     const settled = await settle(tabId, urlBefore, null, await effectiveSettle(mode, activityContext, () => main.facts.started), () => main.facts.started);
     const printed = printRequestLine(await prints.take());
     const lines = [`dragged ${targetLabel(from)} → ${targetLabel(to)}`, ...(html5 ? ['html5: the page started a drag; dragenter, dragover and drop were sent'] : []), ...(printed ? [printed] : [])];
-    return inputResult(lines, settled, { input: 'cdp', from: pointOf(a), to: pointOf(b), ...(html5 ? { html5: true } : {}) }, rebound);
+    return inputResult(lines, settled, { input: 'cdp', from: pointOf(a), to: pointOf(b), ...(html5 ? { html5: true } : {}) }, rebound, brief);
   } finally {
     main.stop();
   }
@@ -395,6 +403,8 @@ async function dragBetween(tabId, input, from, to, mode = 'fast', activityContex
  */
 export async function handleClick(params, _sessionId, _agentName, signal, activityRecorder, activityContext) {
   const { tabId, target, button = 'left', count, modifiers = [], hover = false, dragTo } = params;
+  // brief: the answer is the gesture line alone (spec 012, D2 / T7).
+  const brief = params.brief === true;
   const mode = settleMode(params);
   const timings = params.timings === true ? {} : null;
   const measure = async (name, fn) => {
@@ -415,8 +425,8 @@ export async function handleClick(params, _sessionId, _agentName, signal, activi
   assertInputReady(tabId, signal);
   const input = inputSession(tabId, await requireSender(tabId, timings), signal, activityRecorder);
   try {
-    if (hover) return withTimings(await measure('interaction_ms', () => hoverTo(tabId, input, target, mode, activityContext)));
-    if (dragTo != null) return withTimings(await measure('interaction_ms', () => dragBetween(tabId, input, target, dragTo, mode, activityContext)));
+    if (hover) return withTimings(await measure('interaction_ms', () => hoverTo(tabId, input, target, mode, activityContext, brief)));
+    if (dragTo != null) return withTimings(await measure('interaction_ms', () => dragBetween(tabId, input, target, dragTo, mode, activityContext, brief)));
 
     const urlBefore = await tabUrl(tabId);
     const aim = { target, expect };
@@ -476,7 +486,7 @@ export async function handleClick(params, _sessionId, _agentName, signal, activi
     }
     return withTimings(inputResult([`clicked ${targetLabel(target)}${loc.onLabel ? ' via label' : ''}`, ...outsideLines(loc), ...downloaded, ...(printed ? [printed] : [])], settled, {
       input: 'cdp', at: pointOf(loc), ...(main.facts.download ? { download: { url: main.facts.url, filename: main.facts.filename } } : {}),
-    }, reboundNotes(loc, [target])));
+    }, reboundNotes(loc, [target]), brief));
   } finally {
     input.close();
   }
@@ -491,6 +501,8 @@ export async function handleClick(params, _sessionId, _agentName, signal, activi
  */
 export async function handleType(params, _sessionId, _agentName, signal, activityRecorder, activityContext) {
   const { tabId, target, text, key, clear = false, submit = false } = params;
+  // brief: the answer is the gesture line alone (spec 012, D2 / T7).
+  const brief = params.brief === true;
   if (target !== undefined) parseTarget(target);
   if (!text && key == null && !clear && !submit) throw new Error('INVALID_ARGUMENT: browser_type needs text, key, clear or submit');
   const combos = key == null ? null : keyCombosOf(key);
@@ -571,7 +583,7 @@ export async function handleType(params, _sessionId, _agentName, signal, activit
       input: 'cdp',
       ...(typed != null ? { typed } : {}),
       ...(outputValue != null ? { value: outputValue } : {}),
-    }, target === undefined ? [] : reboundNotes(loc, [target]));
+    }, target === undefined ? [] : reboundNotes(loc, [target]), brief);
   } finally {
     main.stop();
     input.close();

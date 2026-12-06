@@ -457,9 +457,9 @@ See [`agent-config/`](agent-config/) for manual installation or to customize the
 | [`browser_safety`](#browser_safety) | Optional per-session rules to allow, ask or block submit, delete and upload actions by site |
 | [`browser_vault`](#browser_vault) | Request a private, extension-owned save, list, unlock or login fill; the owner approves each site once |
 | [`browser_logs`](#browser_logs) | A tab's console messages (with uncaught errors and stacks) and network requests; one request in full; response bodies on request |
-| [`browser_click`](#browser_click) | Trusted click on a target or at `x,y`; `hover`, `dragTo`, `button`, `count`, `modifiers` |
-| [`browser_type`](#browser_type) | Type text into a target or the focused field; one key, a combo or several keys in order; `clear`, `submit` |
-| [`browser_fill`](#browser_fill) | Up to 50 form fields in one call: text, date/time/colour/range, select, checkbox, radio, switch, file input (absolute paths) |
+| [`browser_click`](#browser_click) | Trusted click on a target or at `x,y`; `hover`, `dragTo`, `button`, `count`, `modifiers`, `brief` |
+| [`browser_type`](#browser_type) | Type text into a target or the focused field; one key, a combo or several keys in order; `clear`, `submit`, `brief` |
+| [`browser_fill`](#browser_fill) | Up to 50 form fields in one call: text, date/time/colour/range, select, checkbox, radio, switch, file input (absolute paths); `brief` |
 | [`browser_scroll`](#browser_scroll) | Wheel-scroll at a point or the page, or bring a target into view |
 | [`browser_wait`](#browser_wait) | Wait for a target to appear (or disappear), a URL, or a delay |
 | [`browser_evaluate`](#browser_evaluate) | Run JavaScript like the DevTools console: top-level `await`, `return` in statement bodies, over CDP |
@@ -564,12 +564,14 @@ Settings live for the current MCP session and reset when it ends. `ask` uses MCP
 - `expect`: optional `{urlIncludes, textIncludes}` postcondition. The page is checked after the click returns, and then polled for up to 1.5 s, so a page that redraws a moment later still meets it. A mismatch reports `EXPECTATION_FAILED` (an unavailable snapshot reports `EXPECTATION_UNAVAILABLE`); the click already happened, so inspect the page before retrying. Use `browser_wait` for delayed page changes.
 - `observe: "diff"`: include added and removed snapshot lines in the structured receipt.
 - `hover` (false): move the pointer only. `dragTo`: a second target; the press is at `target`, the release at `dragTo`, with 10 moves between. Any text selection is cleared before the press, and the tab keeps drawing frames while the drag runs, so a drag in a background tab takes about as long as in a visible one. When the page starts an HTML5 drag (`draggable="true"`, a link, an image), Chrome hands it back instead of starting its own, and the rest of the gesture is sent as `dragenter`, `dragover` and `drop` at the same points; the result then has an `html5:` line. `hover` and `dragTo` cannot be combined.
+- `brief` (false): return the gesture line alone — `clicked <target>` — without the lines after it (where it navigated, the print request, the warning for a point outside the viewport). A `dialog:` or `fileChooser:` line is still added when the page opened one, because that says what the page did. Without it the result keeps every line it has today.
 
 The target is checked first: hidden, disabled or covered elements fail (`ELEMENT_HIDDEN`, `ELEMENT_DISABLED`, `ELEMENT_COVERED`) and nothing is clicked. A target already in full view is not scrolled. After a scroll, or while a CSS animation or transition runs on the target or an element around it, the target is measured again until it holds still (up to 1 s). The click is a trusted mouse event at the element's centre; a press that lands on another element (the target moved) fails `CLICK_MISSED`, and a press the page never got fails `INPUT_BLOCKED`. Within 300 ms after the press the result reports `navigated: <url>` or `dialog: <type> "<message>"`, so a click that opens an alert never hangs the call. When the click started a page load that has no response yet, the call waits up to 2 s more for it. A response that is a file (`Content-Disposition: attachment`) adds `download: true (file <name>); Chrome saves it to the Downloads folder, the tab did not navigate` and a `download` field; a slower navigation is reported as `navigated:`. A point outside the viewport gets a warning line.
 
 ### `browser_type`
 
 - `tabId` (required); `target`; `text`; `key`; `clear` (false); `submit` (false); optional `expect: {urlIncludes, textIncludes}` and `observe: "diff"`. Give at least one of `text`, `key`, `clear` or `submit`.
+- `brief` (false): return the gesture line alone — `typed N chars into <target>` — without the `value: "…"` read-back.
 
 With `target`, the element is focused by a trusted click first if it is not focused yet. Controls a click would change (a slider, checkbox, radio, select, button or link) are focused without a click. Without it, `text` and `clear` go to the focused field (`NO_FOCUS` if none is a field); a `key` alone goes to whatever has focus. `clear` selects all and deletes. `text` is inserted in one step. `key` is one key or a combo (`Enter`, `Tab`, `Escape`, `ArrowDown`, `Control+a`, `Shift+Tab`), or several separated by spaces, pressed in order (`ArrowDown ArrowDown Enter`). Every name is checked before anything is sent: an unknown name fails `UNKNOWN_KEY`. A dialog that a key opens ends the sequence, and the result reads `pressed N of M keys`. In a combo the modifiers are held like a person holds them: each one's own keydown first, its keyup last. `Control+a` and `Meta+a` select all in the focused field on every OS. `submit` presses Enter last. A dialog that the input opens is reported in a `dialog:` line, and the call returns at once. The result gives `typed N chars into <target>` and `value: "…"` (the first 100 characters; a password field shows `••••`, or `""` when it is empty). A read-only field fails `ELEMENT_READONLY` before anything is typed. Text that leaves the value unchanged fails `VALUE_NOT_SET` with the value the field kept (and its `maxlength` when it is full). A click or key the page never got fails `INPUT_BLOCKED`.
 
@@ -577,6 +579,7 @@ With `target`, the element is focused by a trusted click first if it is not focu
 
 - `tabId` (required); `fields` (1–50 entries of `{target, value}`; `value` is a string, a number, a boolean or an array of strings).
 - Optional `expect: {urlIncludes, textIncludes}` checks the resulting page; `observe: "diff"` adds a compact snapshot diff to the structured receipt.
+- `brief` (false): return the gesture line alone — `filled N fields` — without the lines after it (where the page navigated, the notes).
 
 Each field is handled by its kind:
 

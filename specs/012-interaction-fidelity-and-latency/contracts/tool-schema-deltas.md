@@ -56,17 +56,29 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "brief",
   "title": "brief",
-  "description": "Return only the first line of the gesture result.",
-  "type": "boolean",
-  "default": false
+  "description": "Brief: first line only",
+  "type": "boolean"
 }
 ```
 
 `default: false` — **معتمد (T091): اختياري**. يُبقي الشكل المطوّل، فلا ينكسر وكيل يقرأه اليوم. لا وكيل يعتمد الاختصار الآن، وتغيير الشكل الافتراضي كسرٌ لمستدعٍ يحلّل النتائج مقابل مكسب توكنز في بند P3.
 
-**آلية التنفيذ**: `inputResult(lines, settled, data, notes)` في `extension/handlers/interaction.js:101-113` يبني `out = [...lines]` ثم يضيف `navigated:` ثم `dialog:` ثم `notes`، ويُرجع `text: out.join('\n')`. `brief: true` يعني `text: out[0]` — سطر الإيماءة وحده.
+> **تعديل على نصّ العقد (2026-12-06، T092–T100) — مسجَّل لا مُبتلَع.** الشكل المُنفَّذ يختلف عن الـJSON أعلاه في موضعين، والفرق **قِيس** لا مقدَّر:
+>
+> | | نصّ العقد | الشكل المُنفَّذ | لماذا |
+> |---|---|---|---|
+> | الوصف | `Return only the first line of the gesture result.` | `Brief: first line only` | سقف `tools/list` (22 000، قرار «trim, not raise» — `docs/audit/09` F8-8) |
+> | الافتراضي | `"default": false` منشور | **لا افتراضي منشور** (غيابه = `false` سلوكًا) | نشر `default` يجعل zod يُخرج `false` بدل `undefined`، فينكسر شرط «اختياري» الموثّق أدناه |
+>
+> **الحساب (مقيس في جلسة 2026-12-06)**: حمولة `tools/list` = **21 959** محرفًا (**41 تحت** السقف) بالشكل المُنفَّذ، و**22 088** (**88 فوق** السقف) لو نُشر الوصف والافتراضي كما في نصّ العقد الحرفي. أي أن **نصّ العقد الحرفي غير قابل للنشر** تحت هذا السقف — التعديل مُجبَر لا مُختار. والفارق بين المقياسين **129** محرفًا؛ ومعه قُصّت **أوصاف معاملات مكرّرة فقط** (لا معامل ولا حدّ ولا افتراضي ولا سلوك): `browser_snapshot.delta` · `browser_click.timings` · `browser_batch.timings` · `browser_navigate.url` · `browser_site_map.origin` — ونصُّ كلّها محمول في وصف أداتها نفسه. **ووصف `browser_memory_policy.path` أُعيد** لأن قصّه كان قد أسقط ذكر `map_*`.
+>
+> **شرط الاختيارية يبقى كما هو**: `brief` **غائب** يعني «بلا اختصار» (لا `false` ولا `true`)؛ والشكل المطوّل هو الافتراضي. الاختبار `tests/action-brief.test.ts` يثبّت هذا (`click.brief` غير معرَّف عند غيابه، والنصّان متطابقان).
 
-**مسار التمرير**: `actionHandler` في `mcp-server/src/tools/action-support.ts:332` يفكّك `const { expect, observe, rejectTarget, ...actionParams } = params;`، فـ`brief` يصل الامتداد عبر الباقي دون تعديل في `actionHandler`. البوابة الوحيدة هي مخطط `.strict()`.
+**آلية التنفيذ**: `inputResult(lines, settled, data, notes, brief = false)` في `extension/handlers/interaction.js` يبني `out = [...lines]` ثم يضيف `navigated:` ثم `dialog:` ثم `notes`، ويُرجع `text: brief ? (out[0] ?? '') : out.join('\n')`. `brief: true` يعني سطر الإيماءة وحده. الحارس `?? ''` يبقي شكل الإجابة الفارغة كما قبل التغيير (`''` لا `undefined`).
+
+**سطر الأمان الذي يضيفه الراوتر**: الراوتر (`extension/dispatch/router.js`) يضيف `dialog:`/`fileChooser:` **بعد** أن اختصر المعالج النصّ، فتبقى هذه الأسطر في النتيجة المختصرة: هي تصف ما فعلته الصفحة (نافذة مفتوحة، منتقي ملفات اعترَض) فلا تسقط. **ما يسقط مع `brief`**: كل سطر بعد الأول — `navigated:`، وسطر الطباعة (`print: …`)، وتحذير `warning: point is outside the viewport`، و`download:`، وملاحظات إعادة الربط. الوكيل الذي يحتاجها يطلب النتيجة المطوّلة (بلا `brief`).
+
+**مسار التمرير**: `actionHandler` في `mcp-server/src/tools/action-support.ts` يفكّك `const { expect, observe, rejectTarget, ...actionParams } = params;`، فـ`brief` يصل الامتداد عبر الباقي دون تعديل في `actionHandler`. البوابة الوحيدة هي مخطط `.strict()`. وخطوة الدفعة تمرّره كما هي: `actions[].params` يبقى `record` حرًّا، لكن التحقق يأتي من مخطط الأداة الداخلي — واتفاقُه مغطّى باختبار في `tests/action-brief.test.ts` (القانون 1 في `docs/lessons.md`).
 
 ## 4. `BC_RATE_LIMIT_PER_MIN` (T5)
 
@@ -101,7 +113,7 @@ print: requested (window.print); the native print dialog was suppressed
 
 **المصادر المسموحة فقط**: `window.print`، `execCommand:print`، `execCommand:printpreview`، `execCommand:saveas`. السمة `data-bc-print` يكتبها **الصفحة نفسها**، فأي قيمة أخرى فيها هي الصفحة تتكلم إلى الوكيل — **تُسقَط**، فلا يصل نصٌّ غريب ولا سطر ثانٍ إلى نتيجة الإيماءة. المصادر المكرّرة تُدمج، فالسطر يبقى قصيرًا.
 
-**مع `brief: true`**: `brief` هو بند T7 (Phase D) **غير منفَّذ بعد**، فلا أثر له اليوم. حين يُنفَّذ (السطر الأول فقط)، سطر `clicked …` هو الأول، فيختفي سطر الطباعة مع بقية الأسطر — كما يحدث لأسطر `download:` و`notes`.
+**مع `brief: true` (مُنفَّذ 2026-12-06، T092–T100)**: سطر الطباعة **يسقط** مع الاختصار — هو سطرٌ بعد سطر الإيماءة، و`brief` يبقي السطر الأول وحده (انظر §3).ومن أراد قراءته يطلب النتيجة المطوّلة (بلا `brief`). **وهذا مقصود**: الاختصار يكلّف سطرًا واحدًا من كل إيماءة، والطباعة نادرة.
 
 **الجسر**: `data-bc-print` على `<html>` — السمة الوحيدة التي يشترك فيها عالم الصفحة والعالم المعزول للامتداد. **كل الإطارات مشمولة**: التثبيت والقراءة بـ`allFrames`، لأن الامتداد ينقر داخل إطارات same-origin ولكل إطار `window.print` خاصة به. الطلبات المعلّقة محدودة بثمانية إدخالات لكل مستند، فلا تنمو السمة بلا حدّ.
 
