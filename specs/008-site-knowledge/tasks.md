@@ -9,12 +9,18 @@ description: "Dependency-ordered tasks for profile-scoped site knowledge"
 > from the tree: `mcp-server/src/memory/knowledge-context.ts`,
 > `knowledge-draft.ts`, `knowledge-policy-store.ts`, `knowledge-policy.ts`,
 > `knowledge-route.ts`, `knowledge-scope.ts` and `knowledge-service.ts` were
-> removed together with the exports they orphaned. Every unchecked task below
-> describes that surface and must **not** be used to bring it back; the
+> removed together with the exports they orphaned. The unchecked tasks that
+> describe that surface must **not** be used to bring it back; the
 > remaining knowledge modules (`knowledge-admin`, `knowledge-coordinator`,
 > `knowledge-deletion-coordinator`, `knowledge-deletion-journal`,
 > `knowledge-entry`, `knowledge-legacy-deletion`, `knowledge-record`,
-> `knowledge-store`) stay. This file is kept as the record of the intended
+> `knowledge-store`) stay. Other unchecked tasks do not describe the deleted
+> surface — for example the ones that introduce new modules
+> (`knowledge-query.ts`, `knowledge-backup.ts`, `knowledge-import.ts`,
+> `knowledge-summary.ts`) and the ones that update `README.md`, `SECURITY.md`
+> and the operations-recovery docs, measure p95, run the checks, review the
+> diff and refresh the codebase-memory index — and they are not cancelled by
+> that deletion. This file is kept as the record of the intended
 > design, not as a work order.
 
 **Input**: [spec.md](spec.md)، [plan.md](plan.md)، [research.md](research.md)، [data-model.md](data-model.md)، [contracts/site-knowledge.md](contracts/site-knowledge.md)، [quickstart.md](quickstart.md)، [checklists/security.md](checklists/security.md).

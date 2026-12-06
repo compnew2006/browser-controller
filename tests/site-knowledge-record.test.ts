@@ -86,6 +86,27 @@ describe('site knowledge record boundary', () => {
     expect(() => validateKnowledgeRecord(value)).toThrow();
   });
 
+  it('accepts an absolute source reference without credentials, query or fragment', () => {
+    const value = record();
+    (value.entries as Array<Record<string, unknown>>)[0]!.sourceReference = 'https://example.invalid/evidence';
+    expect(validateKnowledgeRecord(value)).toEqual(value);
+  });
+
+  it.each([
+    ['a non-http protocol', 'ftp://example.invalid/x'],
+    ['a value that is not a URL', 'not-a-url'],
+  ])('rejects a source reference with %s', (_case, sourceReference) => {
+    const value = record();
+    (value.entries as Array<Record<string, unknown>>)[0]!.sourceReference = sourceReference;
+    try {
+      validateKnowledgeRecord(value);
+      throw new Error('expected rejection');
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'INVALID_ARGUMENT' });
+      expect(String(error)).not.toContain(sourceReference);
+    }
+  });
+
   it('rejects known synthetic secrets without echoing them', () => {
     const value = record();
     const marker = 'password=synthetic-example-123';
