@@ -37,5 +37,6 @@ Use scoped Conventional Commits, e.g. `refactor(vault): ...` or `docs(audit): ..
 - Credential Vault persists browser-scoped encrypted files and local recovery snapshots; the portable-backup plan keeps transfer state in bounded memory.
 
 ## Recent Changes
+- 012-interaction-fidelity-and-latency (phases A–D merged): the agent cursor no longer changes the page's id fingerprint (it carries a data attribute, not an id); a drag starts its gesture inside the pressed element; a trusted print guard reports a print request instead of hanging; the settle is adaptive (`fast` / `full` / `none`); the per-client rate limit is 600 calls/min (measured on the 216-page sweep: 2314 calls, 0 rejections, 3.9 minutes, against 2333 calls and 19 rejections in 19.3 minutes at the old limit); and `brief: true` returns the gesture result's first line. Every phase had an independent review, and the owner's decisions are recorded in `docs/adr/0009-the-gesture-contract-and-the-call-budget.md`.
 - 008-site-knowledge (plan, security checklist, and dependency-ordered tasks prepared for review; execution remains gated by owner review and P0 UI proof).
 - 010-portable-vault-backup (tasks stage): Approved plan for passphrase-protected export/import using existing crypto and private vault transport; implementation has not started.

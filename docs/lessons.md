@@ -1,6 +1,6 @@
 # Engineering laws
 
-Four rules this codebase learned the hard way. Each one cost a real defect, and
+Five rules this codebase learned the hard way. Each one cost a real defect, and
 each one is now enforced by something that fails loudly instead of by a
 reviewer's memory.
 
@@ -13,6 +13,7 @@ mechanism behind it. A law without a mechanism is a wish.
 | 2 | "Fail the call" must mean *cancel the work*, not *forget we asked*. If cleanup only updates bookkeeping, the side effect is still live. | one `AbortController` per call in `mcp-server/src/daemon.ts`; the close handler aborts it, the bridge honours it and stops retrying |
 | 3 | A comment is a promise to the next reader. If the code does not do what the comment says, fix one of them — never ship the contradiction. | reviewed in `docs/audit/`; the extension's buffer docs state the in-memory-only behaviour instead of claiming persistence |
 | 4 | Co-locate policy with the thing it describes. A parallel table is a license to forget. | idempotency and timeouts are derived from the tool registry in `mcp-server/src/tools/index.ts`, not kept in a second hand-maintained table |
+| 5 | An extension's own decoration must not change what the page reports to anyone else. Hiding it from our own view is not enough — it must not alter the page's own attributes. | `tests/agent-cursor.test.ts` (the cursor carries a data attribute and no id) and `tests/dom-fingerprint.test.ts` (`isExtensionNode` covers the marked element wherever it lives) |
 
 ## Where these came from
 
@@ -51,9 +52,23 @@ a retry would have silently lost messages. The fix annotates each tool
 definition and derives the lookups from the registry, so a new tool forces the
 author to make the call.
 
+**2026-12-05 — the agent cursor changed the page's id space.** The cursor was
+injected with `id="__bc-agent-cursor"`. Every tool that reads the page
+excluded it (`isExtensionNode`), so our own view looked right — but the page's
+raw `[id]` set gained an entry the page never had, and an agent reading the
+page's ids saw a change the page never made. On the 216-page sweep the raw
+fingerprint changed 598 times against 447 neutral: 151 spurious changes on 96
+pages. It was reproduced in real Chrome before the fix: after the first click
+`__bc-agent-cursor` appeared in the `[id]` space, so `rawChanged` was true
+while `neutralChanged` was false. The fix moved the marker to a data attribute
+(`data-bc-cursor`) and left the cursor with no id at all; the exclusion filter
+matches the marker as well as the id, so the cursor stays out of the tool's
+view wherever it lives. After the fix the same sweep changed 457 times raw and
+457 times neutral — zero spurious changes.
+
 ## Adding a law
 
-When a defect teaches something that does not fit the four above, add it here
+When a defect teaches something that does not fit the five above, add it here
 with the same shape: the trap, what reality turned out to be, the fix that
 worked, the law, and the mechanism that now enforces it. A law without a
 mechanism does not belong in this file.

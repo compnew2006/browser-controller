@@ -22,6 +22,7 @@
 | 0006 | `0006-the-counter-outside-the-anonymity-gate.md` | The hidden-control counter sits outside the anonymity gate | `proposed` | fact «شكل النموذج» يمرّ من بوابة التعتيم كأي fact، أما عدّاد عناصر التحكّم المخفية فلا يمرّ بها، ويتبع قاعدة الزيارة. |
 | 0007 | `0007-attributing-a-failed-action.md` | A failed action is attributed through the last observed read of its tab | `proposed` | خدمة الذاكرة تحتفظ بذاكرة تبويبات خاصة بها (آخر أصل ومسار وحكم تعتيم، 64 تبويبًا و120 ثانية)، ولا يُنسب شيء لتبويب لم يُقرأ قط. |
 | 0008 | `0008-the-shape-gate-is-a-switch.md` | The shape's gate is a switch, not a baked-in decision | `proposed` | بوابة الشكل خيار صريح `ShapeGate` (`option1` افتراضيًا) بدل قرار مدفون في الكود، فيصبح تغييرُه قلب مفتاح لا إعادة كتابة. |
+| 0009 | `0009-the-gesture-contract-and-the-call-budget.md` | The gesture contract and the call budget | `accepted` | عقود الإيماءة الثلاثة في ميزة 012: حدّ المعدل **600** نداء/دقيقة (و`0` تعطيل صريح، والمصدر الواحد `core/rate-limit.ts`)، وافتراضي `settle` = `fast`، و`brief` اختياري بلا افتراضي منشور — مع ما بقي معلّقًا على قرار المالك. |
 
 ---
 
