@@ -107,6 +107,7 @@ describe('maintenance quality gates', () => {
       lint: expect.any(String),
       'test:coverage': expect.any(String),
       'security:audit': expect.any(String),
+      'arch:cycles': expect.any(String),
     }));
   });
 
@@ -133,5 +134,6 @@ describe('maintenance quality gates', () => {
     expect(ci).toContain('npm run lint');
     expect(ci).toContain('npm run test:coverage');
     expect(ci).toContain('npm run security:audit');
+    expect(ci).toContain('npm run arch:cycles');
   });
 });
