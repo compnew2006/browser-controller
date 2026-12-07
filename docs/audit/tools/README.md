@@ -62,13 +62,15 @@ After phase 1 of the plan, `exactGroups` must drop; after phase 5, `unusedExport
 ## Dependency note
 
 `extract2.cjs` requires `@babel/parser`, and it is now a **declared devDependency** at
-`^7.29.9` (`package.json`). The copy the tool loads is the top-level one: `extract2.cjs`
+`^8.1.5` (`package.json`). The copy the tool loads is the top-level one: `extract2.cjs`
 path-joins `node_modules/@babel/parser` against the repository root rather than resolving
-the bare specifier. That top-level copy is `7.29.9` — hoisted for `magicast` (which
-`@vitest/coverage-v8` depends on) and now also the version the declared range resolves
-to. The `8.1.3` copies are nested under `@babel/core` and its children, so they are not
-what this tool parses with. The declared range is a caret, not a pin: `npm install`
-or `npm update` can move the top-level copy within 7.x, so if the script starts
+the bare specifier. `package-lock.json` pins that top-level copy to `8.1.5`, which is the
+version `@babel/core` and its children (`generator`, `template`, `traverse`) all require,
+so they share it and nothing is nested under `@babel/core`. `magicast` (which
+`@vitest/coverage-v8` depends on) still requires `^7.29.7`, which 8.x cannot satisfy, so
+npm nests `7.29.17` under `node_modules/magicast/node_modules/@babel/parser`; that copy
+is not what this tool parses with. The declared range is a caret, not a pin: `npm install`
+or `npm update` can move the top-level copy within 8.x, so if the script starts
 failing with `Cannot find module '@babel/parser'`, `npm ls @babel/parser` shows what
 is actually installed. (`npm ci` installs exactly the tree in `package-lock.json`
 and never moves a version within a range.)
@@ -76,4 +78,5 @@ and never moves a version within a range.)
 Note that the parser's shape for a dynamic import differs between the two major
 versions: 7.x parses `import('…')` as a `CallExpression` whose callee is an `Import`
 node, while 8.x parses it as an `ImportExpression`. `extract2.cjs` records both, so the
-graph does not depend on which one is installed.
+graph does not depend on which one is installed — including on a tree that was installed
+before the range moved to 8.x and still has a 7.x copy at the top-level path.

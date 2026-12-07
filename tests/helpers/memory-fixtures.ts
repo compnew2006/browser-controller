@@ -328,7 +328,10 @@ export function readPolicy(stateDir: string): MemoryPolicy | null {
 export function writePolicy(stateDir: string, policy: MemoryPolicy): void {
   const dir = path.dirname(policyPath(stateDir));
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(policyPath(stateDir), JSON.stringify(policy, null, 2));
+  // Same reason as the product writer: `readPolicy` refuses a file another user
+  // can write, so a fixture that lets the shell's umask choose the mode turns
+  // memory off under a group-writable umask (0007, 0002).
+  fs.writeFileSync(policyPath(stateDir), JSON.stringify(policy, null, 2), { mode: 0o600 });
 }
 
 /** Convenience: an enabled policy with no exclusions or deletions, for tests that just need memory on. */

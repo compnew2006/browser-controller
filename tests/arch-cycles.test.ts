@@ -134,6 +134,10 @@ describe('the import-cycle checker', () => {
     // the tree, and an unresolved edge (the three imports that point into
     // `mcp-server/dist/`, which exists only after a build) must not fail the
     // gate, so the assertion is the exit code and the allowed cycle itself.
+    // The two spawns below declare 120 s and 60 s, so this case gets their sum
+    // as its own timeout: vitest's 5 s default would otherwise kill a run the
+    // spawns themselves allow. The real tree takes about 2 s here and was
+    // measured at up to 6.3 s on a slower machine.
     const dir = makeTempDir();
     const collected = spawnSync(process.execPath, [COLLECTOR, ROOT, dir], {
       encoding: 'utf8',
@@ -143,5 +147,5 @@ describe('the import-cycle checker', () => {
     const run = runChecker(dir);
     expect(run.status).toBe(0);
     expect(run.stdout).toMatch(ALLOWED_CYCLE_LINE);
-  });
+  }, 180_000);
 });

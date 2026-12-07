@@ -18,12 +18,13 @@ description: "Dependency-ordered tasks for profile-scoped site knowledge"
 > deleted test file, or a deleted export are cancelled with the surface they
 > describe — `T027`, `T029`, `T032`, `T033`, `T037`, `T044`, `T048`, `T051`,
 > `T052`, `T058`, `T065` and `T071` — and so are the unchecked tasks that
-> presuppose a deleted module in their own wording without naming it: `T034`
-> (the deleted scope and policy generation), `T035` and `T040` (the deleted
-> drafts and the deleted service), `T036`, `T043` and `T054` (the deleted
-> drafts). The remaining unchecked tasks name none of the deleted modules,
-> test files or exports, and do not presuppose them; for example
-> the ones that introduce new modules
+> presuppose a deleted module in their own wording without naming it: `T025`
+> (the deleted prepare/preview/confirm/cancel lifecycle of the deleted drafts
+> and service), `T034` (the deleted scope and policy generation), `T035` and
+> `T040` (the deleted drafts and the deleted service), `T036`, `T043` and
+> `T054` (the deleted drafts). The remaining unchecked tasks name none of the
+> deleted modules, test files or exports, and do not presuppose them; for
+> example the ones that introduce new modules
 > (`knowledge-query.ts`, `knowledge-backup.ts`, `knowledge-import.ts`,
 > `knowledge-summary.ts`) and
 > the ones that update `README.md`, `SECURITY.md` and the

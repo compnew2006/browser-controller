@@ -364,7 +364,10 @@ describe('commit-time policy checks (AC-06, AC-11)', () => {
 
   it('treats a corrupt policy.json on disk as "corrupt" with the default policy reader', async () => {
     fs.mkdirSync(memoryDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(policyPath(memoryDir), '{"schemaVersion": 9}');
+    // The mode is explicit so the reader reaches the JSON: without it a
+    // group-writable umask makes the file unreadable, and the case would see an
+    // I/O failure instead of the corrupt content it is about.
+    fs.writeFileSync(policyPath(memoryDir), '{"schemaVersion": 9}', { mode: 0o600 });
     const queue = realQueue(new JsonMemoryStore(memoryDir));
     queue.enqueue(op());
     await queue.drain();

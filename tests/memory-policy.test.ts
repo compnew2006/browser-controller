@@ -38,7 +38,12 @@ afterEach(() => {
 
 function putRaw(content: unknown): void {
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(policyPath(dir), typeof content === 'string' ? content : JSON.stringify(content));
+  // The reader refuses a file another user can write (`readPolicy` checks
+  // `st.mode & 0o022`), so the mode is set here instead of being left to the
+  // shell's umask: under a group-writable umask (0007, 0002) a file created
+  // without one reads as MEMORY_UNAVAILABLE and every case below would assert
+  // the wrong code. The cases that need a loose file chmod it themselves.
+  fs.writeFileSync(policyPath(dir), typeof content === 'string' ? content : JSON.stringify(content), { mode: 0o600 });
 }
 
 function codeOf(fn: () => unknown): string | undefined {

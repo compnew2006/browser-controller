@@ -299,10 +299,14 @@ for (const file of files) {
     if (node.type === 'ImportExpression' && node.source && node.source.type === 'StringLiteral') {
       imports.push({ source: node.source.value, kind: 'dynamic-import', names: 0 });
     }
-    // The same dynamic import under the other parser shape. @babel/parser 8
-    // emits an ImportExpression node; the 7.x line this tool actually loads
-    // emits a CallExpression whose callee is an Import node, so a branch that
-    // only knows ImportExpression sees no dynamic import at all.
+    // The same dynamic import under the other parser shape. The declared range
+    // is ^8.1.5 and 8.x emits an ImportExpression node, which the branch above
+    // already records; 7.x emits a CallExpression whose callee is an Import
+    // node, so a branch that only knows ImportExpression sees no dynamic import
+    // at all. Both stay because this file path-joins the top-level
+    // node_modules/@babel/parser instead of resolving the bare specifier, so it
+    // parses with whatever copy sits at that path — a tree installed before the
+    // bump still has 7.x there.
     if (node.type === 'CallExpression' && node.callee && node.callee.type === 'Import' && node.arguments[0] && node.arguments[0].type === 'StringLiteral') {
       imports.push({ source: node.arguments[0].value, kind: 'dynamic-import', names: 0 });
     }
