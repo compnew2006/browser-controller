@@ -1,11 +1,13 @@
 /**
  * Page side of browser_snapshot. Self-contained: chrome.scripting serializes this function,
  * so helpers live inside it. Two passes: the printable tree (items), then the lines in page
- * order up to the budget. Refs are issued only for the lines that are printed.
+ * order up to the budget. A tree that does not fit keeps its head and its tail, each within
+ * half of the budget, with the gap between them marked. Refs are issued only for the lines
+ * that are printed.
  */
 export function snapshotPage(_target, _fb, _query, _max, _delta) {
   const D = globalThis.__bcDom;
-  if (!D || !D.labelsOf || !D.refFor || !D.peekRef || !D.resolveTarget || !D.pruneRegistry || !D.snapshotNameOf || !D.isSnapshotLandmark) return { __needDom: true };
+  if (!D || !D.labelsOf || !D.refFor || !D.peekRef || !D.refIssued || !D.resolveTarget || !D.pruneRegistry || !D.snapshotNameOf || !D.isSnapshotLandmark) return { __needDom: true };
   const genFallback = (globalThis.__browserControllerFallbackRuntime || {}).generateFallback || null;
   const url = location.href;
   const title = document.title || '';
@@ -190,32 +192,100 @@ export function snapshotPage(_target, _fb, _query, _max, _delta) {
     return pad + s;
   };
 
-  // Pass 2: lines in page order until the budget; a line that does not fit stops the cut.
+  /**
+   * The line that marks the gap between the head and the tail of a tree that did not fit.
+   * It is not a row: it starts with an ellipsis, carries no role, no name and no ref, and
+   * says that the lines above and below it are not neighbours.
+   */
+  const middleMarker = (chars) => `… middle omitted (${chars} chars): the lines above and below are not contiguous`;
+
+  // Pass 2: the lines in page order. A tree that fits in the budget is printed whole; one
+  // that does not is cut in two, the head keeping the earliest lines and the tail the
+  // latest ones, each within half of the budget. The gap between them is marked, so a
+  // reader can see that the two halves are not contiguous.
   const header = `page: ${title || '(untitled)'} — ${url}`;
   const out = [header];
-  let size = header.length;
   let truncated = false;
   let more = 0;
   const refs = [];
   const fallbacks = {};
   const pass = {};
+
+  // The line of every kept element, in page order: the context it prints and the ref it
+  // carries. An element that already has a ref keeps it; one that has none takes the next
+  // number the registry issues, in page order. The sizes below are therefore the sizes the
+  // lines would print with if the whole tree were printed: the head's and the gap's are
+  // the sizes they print, and the tail's own numbers can be shorter (the gap between the
+  // halves takes none), never longer.
+  const entries = [];
+  let counter = null; // the registry's counter, once a line needs a number of its own
   for (const i of indexes) {
     const it = items[i];
-    const ctx = !truncated && it.ia && !it.xo && (twins.get(`${it.role}|${it.name}`) || 0) > 1 ? D.rowContextOf(it.el) : '';
-    const ref = it.xo ? null : D.peekRef(it.el);
-    const line = lineOf(it, ref, ctx);
-    if (!truncated && size + line.length + 1 <= _max) {
-      const issued = it.xo ? null : D.refFor(it.el);
-      out.push(it.xo ? line : lineOf(it, issued, ctx));
-      size += line.length + 1;
-      if (!it.xo) {
-        refs.push({ ref: issued, role: it.role, name: it.name.slice(0, 60) });
-        try { if (genFallback) fallbacks[issued] = genFallback(it.el, pass); } catch { /* no descriptor: the ref still works while the element lives */ }
-      }
+    const ctx = it.ia && !it.xo && (twins.get(`${it.role}|${it.name}`) || 0) > 1 ? D.rowContextOf(it.el) : '';
+    const peeked = it.xo ? null : D.peekRef(it.el);
+    const known = !it.xo && D.refIssued(peeked);
+    // A line without a ref is peeked as the number it will get (e${counter + 1}), so the
+    // counter follows from that one number.
+    if (!known && !it.xo && counter === null) counter = Number(String(peeked).slice(1)) - 1;
+    entries.push({ it, ctx, known, peeked, ref: null, line: '', size: 0 });
+  }
+  let number = counter === null ? 0 : counter;
+  let total = 0;
+  for (const entry of entries) {
+    if (!entry.it.xo && !entry.known) {
+      number += 1;
+      entry.ref = `e${number}`;
     } else {
-      truncated = true;
-      more += line.length + 1;
+      entry.ref = entry.peeked;
     }
+    entry.line = lineOf(entry.it, entry.ref, entry.ctx);
+    entry.size = entry.line.length + 1;
+    total += entry.size;
+  }
+
+  /** A printed line: its ref joins the refs list and gets its re-find descriptor. */
+  const emit = (entry, ref) => {
+    const it = entry.it;
+    out.push(it.xo ? entry.line : lineOf(it, ref, entry.ctx));
+    if (!it.xo) {
+      refs.push({ ref, role: it.role, name: it.name.slice(0, 60) });
+      try { if (genFallback) fallbacks[ref] = genFallback(it.el, pass); } catch { /* no descriptor: the ref still works while the element lives */ }
+    }
+  };
+
+  const avail = _max - header.length;
+  if (!entries.length || total <= avail) {
+    // The tree fits: every line is printed, in page order.
+    for (const entry of entries) emit(entry, entry.it.xo ? null : D.refFor(entry.it.el));
+  } else {
+    // The tree does not fit. The head takes the earliest lines and the tail the latest
+    // ones, each within half of the budget; a line that does not fit in its half is
+    // dropped from it. The gap between the two halves is counted, not shown.
+    truncated = true;
+    // The gap's marker is part of the answer, so its room is taken off the budget: the
+    // printed text stays within the budget the tool was given. Its own size depends on
+    // the number of hidden chars, which is not known yet, so the widest one it can carry
+    // is reserved.
+    const room = avail - middleMarker(String(total)).length;
+    const headBudget = Math.floor(room / 2);
+    const tailBudget = room - headBudget;
+    let headEnd = 0;
+    let headSize = 0;
+    while (headEnd < entries.length && headSize + entries[headEnd].size <= headBudget) {
+      headSize += entries[headEnd].size;
+      headEnd += 1;
+    }
+    let tailStart = entries.length;
+    let tailSize = 0;
+    while (tailStart > headEnd && tailSize + entries[tailStart - 1].size <= tailBudget) {
+      tailSize += entries[tailStart - 1].size;
+      tailStart -= 1;
+    }
+    for (let i = headEnd; i < tailStart; i++) more += entries[i].size;
+    for (let i = 0; i < headEnd; i++) emit(entries[i], entries[i].it.xo ? null : D.refFor(entries[i].it.el));
+    out.push(middleMarker(more));
+    // The tail's refs continue after the head's: the gap is not printed, so it takes no number.
+    for (let i = tailStart; i < entries.length; i++) emit(entries[i], entries[i].it.xo ? null : D.refFor(entries[i].it.el));
   }
   if (truncated) out.push(`… truncated (${more} more chars): narrow with query or target`);
   else if (keep && indexes.length === 0) out.push(`(no element matches ${JSON.stringify(_query)})`);
