@@ -137,7 +137,7 @@ describe('the import-cycle checker', () => {
     // The two spawns below declare 120 s and 60 s, so this case gets their sum
     // as its own timeout: vitest's 5 s default would otherwise kill a run the
     // spawns themselves allow. The real tree takes about 2 s here and was
-    // measured at up to 6.3 s on a slower machine.
+    // reported at up to 6.3 s on a slower machine.
     const dir = makeTempDir();
     const collected = spawnSync(process.execPath, [COLLECTOR, ROOT, dir], {
       encoding: 'utf8',

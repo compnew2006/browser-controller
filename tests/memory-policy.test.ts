@@ -42,7 +42,7 @@ function putRaw(content: unknown): void {
   // `st.mode & 0o022`), so the mode is set here instead of being left to the
   // shell's umask: under a group-writable umask (0007, 0002) a file created
   // without one reads as MEMORY_UNAVAILABLE and every case below would assert
-  // the wrong code. The cases that need a loose file chmod it themselves.
+  // the wrong code. The cases that need a loose file set the mode themselves.
   fs.writeFileSync(policyPath(dir), typeof content === 'string' ? content : JSON.stringify(content), { mode: 0o600 });
 }
 
