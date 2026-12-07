@@ -14,13 +14,22 @@ description: "Dependency-ordered tasks for profile-scoped site knowledge"
 > remaining knowledge modules (`knowledge-admin`, `knowledge-coordinator`,
 > `knowledge-deletion-coordinator`, `knowledge-deletion-journal`,
 > `knowledge-entry`, `knowledge-legacy-deletion`, `knowledge-record`,
-> `knowledge-store`) stay. Other unchecked tasks do not describe the deleted
-> surface — for example the ones that introduce new modules
+> `knowledge-store`) stay. The unchecked tasks that name a deleted module, a
+> deleted test file, or a deleted export are cancelled with the surface they
+> describe — `T027`, `T029`, `T032`, `T033`, `T037`, `T044`, `T048`, `T051`,
+> `T052`, `T058`, `T065` and `T071` — and so are the unchecked tasks that
+> presuppose a deleted module in their own wording without naming it: `T034`
+> (the deleted scope and policy generation), `T035` and `T040` (the deleted
+> drafts and the deleted service), `T036`, `T043` and `T054` (the deleted
+> drafts). The remaining unchecked tasks name none of the deleted modules,
+> test files or exports, and do not presuppose them; for example
+> the ones that introduce new modules
 > (`knowledge-query.ts`, `knowledge-backup.ts`, `knowledge-import.ts`,
-> `knowledge-summary.ts`) and the ones that update `README.md`, `SECURITY.md`
-> and the operations-recovery docs, measure p95, run the checks, review the
-> diff and refresh the codebase-memory index — and they are not cancelled by
-> that deletion. This file is kept as the record of the intended
+> `knowledge-summary.ts`) and
+> the ones that update `README.md`, `SECURITY.md` and the
+> operations-recovery docs, measure p95, run the checks, review the diff and
+> refresh the codebase-memory index are not cancelled by that deletion. This
+> file is kept as the record of the intended
 > design, not as a work order.
 
 **Input**: [spec.md](spec.md)، [plan.md](plan.md)، [research.md](research.md)، [data-model.md](data-model.md)، [contracts/site-knowledge.md](contracts/site-knowledge.md)، [quickstart.md](quickstart.md)، [checklists/security.md](checklists/security.md).

@@ -67,10 +67,11 @@ path-joins `node_modules/@babel/parser` against the repository root rather than 
 the bare specifier. That top-level copy is `7.29.9` — hoisted for `magicast` (which
 `@vitest/coverage-v8` depends on) and now also the version the declared range resolves
 to. The `8.1.3` copies are nested under `@babel/core` and its children, so they are not
-what this tool parses with. The declared range is a caret, not a pin: `npm ci` can move
-the top-level copy within 7.x, so if the script starts failing with
-`Cannot find module '@babel/parser'`, `npm ls @babel/parser` shows what is actually
-installed.
+what this tool parses with. The declared range is a caret, not a pin: `npm install`
+or `npm update` can move the top-level copy within 7.x, so if the script starts
+failing with `Cannot find module '@babel/parser'`, `npm ls @babel/parser` shows what
+is actually installed. (`npm ci` installs exactly the tree in `package-lock.json`
+and never moves a version within a range.)
 
 Note that the parser's shape for a dynamic import differs between the two major
 versions: 7.x parses `import('…')` as a `CallExpression` whose callee is an `Import`
