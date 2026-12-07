@@ -30,7 +30,7 @@ Spec Kit is configured under `.specify/`; Codex skills are under `.agents/skills
 
 ## Commits and Pull Requests
 
-Use scoped Conventional Commits, e.g. `refactor(vault): ...` or `docs(audit): ...`. PRs describe behavior, scope, and checks; note protocol/security changes, include UI screenshots, and link issues. Open an issue before larger changes, as `README.md` requests.
+Use scoped Conventional Commits, e.g. `refactor(vault): ...` or `docs(audit): ...`. PRs describe behavior, scope, and checks; note protocol/security changes, include UI screenshots, and link issues. Open an issue before larger changes, as `README.md` requests. A change to `main` lands through a pull request: the branch protection requires one, and a direct push skips the required checks.
 
 ## Active Technologies
 - TypeScript/JavaScript ESM on Node.js `^22.18.0 || ^24.11.0 || >=26.0.0`; existing `zod`, `ws`, and Node built-in `node:crypto` / `node:fs`.
