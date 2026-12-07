@@ -52,6 +52,18 @@ jobs:
       - run: npm run arch:check
       - run: npm run typecheck
       - run: npm run build
+      # Import cycles: the real module graph, type-only edges excluded, one
+      # documented runtime cycle allowed. A new runtime cycle fails the build
+      # instead of waiting for a review to notice it.
+      #
+      # This step runs after `npm run build` because the collector resolves
+      # import edges against the filesystem, and three of them point into
+      # `mcp-server/dist/` (scripts/generate-extension-contract.mjs imports
+      # three modules from there). `mcp-server/dist/` is gitignored and only
+      # the build produces it, so running this step earlier would measure a
+      # smaller graph than the one measured locally and print an
+      # unresolved-edge warning on every CI run.
+      - run: npm run arch:cycles
       - run: npm run test:coverage
 
   chromium-smoke:

@@ -1,6 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { z } from 'zod';
 import { allTools } from './tools/index.js';
 import { prepareToolParams } from './tools/params.js';
 import { codedMessageOf, rawResultOf, withNotes } from './tools/types.js';

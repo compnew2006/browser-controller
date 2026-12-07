@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { validateKnowledgeRecord } from '../mcp-server/src/memory/knowledge-record.js';
-import { createKnowledgeProposal, validateKnowledgeProposal } from '../mcp-server/src/memory/knowledge-entry.js';
 
 const time = '2026-11-05T00:00:00.000Z';
 function record(): Record<string, unknown> {
@@ -87,6 +86,27 @@ describe('site knowledge record boundary', () => {
     expect(() => validateKnowledgeRecord(value)).toThrow();
   });
 
+  it('accepts an absolute source reference without credentials, query or fragment', () => {
+    const value = record();
+    (value.entries as Array<Record<string, unknown>>)[0]!.sourceReference = 'https://example.invalid/evidence';
+    expect(validateKnowledgeRecord(value)).toEqual(value);
+  });
+
+  it.each([
+    ['a non-http protocol', 'ftp://example.invalid/x'],
+    ['a value that is not a URL', 'not-a-url'],
+  ])('rejects a source reference with %s', (_case, sourceReference) => {
+    const value = record();
+    (value.entries as Array<Record<string, unknown>>)[0]!.sourceReference = sourceReference;
+    try {
+      validateKnowledgeRecord(value);
+      throw new Error('expected rejection');
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'INVALID_ARGUMENT' });
+      expect(String(error)).not.toContain(sourceReference);
+    }
+  });
+
   it('rejects known synthetic secrets without echoing them', () => {
     const value = record();
     const marker = 'password=synthetic-example-123';
@@ -122,41 +142,5 @@ describe('site knowledge record boundary', () => {
     const entry = (value.entries as Array<Record<string, unknown>>)[0]!;
     entry.attestation = 'corroborated'; entry.testOutcome = 'passed'; entry.lastVerifiedAt = time;
     expect(() => validateKnowledgeRecord(value)).toThrow();
-  });
-
-  it('does not let an untrusted proposal assert that it is corroborated', () => {
-    expect(typeof validateKnowledgeProposal).toBe('function');
-    const entry = (record().entries as Array<Record<string, unknown>>)[0]!;
-    entry.source = 'task_summary'; entry.attestation = 'corroborated'; entry.sourceReference = 'https://example.invalid/evidence';
-    expect(() => validateKnowledgeProposal(entry)).toThrow();
-  });
-
-  it('accepts an unverified and declared proposal without altering it', () => {
-    const entry = (record().entries as Array<Record<string, unknown>>)[0]!;
-    entry.source = 'task_summary';
-    expect(validateKnowledgeProposal(entry)).toEqual(entry);
-  });
-
-  it('does not attribute an agent proposal to the owner without an owner channel', () => {
-    const entry = (record().entries as Array<Record<string, unknown>>)[0]!;
-    expect(() => validateKnowledgeProposal(entry)).toThrow();
-  });
-
-  it('does not let an untrusted proposal claim a verification timestamp', () => {
-    const entry = (record().entries as Array<Record<string, unknown>>)[0]!;
-    entry.source = 'task_summary';
-    entry.lastVerifiedAt = time;
-    expect(() => validateKnowledgeProposal(entry)).toThrow();
-  });
-
-  it('creates the proposal ID and system times rather than accepting them from an agent', () => {
-    const proposal = { category: 'site', subject: 'صفحة', body: 'وصف مختصر', source: 'task_summary' };
-    const entry = createKnowledgeProposal(proposal);
-    expect(entry.id).toMatch(/^[0-9a-f-]{36}$/u);
-    expect(Number.isFinite(Date.parse(entry.createdAt))).toBe(true);
-    expect(entry.updatedAt).toBe(entry.createdAt);
-    expect(entry.attestation).toBe('declared');
-    expect(() => createKnowledgeProposal({ ...proposal, createdAt: time })).toThrow();
-    expect(() => createKnowledgeProposal({ ...proposal, id: entry.id })).toThrow();
   });
 });

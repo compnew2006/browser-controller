@@ -21,9 +21,7 @@ import { ERROR_CODES, formatError } from './core/error-codes.js';
 import { DEFAULT_RATE_LIMIT_PER_MIN, DEFAULT_RATE_LIMIT_WINDOW_MS, rateLimitMessage } from './core/rate-limit.js';
 import { createLogger, newCorrelationId, runWithCorrelationId } from './core/logger.js';
 import http from 'node:http';
-import fs from 'node:fs';
 import path from 'node:path';
-import { WebSocket, WebSocketServer } from 'ws';
 import {
   APP_VERSION,
   DEFAULT_WS_HOST,
@@ -509,7 +507,7 @@ class Daemon {
    *   GET /status → { extension, agents }   (popup shows connection + agents)
    * Both are localhost-only (the bridge only listens on localhost).
    */
-  private handleHttp(req: http.IncomingMessage, url: URL): unknown {
+  private handleHttp(_req: http.IncomingMessage, url: URL): unknown {
     const path = url.pathname;
     if (path === '/pair') {
       return { token: this.token };

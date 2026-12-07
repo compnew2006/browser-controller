@@ -8,7 +8,7 @@ instead of trusted.
 |---|---|
 | `extract2.cjs` | Walks the repository, parses every `.ts`/`.js`/`.mjs` file with `@babel/parser`, and writes `symbols.json`, `modules.json` (the resolved import graph), `dups.json` (function-body fingerprints), `flags.json` and `summary.json` into the output directory. |
 | `gen-inventory.cjs` | Renders the four `inventory-*.md` tables from `symbols.json` + `modules.json` + `purposes.json`. |
-| `check-cycles.cjs` | DFS over the resolved import graph; prints every cycle and exits non-zero when there is one, so it can be a CI step. |
+| `check-cycles.cjs` | Enumerates every runtime circuit in the resolved import graph — type-only edges are excluded because the compiler erases them — and exits 1 on any runtime cycle other than the one documented in the script, so it can be a CI step. |
 | `purposes.json` | The hand-written purposes. Key is `file:line`; value is the purpose, written after reading the body. This file wins over a doc comment, because a read body beats a comment. |
 | `.gitignore` | Keeps the generated JSON and the regenerated markdown out of git. Only `purposes.json` is tracked. |
 
@@ -19,13 +19,17 @@ Run from the repository root:
 ```bash
 node docs/audit/tools/extract2.cjs "$PWD" docs/audit/tools   # parse + graph + fingerprints
 node docs/audit/tools/gen-inventory.cjs docs/audit           # rebuild the four inventory tables
-node docs/audit/tools/check-cycles.cjs                       # exit 0 when the graph is acyclic
+node docs/audit/tools/check-cycles.cjs                       # exit 0 while the only runtime cycle is the documented one
 ```
 
 `extract2.cjs` takes `<repo-root> <output-dir>`. Output defaults to the script's own directory when
 the second argument is omitted; `gen-inventory.cjs` reads its inputs from the script's directory and
 writes its markdown to `argv[2]` (or beside itself when omitted). That split is deliberate: the
 generated data stays gitignored in `tools/`, the markdown lands where it is read.
+
+`check-cycles.cjs` reads the whole repository, not only the production server — `tests/`,
+`extension/` and `scripts/` are in scope too. Measured on this tree (2026-12-07): 472 modules and
+1,571 edges, 769 of the edges originating in `tests/`.
 
 ## What the numbers should be
 
@@ -40,7 +44,8 @@ modules 193 · edges 325 · unresolved 0 · cycles 2
 
 The two cycles are both through `mcp-server/src/tools/batch.ts` and are described in
 `../05-architecture-analysis.md` (F5). Phase 2 of `../06-remediation-phases.md` must bring that to 0,
-which is what `check-cycles.cjs`'s exit code is for.
+which is what `check-cycles.cjs`'s exit code is for: it prints every runtime circuit it finds and
+exits 0 only while exactly one circuit — the one documented in the script — is left.
 
 After phase 1 of the plan, `exactGroups` must drop; after phase 5, `unusedExports` must reach 0.
 
@@ -56,9 +61,19 @@ After phase 1 of the plan, `exactGroups` must drop; after phase 5, `unusedExport
 
 ## Dependency note
 
-`extract2.cjs` requires `@babel/parser`. It is **not** a direct dependency: it currently resolves
-transitively through `@babel/core` (7.29.9 at the time of the audit). That is fine for a one-off
-run and fragile for CI — the honest fix is to add `@babel/parser` to `devDependencies` and pin it,
-which is a `package.json` change nobody has approved yet. Until then, if the script fails with
-`Cannot find module '@babel/parser'`, that is the cause, and `npm ls @babel/parser` will show what is
-actually installed.
+`extract2.cjs` requires `@babel/parser`, and it is now a **declared devDependency** at
+`^7.29.9` (`package.json`). The copy the tool loads is the top-level one: `extract2.cjs`
+path-joins `node_modules/@babel/parser` against the repository root rather than resolving
+the bare specifier. That top-level copy is `7.29.9` — hoisted for `magicast` (which
+`@vitest/coverage-v8` depends on) and now also the version the declared range resolves
+to. The `8.1.3` copies are nested under `@babel/core` and its children, so they are not
+what this tool parses with. The declared range is a caret, not a pin: `npm install`
+or `npm update` can move the top-level copy within 7.x, so if the script starts
+failing with `Cannot find module '@babel/parser'`, `npm ls @babel/parser` shows what
+is actually installed. (`npm ci` installs exactly the tree in `package-lock.json`
+and never moves a version within a range.)
+
+Note that the parser's shape for a dynamic import differs between the two major
+versions: 7.x parses `import('…')` as a `CallExpression` whose callee is an `Import`
+node, while 8.x parses it as an `ImportExpression`. `extract2.cjs` records both, so the
+graph does not depend on which one is installed.

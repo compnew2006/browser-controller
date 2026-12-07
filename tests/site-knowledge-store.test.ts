@@ -3,8 +3,6 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { JsonKnowledgeStore } from '../mcp-server/src/memory/knowledge-store.js';
-import { JsonKnowledgePolicyStore } from '../mcp-server/src/memory/knowledge-policy-store.js';
-import { transitionKnowledgePolicy } from '../mcp-server/src/memory/knowledge-policy.js';
 import { invalidateKnowledgeEpoch } from '../mcp-server/src/memory/knowledge-coordinator.js';
 import type { KnowledgeFile } from '../mcp-server/src/memory/knowledge-record.js';
 
@@ -26,11 +24,12 @@ describe('isolated site knowledge store', () => {
   });
 
   it('can recheck trusted asynchronous policy state under the store lock', async () => {
-    const policies = new JsonKnowledgePolicyStore(dir);
-    const initial = await policies.get('profile-a');
-    await policies.put('profile-a', transitionKnowledgePolicy(initial, { action: 'enable' }), 0, { validateApproval: () => true });
+    // The knowledge policy store went with the unwired knowledge surface. What
+    // this test still proves is narrower: a commit guard may be asynchronous,
+    // and the store awaits it before it writes the record.
+    const policy = { enabled: true };
     const store = new JsonKnowledgeStore(dir);
-    await expect(store.put(record(), 0, { ...approved, validateCommit: async () => (await policies.readForCommit('profile-a')).enabled })).resolves.toBeUndefined();
+    await expect(store.put(record(), 0, { ...approved, validateCommit: async () => policy.enabled })).resolves.toBeUndefined();
     expect(await store.get('profile-a', record().origin)).toEqual(record());
   });
 
@@ -190,26 +189,6 @@ describe('isolated site knowledge store', () => {
     let generation = 1;
     const store = new JsonKnowledgeStore(dir, { afterTempWrite: async () => { generation = 2; } });
     await expect(store.put(record('profile-a', 2), 1, { ...approved, validateCommit: () => generation === 1 })).rejects.toThrow();
-    expect(await initial.get('profile-a', record().origin)).toEqual(record());
-  });
-
-  it('cancels a pending write when an approved policy disable arrives before rename', async () => {
-    const policies = new JsonKnowledgePolicyStore(dir);
-    const initialPolicy = await policies.get('profile-a');
-    const enabled = transitionKnowledgePolicy(initialPolicy, { action: 'enable' });
-    const policyApproval = { validateApproval: () => true };
-    await policies.put('profile-a', enabled, 0, policyApproval);
-    const initial = new JsonKnowledgeStore(dir);
-    await initial.put(record(), 0, approved);
-    let pendingDisable: Promise<void> | undefined;
-    const store = new JsonKnowledgeStore(dir, { afterTempWrite: async () => {
-      const disabled = transitionKnowledgePolicy(enabled, { action: 'disable' });
-      pendingDisable = policies.put('profile-a', disabled, enabled.generation, policyApproval);
-    } });
-    await expect(store.put(record('profile-a', 2), 1, approved)).rejects.toThrow();
-    expect(pendingDisable).toBeDefined();
-    await pendingDisable;
-    expect((await policies.get('profile-a')).enabled).toBe(false);
     expect(await initial.get('profile-a', record().origin)).toEqual(record());
   });
 

@@ -10,7 +10,6 @@ export const VAULT_FILL_OPERATION_TIMEOUT_MS = 30_000;
 export const TERMINAL_RETENTION_MS = 15 * 60_000;
 /** How long a public list or fill that drew an in-page card waits for the owner (specs/006 FR-008). */
 export const VAULT_CARD_WAIT_MS = 40_000;
-const INTERNAL_ACTIONS = new Set(['inspect', 'fill', 'openUi', 'prompt', 'promptClose']);
 export const PROTECTED_ALLOWED_TOOLS = new Set([
   'browser_snapshot', 'browser_text', 'browser_wait', 'browser_scroll',
   'browser_click', 'browser_type', 'browser_tabs', 'browser_navigate',

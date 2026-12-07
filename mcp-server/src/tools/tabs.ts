@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { ToolDefinition, ToolHost, ToolResult } from './types.js';
 import { tabIdParam, forwardHandler, rawResultOf, withSameRaw } from './types.js';
-import { getSessionPolicy, setSessionPolicy, isIsolated, isolateTabListing, type Access, type Isolation } from './session-mode.js';
+import { setSessionPolicy, isIsolated, isolateTabListing, type Access, type Isolation } from './session-mode.js';
 
 const forwardTabs = forwardHandler('browser_tabs');
 
