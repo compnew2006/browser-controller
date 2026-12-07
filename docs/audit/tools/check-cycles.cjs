@@ -15,7 +15,7 @@
  *
  * Scope: the whole repository is in the graph, not only the production
  * server — `tests/`, `extension/` and `scripts/` are in it too. Measured on
- * this tree (2026-12-07): 471 modules (mcp-server 151, tests 223, extension
+ * this tree (2026-12-07): 472 modules (mcp-server 151, tests 224, extension
  * 75, scripts 17, specs 2, agent-config 1 and the two root config files) and
  * 1,571 edges, 769 of them originating in `tests/`. A test helper that
  * imports back into production is a cycle this gate reports.

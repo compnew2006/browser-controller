@@ -28,7 +28,7 @@ writes its markdown to `argv[2]` (or beside itself when omitted). That split is 
 generated data stays gitignored in `tools/`, the markdown lands where it is read.
 
 `check-cycles.cjs` reads the whole repository, not only the production server — `tests/`,
-`extension/` and `scripts/` are in scope too. Measured on this tree (2026-12-07): 471 modules and
+`extension/` and `scripts/` are in scope too. Measured on this tree (2026-12-07): 472 modules and
 1,571 edges, 769 of the edges originating in `tests/`.
 
 ## What the numbers should be
