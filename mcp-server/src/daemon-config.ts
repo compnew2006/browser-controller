@@ -419,17 +419,6 @@ function parseMapAdminRequest(raw: unknown): MapAdminRequest | string {
   };
 }
 
-/**
- * Message the daemon forwards to the extension. `sessionId` is included so the
- * extension can enforce per-agent tab locks (task 2.2). `id` is daemon-global.
- */
-export interface ExtensionRequest {
-  id: string;
-  tool: string;
-  params: Record<string, unknown>;
-  sessionId: string;
-}
-
 // --- Idempotency -----------------------------------------------------------
 // MOVED to mcp-server/src/tools/index.ts (isIdempotent), derived from each
 // tool's `idempotent` flag. It was previously a hand-maintained string set

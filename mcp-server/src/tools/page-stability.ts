@@ -86,17 +86,6 @@ function failureCode(raw: unknown): string | undefined {
   return code || undefined;
 }
 
-/**
- * The page's fingerprint, or undefined when the page cannot be read.
- *
- * A read that fails for a transient reason is reported as such, so a caller
- * that waits can try again instead of reporting a stable page as still
- * changing.
- */
-export async function pageFingerprint(host: ToolHost, tabId: number): Promise<string | undefined> {
-  return (await readFingerprint(host, tabId)).value;
-}
-
 /** One fingerprint read, with the failure's permanence. */
 export async function readFingerprint(host: ToolHost, tabId: number): Promise<FingerprintRead> {
   if (!Number.isFinite(tabId)) return { value: undefined, permanent: true };
