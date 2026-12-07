@@ -56,9 +56,18 @@ After phase 1 of the plan, `exactGroups` must drop; after phase 5, `unusedExport
 
 ## Dependency note
 
-`extract2.cjs` requires `@babel/parser`. It is **not** a direct dependency: it currently resolves
-transitively through `@babel/core` (7.29.9 at the time of the audit). That is fine for a one-off
-run and fragile for CI — the honest fix is to add `@babel/parser` to `devDependencies` and pin it,
-which is a `package.json` change nobody has approved yet. Until then, if the script fails with
-`Cannot find module '@babel/parser'`, that is the cause, and `npm ls @babel/parser` will show what is
-actually installed.
+`extract2.cjs` requires `@babel/parser`, and it is now a **declared devDependency** at
+`^7.29.9` (`package.json`). The copy the tool loads is the top-level one: `extract2.cjs`
+path-joins `node_modules/@babel/parser` against the repository root rather than resolving
+the bare specifier. That top-level copy is `7.29.9` — hoisted for `magicast` (which
+`@vitest/coverage-v8` depends on) and now also the version the declared range resolves
+to. The `8.1.3` copies are nested under `@babel/core` and its children, so they are not
+what this tool parses with. The declared range is a caret, not a pin: `npm ci` can move
+the top-level copy within 7.x, so if the script starts failing with
+`Cannot find module '@babel/parser'`, `npm ls @babel/parser` shows what is actually
+installed.
+
+Note that the parser's shape for a dynamic import differs between the two major
+versions: 7.x parses `import('…')` as a `CallExpression` whose callee is an `Import`
+node, while 8.x parses it as an `ImportExpression`. `extract2.cjs` records both, so the
+graph does not depend on which one is installed.

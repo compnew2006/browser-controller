@@ -50,6 +50,10 @@ jobs:
       # by parsing the real imports, so a wrong dependency fails the build
       # instead of waiting for a review to notice it.
       - run: npm run arch:check
+      # Import cycles: the real module graph, type-only edges excluded, one
+      # documented runtime cycle allowed. A new runtime cycle fails the build
+      # instead of waiting for a review to notice it.
+      - run: npm run arch:cycles
       - run: npm run typecheck
       - run: npm run build
       - run: npm run test:coverage

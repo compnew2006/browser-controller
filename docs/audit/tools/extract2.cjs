@@ -270,9 +270,14 @@ for (const file of files) {
       }
       if (node.declaration) exported.add(node.declaration);
     }
-    if (node.type === 'ImportDeclaration') imports.push({ source: node.source.value, kind: 'import', names: node.specifiers.length });
-    if (node.type === 'ExportAllDeclaration') imports.push({ source: node.source.value, kind: 're-export', names: 0 });
-    if (node.type === 'ExportNamedDeclaration' && node.source) imports.push({ source: node.source.value, kind: 're-export', names: node.specifiers ? node.specifiers.length : 0 });
+    // `import type` / `export type` / `export type * from` are erased at
+    // compile time: the named module is never loaded at runtime, so such an
+    // edge cannot close a runtime cycle. They get their own edge kind and the
+    // cycle checker skips them. A plain `import { x }` stays a value edge even
+    // when one of its specifiers is individually marked `type`.
+    if (node.type === 'ImportDeclaration') imports.push({ source: node.source.value, kind: node.importKind === 'type' ? 'import-type' : 'import', names: node.specifiers.length });
+    if (node.type === 'ExportAllDeclaration') imports.push({ source: node.source.value, kind: node.exportKind === 'type' ? 're-export-type' : 're-export', names: 0 });
+    if (node.type === 'ExportNamedDeclaration' && node.source) imports.push({ source: node.source.value, kind: node.exportKind === 'type' ? 're-export-type' : 're-export', names: node.specifiers ? node.specifiers.length : 0 });
   }
 
   const collectRequires = (node) => {
@@ -284,11 +289,24 @@ for (const file of files) {
     if (node.type === 'ImportExpression' && node.source && node.source.type === 'StringLiteral') {
       imports.push({ source: node.source.value, kind: 'dynamic-import', names: 0 });
     }
+    // The same dynamic import under the other parser shape. @babel/parser 8
+    // emits an ImportExpression node; the 7.x line this tool actually loads
+    // emits a CallExpression whose callee is an Import node, so a branch that
+    // only knows ImportExpression sees no dynamic import at all.
+    if (node.type === 'CallExpression' && node.callee && node.callee.type === 'Import' && node.arguments[0] && node.arguments[0].type === 'StringLiteral') {
+      imports.push({ source: node.arguments[0].value, kind: 'dynamic-import', names: 0 });
+    }
     for (const key of Object.keys(node)) {
       if (key === 'loc' || key === 'tokens') continue;
       const value = node[key];
-      if (Array.isArray(value)) for (const child of value) if (child && typeof child.type === 'string') collectRequires(child);
-      else if (value && typeof value.type === 'string') collectRequires(value);
+      // The braces matter: without them the `else` binds to the inner `if`,
+      // so a node held in a non-array property (a function body, a call
+      // argument) is never visited and the traversal stops at the top level.
+      if (Array.isArray(value)) {
+        for (const child of value) if (child && typeof child.type === 'string') collectRequires(child);
+      } else if (value && typeof value.type === 'string') {
+        collectRequires(value);
+      }
     }
   };
   collectRequires(ast.program);
