@@ -262,11 +262,10 @@ export function snapshotPage(_target, _fb, _query, _max, _delta) {
     // ones, each within half of the budget; a line that does not fit in its half is
     // dropped from it. The gap between the two halves is counted, not shown.
     truncated = true;
-    // The gap's marker is part of the answer, so its room is taken off the budget: the
-    // printed text stays within the budget the tool was given. Its own size depends on
-    // the number of hidden chars, which is not known yet, so the widest one it can carry
-    // is reserved.
-    const room = avail - middleMarker(String(total)).length;
+    // Reserve room for the widest gap marker and its newline. The header and
+    // markers are always printed, even if they alone exceed the budget. The
+    // trailing truncation notice is outside the tree budget.
+    const room = avail - middleMarker(total).length - 1;
     const headBudget = Math.floor(room / 2);
     const tailBudget = room - headBudget;
     let headEnd = 0;

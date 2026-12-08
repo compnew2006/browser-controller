@@ -80,6 +80,7 @@ describe('parseMapSnapshot (R-10, AC-06)', () => {
       ['nav', 1],
     ]);
     expect(parseMapSnapshot(twins, { scoped: true }).controls.every((control) => control.nth === null)).toBe(true);
+    expect(parseMapSnapshot(twins, { truncated: true }).controls.map((control) => control.nth)).toEqual([null, null]);
   });
 
   it('records duplicates in one area once', () => {
@@ -108,21 +109,23 @@ describe('parseMapSnapshot (R-10, AC-06)', () => {
     expect(parseMapSnapshot(`${homeText()}\n(no element matches "zzz")`).complete).toBe(false);
   });
 
-  it('reads the tail of a cut tree past the marker that names the gap', () => {
-    // The extension keeps the head and the tail of a tree that did not fit, with one
-    // marker line between them. The marker is not a row: it must not be read as one.
+  it('ignores tail rows with unknown ancestry and keeps controls from the next root', () => {
     const text = [
       'page: Shop home — https://shop.example/',
       'banner',
-      '  link "Home" [e1]',
+      '  button "More" [e1]',
       '… middle omitted (120 chars): the lines above and below are not contiguous',
+      '    link "Article link" [e2]',
       'main',
-      '  button "Show offers" [e2]',
-      '… truncated (120 more chars): narrow with query or target',
+      '  button "More" [e3]',
     ].join('\n');
     const parsed = parseMapSnapshot(text);
     expect(parsed.complete).toBe(false);
-    expect(parsed.controls.map((control) => `${control.area}:${control.name}`)).toEqual(['header:Home', 'main:Show offers']);
+    expect(parsed.controls.map(({ area, name, nth }) => [area, name, nth])).toEqual([
+      ['header', 'More', null],
+      ['main', 'More', null],
+    ]);
+    expect([...parsed.refs.keys()]).toEqual(['e1', 'e3']);
   });
 
   it('never reads value= or context= fields', () => {
