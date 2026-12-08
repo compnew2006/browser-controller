@@ -13,7 +13,7 @@ export interface SnapshotControl {
   /** Masked and bounded (boundName). */
   name: string;
   key: string;
-  /** Index among every printed line with this role and name (case-insensitive), as browser_click's role locator counts. Null when it is the only one or the read was scoped. */
+  /** Index among same-role, same-name lines on a complete read. Null for a unique match or an incomplete read. */
   nth: number | null;
   /** The opened dialog or menu this control sits in, if any. */
   opened: 'dialog' | 'menu' | null;
@@ -36,6 +36,7 @@ export interface ParsedSnapshot {
 const LINE = /^( *)(?:- )?([a-z]+)(?: ("(?:[^"\\]|\\.)*"))?(?: \[(e\d+)\])?(.*)$/u;
 const VALUE_FIELD = /^ value="(?:[^"\\]|\\.)*"/u;
 const TRUNCATED = /^… truncated \(/u;
+const MIDDLE_OMITTED = /^… middle omitted \(\d+ chars\):/u;
 const NO_MATCH = /^\(no element matches /u;
 const CONTENT = new Set<string>(MAP_ALLOWLIST.contentContainers.roles);
 const AREAS = MAP_ALLOWLIST.areas;
@@ -94,8 +95,14 @@ export function parseMapSnapshot(text: string, options: { scoped?: boolean; trun
   const body = lines.slice(start + 1);
   let truncated = options.truncated === true;
   let scoped = options.scoped === true;
+  let awaitingRoot = false;
   const parsed: Array<{ depth: number; role: string; name: string | null; ref: string | null; flags: string[] }> = [];
   for (const line of body) {
+    if (MIDDLE_OMITTED.test(line)) {
+      truncated = true;
+      awaitingRoot = true;
+      continue;
+    }
     if (TRUNCATED.test(line)) {
       truncated = true;
       break;
@@ -109,11 +116,16 @@ export function parseMapSnapshot(text: string, options: { scoped?: boolean; trun
     if (!match) continue;
     const [, indent, role, quoted, ref, rawRest] = match;
     if (rawRest.startsWith(' (not readable)')) continue;
+    // A nested tail row may belong to an omitted content container. Only a
+    // root row re-establishes ancestry and clears the old stack by its depth.
+    if (awaitingRoot && indent.length > 0) continue;
+    awaitingRoot = false;
     const rest = rawRest.replace(VALUE_FIELD, '').split(' context="')[0];
     parsed.push({ depth: indent.length / 2, role, name: parseName(quoted), ref: ref ?? null, flags: rest.trim().split(/\s+/u) });
   }
 
-  // Duplicates across the whole printed page, as the role locator counts them.
+  // Only an unscoped, complete read establishes the page-wide ordinal.
+  const complete = !scoped && !truncated;
   const totals = new Map<string, number>();
   for (const item of parsed) {
     if (item.name !== null) totals.set(`${item.role}\n${item.name.toLowerCase()}`, (totals.get(`${item.role}\n${item.name.toLowerCase()}`) ?? 0) + 1);
@@ -153,10 +165,10 @@ export function parseMapSnapshot(text: string, options: { scoped?: boolean; trun
       role,
       name,
       key,
-      nth: !scoped && total > 1 ? index : null,
+      nth: complete && total > 1 ? index : null,
       opened: OPENED_ONLY.has(area) ? (area as 'dialog' | 'menu') : null,
       expanded: item.flags.includes('expanded'),
     });
   }
-  return { title, complete: !scoped && !truncated, chars: body.join('\n').length, controls, openedContainers, refs };
+  return { title, complete, chars: body.join('\n').length, controls, openedContainers, refs };
 }

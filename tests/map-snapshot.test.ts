@@ -80,6 +80,7 @@ describe('parseMapSnapshot (R-10, AC-06)', () => {
       ['nav', 1],
     ]);
     expect(parseMapSnapshot(twins, { scoped: true }).controls.every((control) => control.nth === null)).toBe(true);
+    expect(parseMapSnapshot(twins, { truncated: true }).controls.map((control) => control.nth)).toEqual([null, null]);
   });
 
   it('records duplicates in one area once', () => {
@@ -106,6 +107,25 @@ describe('parseMapSnapshot (R-10, AC-06)', () => {
     expect(parseMapSnapshot(homeText(), { truncated: true }).complete).toBe(false);
     expect(parseMapSnapshot(homeText(), { scoped: true }).complete).toBe(false);
     expect(parseMapSnapshot(`${homeText()}\n(no element matches "zzz")`).complete).toBe(false);
+  });
+
+  it('ignores tail rows with unknown ancestry and keeps controls from the next root', () => {
+    const text = [
+      'page: Shop home — https://shop.example/',
+      'banner',
+      '  button "More" [e1]',
+      '… middle omitted (120 chars): the lines above and below are not contiguous',
+      '    link "Article link" [e2]',
+      'main',
+      '  button "More" [e3]',
+    ].join('\n');
+    const parsed = parseMapSnapshot(text);
+    expect(parsed.complete).toBe(false);
+    expect(parsed.controls.map(({ area, name, nth }) => [area, name, nth])).toEqual([
+      ['header', 'More', null],
+      ['main', 'More', null],
+    ]);
+    expect([...parsed.refs.keys()]).toEqual(['e1', 'e3']);
   });
 
   it('never reads value= or context= fields', () => {
