@@ -93,7 +93,7 @@
   "devDependencies": {
     "@babel/core": "^8.1.5",
     "@babel/eslint-parser": "^8.1.5",
-    "@babel/parser": "^8.1.5",
+    "@babel/parser": "^8.1.6",
     "@babel/preset-typescript": "^8.1.5",
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.11",
