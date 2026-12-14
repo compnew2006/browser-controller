@@ -90,7 +90,7 @@ function bodyView({ body, base64Encoded }, mimeType, maxChars) {
  * read's promise for loadingFinished, so tests can await it); `find(entry)`
  * returns the stored body for a webRequest entry, or null.
  */
-export function createBodyCapture({ getBody, maxBodies = MAX_BODIES, maxChars = MAX_BODY_CHARS, suspended = null }) {
+export function createBodyCapture({ getBody, maxBodies = MAX_BODIES, maxChars = MAX_BODY_CHARS, suspended = null, excludedAt = null }) {
   const inflight = new Map(); // CDP requestId -> { method, url, start, status, mimeType }
   const bodies = [];
 
@@ -121,14 +121,17 @@ export function createBodyCapture({ getBody, maxBodies = MAX_BODIES, maxChars = 
         const r = inflight.get(p.requestId);
         if (!r) return undefined;
         inflight.delete(p.requestId);
+        // Started inside a user-control window (seen before a recycled
+        // worker restored the record, finished after Done): never fetch it.
+        if (excludedAt?.(r.start)) return undefined;
         // Never pull a video or a zip into the service worker just to report its size.
         if (r.mimeType && !TEXT_MIME.test(r.mimeType)) return keep({ ...r, binary: true, transferSize: p.encodedDataLength });
         if (p.encodedDataLength > MAX_READ_BYTES) return keep({ ...r, tooLarge: true, transferSize: p.encodedDataLength });
         return getBody(p.requestId).then(
           // The freeze may land while the body is being read: a body that
           // arrives during user control is dropped, never stored.
-          (res) => { if (!suspended?.()) keep({ ...r, ...bodyView(res, r.mimeType, maxChars) }); },
-          (err) => { if (!suspended?.()) keep({ ...r, error: String(err?.message || err).slice(0, 200) }); },
+          (res) => { if (!suspended?.() && !excludedAt?.(r.start)) keep({ ...r, ...bodyView(res, r.mimeType, maxChars) }); },
+          (err) => { if (!suspended?.() && !excludedAt?.(r.start)) keep({ ...r, error: String(err?.message || err).slice(0, 200) }); },
         );
       }
       return undefined;

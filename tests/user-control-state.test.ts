@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 /**
  * User-control takeover state machine (design 2026-12-14): the extension is
@@ -515,5 +515,95 @@ describe('persistence', () => {
     expect(uc.userControlFor(from)).toBeNull();
     expect(uc.userControlFor(to)?.takeoverId).toBe(rec.takeoverId);
     uc.forgetUserControl(to);
+  });
+});
+
+describe('observation exclusion persistence (Fix 2)', () => {
+  it('finished windows serialize and restore, so console replay stays excluded after a recycle', () => {
+    const t = tab();
+    const rec = inUserControl(t);
+    uc.beginResume(t, rec.takeoverId);
+    const finished = uc.finishTakeover(t, rec.takeoverId);
+    const blob = JSON.parse(JSON.stringify(uc.serializeUserControlState()));
+    const entry = blob.exclusions?.find((e: any) => e.tabId === t);
+    expect(entry?.windows).toEqual([[rec.startedAt, finished.finishedAt]]);
+
+    // A recycled worker has empty memory: restoring the blob onto a fresh
+    // tab id stands in for that (the live module still holds t's window).
+    const fresh = tab();
+    blob.records = [];
+    blob.exclusions = blob.exclusions.map((e: any) => (e.tabId === t ? { ...e, tabId: fresh } : e));
+    uc.restoreUserControlState(blob);
+    expect(uc.wasUserControlledAt(fresh, rec.startedAt - 1)).toBe(false);
+    expect(uc.wasUserControlledAt(fresh, rec.startedAt)).toBe(true);
+    expect(uc.wasUserControlledAt(fresh, finished.finishedAt)).toBe(true);
+    expect(uc.wasUserControlledAt(fresh, finished.finishedAt + 1)).toBe(false);
+    expect(uc.hasObservationExclusion(fresh)).toBe(true);
+    expect(uc.hasObservationExclusion(tab())).toBe(false);
+  });
+
+  it('exclusions restore even when records are stale/unlocked/released, but not for a closed tab; replacement is followed', () => {
+    const staleTab = tab();
+    const closedTab = tab();
+    const fromTab = tab();
+    const toTab = tab();
+    const blob = {
+      version: 1, epoch: 1, records: [],
+      exclusions: [
+        { tabId: staleTab, floor: null, windows: [[1_000, 2_000]] },
+        { tabId: closedTab, floor: null, windows: [[1_000, 2_000]] },
+        { tabId: fromTab, floor: null, windows: [[3_000, 4_000]] },
+      ],
+    };
+    uc.restoreUserControlState(blob, {
+      stale: true,
+      unlockedTabIds: new Set([staleTab]),
+      releasedSessionIds: new Set(['sess-1']),
+      closedTabIds: new Set([closedTab]),
+      replacedTabs: new Map([[fromTab, toTab]]),
+    });
+    expect(uc.wasUserControlledAt(staleTab, 1_500)).toBe(true);
+    expect(uc.wasUserControlledAt(closedTab, 1_500)).toBe(false);
+    expect(uc.wasUserControlledAt(fromTab, 3_500)).toBe(false);
+    expect(uc.wasUserControlledAt(toTab, 3_500)).toBe(true);
+  });
+
+  it('past the per-tab window cap the oldest windows collapse into a floor instead of leaking', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const base = 1_800_000_000_000;
+      const t = tab();
+      for (let i = 0; i < 25; i++) {
+        vi.setSystemTime(base + i * 10_000);
+        const rec = inUserControl(t);
+        uc.beginResume(t, rec.takeoverId);
+        vi.setSystemTime(base + i * 10_000 + 1_000);
+        uc.finishTakeover(t, rec.takeoverId);
+      }
+      // The first human window is still excluded after 24 later takeovers,
+      // storage stays bounded, and a recent agent-era gap stays readable.
+      expect(uc.wasUserControlledAt(t, base + 500)).toBe(true);
+      expect(uc.wasUserControlledAt(t, base + 235_000)).toBe(false);
+      const entry = uc.serializeUserControlState().exclusions.find((e: any) => e.tabId === t);
+      expect(entry.windows.length).toBeLessThanOrEqual(20);
+      expect(entry.floor).toBeGreaterThanOrEqual(base + 1_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('exclusion follows a replaced tab with no live record and is pruned when the tab closes', () => {
+    const from = tab();
+    const to = tab();
+    const rec = inUserControl(from);
+    uc.beginResume(from, rec.takeoverId);
+    const finished = uc.finishTakeover(from, rec.takeoverId);
+    state.followReplacedTab(from, to);
+    expect(uc.wasUserControlledAt(from, rec.startedAt)).toBe(false);
+    expect(uc.wasUserControlledAt(to, rec.startedAt)).toBe(true);
+    expect(finished.finishedAt).toBeGreaterThanOrEqual(rec.startedAt);
+    state.dropTabState(to);
+    expect(uc.wasUserControlledAt(to, rec.startedAt)).toBe(false);
+    expect(uc.serializeUserControlState().exclusions.some((e: any) => e.tabId === to)).toBe(false);
   });
 });

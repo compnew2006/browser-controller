@@ -134,3 +134,68 @@ describe('secret query values never reach the buffer (L3)', () => {
     expect(redactUrl('https://api.test/a?secret=1#frag')).toBe('https://api.test/a?secret=***#frag');
   });
 });
+
+describe('user-control exclusion survives eviction and recycle (Fix 2)', () => {
+  it('overflowing the dropped-marker cap never lets an unfinished human-window request land', () => {
+    const stored: any[] = [];
+    let suspended = true;
+    const c = createNetworkCapture({ store: (_t: number, e: any) => stored.push(e), suspended: () => suspended });
+    for (let i = 0; i <= 2000; i++) {
+      c.onBeforeRequest({ requestId: `h${i}`, tabId: 5, url: 'https://human.test/', method: 'GET', type: 'xmlhttprequest', timeStamp: 1000 + i });
+    }
+    suspended = false; // Done: the oldest marker was evicted by the cap
+    c.onCompleted({ requestId: 'h0', tabId: 5, url: 'https://human.test/secret', method: 'GET', type: 'xmlhttprequest', statusCode: 200, responseHeaders: [{ name: 'x-secret', value: 'v' }], timeStamp: 9999 });
+    expect(stored).toEqual([]);
+    // Overflow fails closed for unknown starts on that tab only.
+    c.onCompleted({ requestId: 'never-seen', tabId: 5, url: 'https://human.test/', method: 'GET', type: 'xmlhttprequest', statusCode: 200, timeStamp: 9999 });
+    c.onCompleted({ requestId: 'never-seen-6', tabId: 6, url: 'https://agent.test/', method: 'GET', type: 'xmlhttprequest', statusCode: 200, timeStamp: 9999 });
+    expect(stored.map((e) => e.id)).toEqual(['never-seen-6']);
+  });
+
+  it('a completion whose start cannot be established is dropped on a tab with an exclusion window (worker recycle)', () => {
+    const stored: any[] = [];
+    const c = createNetworkCapture({
+      store: (_t: number, e: any) => stored.push(e),
+      suspended: () => false, // Done was pressed after the recycle
+      hasExclusion: (tabId: number) => tabId === 5,
+    });
+    c.onCompleted({ requestId: 'inflight', tabId: 5, url: 'https://human.test/secret', method: 'GET', type: 'xmlhttprequest', statusCode: 200, timeStamp: 5000 });
+    c.onCompleted({ requestId: 'other-tab', tabId: 6, url: 'https://agent.test/', method: 'GET', type: 'xmlhttprequest', statusCode: 200, timeStamp: 5000 });
+    expect(stored.map((e) => e.id)).toEqual(['other-tab']);
+  });
+
+  it('a known start or completion inside an exclusion window is dropped; agent-era requests around it are kept', () => {
+    const stored: any[] = [];
+    const c = createNetworkCapture({
+      store: (_t: number, e: any) => stored.push(e),
+      suspended: () => false, // start seen before the restored record landed
+      excludedAt: (_t: number, ts: number) => ts >= 100 && ts <= 200,
+      hasExclusion: () => true,
+    });
+    const req = (id: string, at: number, done: number) => {
+      c.onBeforeRequest({ requestId: id, tabId: 5, url: `https://x.test/${id}`, method: 'GET', type: 'xmlhttprequest', timeStamp: at });
+      c.onCompleted({ requestId: id, tabId: 5, url: `https://x.test/${id}`, method: 'GET', type: 'xmlhttprequest', statusCode: 200, timeStamp: done });
+    };
+    req('started-during', 150, 300);
+    req('completed-during', 50, 150);
+    req('before', 10, 90);
+    req('spanning', 50, 300); // agent-era start, ends after Done: kept
+    req('after', 250, 300);
+    expect(stored.map((e) => e.id)).toEqual(['before', 'spanning', 'after']);
+  });
+
+  it('response-body capture never fetches a body whose request started in an exclusion window', async () => {
+    const { createBodyCapture } = await import('../extension/lib/response-bodies.js');
+    let fetched = 0;
+    const cap = createBodyCapture({
+      getBody: async () => { fetched++; return { body: '{"secret":1}', base64Encoded: false }; },
+      suspended: () => false,
+      excludedAt: (ts: number) => ts >= 100_000 && ts <= 200_000,
+    });
+    cap.onEvent('Network.requestWillBeSent', { requestId: 'b1', request: { url: 'https://x.test/login', method: 'POST' }, wallTime: 150, type: 'XHR' });
+    cap.onEvent('Network.responseReceived', { requestId: 'b1', response: { status: 200, mimeType: 'application/json' } });
+    await cap.onEvent('Network.loadingFinished', { requestId: 'b1', encodedDataLength: 12 });
+    expect(fetched).toBe(0);
+    expect(cap.size).toBe(0);
+  });
+});

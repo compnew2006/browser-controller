@@ -45,7 +45,7 @@ import {
 } from "./lib/vault-actions.js";
 import { dropCard, takeCardDecision } from "./lib/vault-card.js";
 import { handleUserControlMessage, returnUserControlFromPopup } from "./lib/user-control-ui.js";
-import { forgetUserControl, serializeUserControlState, userControlFor } from "./lib/user-control.js";
+import { forgetUserControl, hasObservationExclusion, serializeUserControlState, userControlFor, wasUserControlledAt } from "./lib/user-control.js";
 import { moveActiveCalls } from "./lib/user-control-gate.js";
 import { queueUserControlEvent } from "./lib/user-control-events.js";
 import { getActivityLog } from "./lib/activity-log.js";
@@ -328,7 +328,11 @@ export function registerEventListeners() {
     store: (tabId, entry) => pushNetworkEntry(getTabBuffer(networkByTab, tabId), entry),
     // User control: the buffer stores nothing from the human window, so a
     // post-Done browser_logs cannot read the login/verification traffic.
+    // The persisted windows keep that true after a worker recycle, when
+    // the in-memory dropped markers are gone.
     suspended: (tabId) => !!userControlFor(tabId),
+    excludedAt: wasUserControlledAt,
+    hasExclusion: hasObservationExclusion,
   });
   const allUrls = { urls: ["<all_urls>"] };
   // requestBody: POST/PUT payloads reach onBeforeRequest (a bounded, redacted preview is kept).

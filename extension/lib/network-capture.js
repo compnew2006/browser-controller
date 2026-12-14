@@ -157,16 +157,29 @@ export function summarizeRequestBody(body) {
 
 /**
  * Listener bodies for chrome.webRequest. `store(tabId, entry)` receives each
- * finished request (completed or failed) of a real tab. `suspended(tabId)`
- * (user control) stores nothing from the human window: a request that starts
- * while suspended is dropped whole — body preview never even summarized —
- * even if it completes after Done, and one that completes while suspended
- * is dropped at finish. Requests from before the window that complete after
- * Done are the agent era's own and are kept.
+ * finished request (completed or failed) of a real tab. User control stores
+ * nothing from the human window: a request that starts while `suspended(tabId)`
+ * is dropped whole — body preview never even summarized — even if it
+ * completes after Done, and one that completes while suspended is dropped at
+ * finish. Requests from before the window that complete after Done are the
+ * agent era's own and are kept.
+ *
+ * The markers below are in-memory, so two more guards keep the exclusion
+ * when they are gone: `excludedAt(tabId, timestamp)` (the persisted
+ * user-control windows) drops a known start/completion inside a window —
+ * e.g. a start seen before a recycled worker restored the record — and a
+ * completion whose start cannot be established at all (worker recycle,
+ * marker-cap eviction) is dropped on a tab where `hasExclusion(tabId)` or a
+ * dropped-marker overflow says a human window may have contained the start.
+ * Unknown starts on tabs with no exclusion keep the old behaviour.
  */
-export function createNetworkCapture({ store, suspended = null }) {
+export function createNetworkCapture({ store, suspended = null, excludedAt = null, hasExclusion = null }) {
   const pending = new Map(); // requestId → { start, requestHeaders, requestBody }
-  const dropped = new Set(); // requestIds that started while suspended
+  const dropped = new Map(); // requestId → tabId, for requests that started while suspended
+  // Tabs whose dropped markers overflowed the cap: an evicted marker must
+  // not become permission to store, so unknown starts there fail closed
+  // for the rest of this worker's life (bounded by tab count).
+  const droppedOverflowTabs = new Set();
 
   function finish(d, outcome) {
     const started = pending.get(d.requestId);
@@ -174,6 +187,9 @@ export function createNetworkCapture({ store, suspended = null }) {
     if (dropped.delete(d.requestId)) return;
     if (d.tabId == null || d.tabId < 0) return; // service workers, extension pages
     if (suspended?.(d.tabId)) return;
+    if (excludedAt?.(d.tabId, d.timeStamp)) return;
+    if (started && excludedAt?.(d.tabId, started.start)) return;
+    if (!started && (droppedOverflowTabs.has(d.tabId) || hasExclusion?.(d.tabId))) return;
     const entry = { id: String(d.requestId), method: d.method, url: redactUrl(d.url), ...outcome, type: d.type, timestamp: d.timeStamp };
     if (started && typeof started.start === 'number') entry.durationMs = Math.max(0, Math.round(d.timeStamp - started.start));
     if (started && started.requestHeaders) entry.requestHeaders = started.requestHeaders;
@@ -184,9 +200,15 @@ export function createNetworkCapture({ store, suspended = null }) {
   return {
     onBeforeRequest(d) {
       if (d.tabId == null || d.tabId < 0) return;
-      if (suspended?.(d.tabId)) {
-        dropped.add(d.requestId);
-        if (dropped.size > PENDING_CAP) dropped.delete(dropped.values().next().value);
+      if (suspended?.(d.tabId) || excludedAt?.(d.tabId, d.timeStamp)) {
+        dropped.set(d.requestId, d.tabId);
+        if (dropped.size > PENDING_CAP) {
+          const [evictedId, evictedTabId] = dropped.entries().next().value;
+          dropped.delete(evictedId);
+          // The marker goes, the exclusion does not: finish() fails closed
+          // for unknown starts on the evicted marker's tab.
+          droppedOverflowTabs.add(evictedTabId);
+        }
         return;
       }
       const requestBody = summarizeRequestBody(d.requestBody); // only present when the listener asks for requestBody
@@ -196,7 +218,8 @@ export function createNetworkCapture({ store, suspended = null }) {
     onSendHeaders(d) {
       if (dropped.has(d.requestId) || suspended?.(d.tabId)) return;
       const started = pending.get(d.requestId);
-      if (started) started.requestHeaders = redactHeaders(d.requestHeaders);
+      if (!started || excludedAt?.(d.tabId, started.start)) return;
+      started.requestHeaders = redactHeaders(d.requestHeaders);
     },
     onCompleted(d) {
       const responseHeaders = redactHeaders(d.responseHeaders);

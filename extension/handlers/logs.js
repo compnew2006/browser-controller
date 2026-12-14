@@ -9,7 +9,9 @@
  * Done (suspend, not teardown — starting/stopping it mid-window is refused),
  * the network buffer stores nothing from the window (events.js), and the
  * console replay withholds entries timestamped inside it, so the first
- * browser_logs after Done cannot read the human step back.
+ * browser_logs after Done cannot read the human step back. The finished
+ * windows persist in chrome.storage.session (lib/user-control.js), so the
+ * exclusion also holds after a worker recycle.
  */
 import { resolveTab } from '../lib/page-exec.js';
 import { networkByTab, bodyCaptureByTab, getTabBuffer, PER_TAB_CAP, BODY_CAPTURE_PIN } from '../lib/state.js';
@@ -90,6 +92,7 @@ async function startBodyCapture(tabId) {
         bodies: createBodyCapture({
           getBody: (requestId) => send('Network.getResponseBody', { requestId }),
           suspended: () => !!userControlFor(tabId),
+          excludedAt: (timestamp) => wasUserControlledAt(tabId, timestamp),
         }),
         unsubscribe: null,
       };

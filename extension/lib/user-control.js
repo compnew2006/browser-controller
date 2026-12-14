@@ -31,16 +31,58 @@ const byTab = new Map();
  */
 const lastFinishedByTab = new Map();
 /**
- * Finished user-control windows per tab, in memory only (bounded): deferred
- * observation must not reach back into them. The console replay Chrome keeps
- * for the current document is filtered against these after Done
- * (handlers/logs.js); live records are the open window. A worker recycle
- * loses finished windows — the network/body buffers are in-memory too, and a
- * restored live record still covers its own window from its startedAt.
- * @type {Map<number, Array<{startedAt: number, finishedAt: number}>>}
+ * Finished user-control windows per tab (bounded, persisted in the session
+ * blob below): deferred observation must not reach back into them. The
+ * console replay Chrome keeps for the current document is filtered against
+ * these after Done (handlers/logs.js), and the network capture drops
+ * completions that started inside one or whose start cannot be established
+ * on a tab that has one (lib/network-capture.js); live records are the open
+ * window. Persisting them is what keeps that exclusion across an MV3 worker
+ * recycle — Chrome still replays the human window's console messages, and a
+ * request started in it can still complete after Done, in the new worker.
+ * Past MAX_WINDOWS_PER_TAB the oldest windows collapse into `floor`: every
+ * timestamp at or before it is excluded. That over-excludes agent-era
+ * entries from before the collapsed windows (fail closed, bounded storage)
+ * instead of letting the oldest human window leak. Entries are pruned when
+ * their tab closes, so storage tracks open tabs, not history.
+ * @type {Map<number, {floor: number|null, windows: Array<{startedAt: number, finishedAt: number}>}>}
  */
-const windowsByTab = new Map();
+const exclusionsByTab = new Map();
 const MAX_WINDOWS_PER_TAB = 20;
+
+/** Sort, merge overlapping windows, and collapse overflow into the floor. */
+function normalizeExclusion(entry) {
+  const windows = [...entry.windows]
+    .filter((w) => Number.isFinite(w.startedAt) && Number.isFinite(w.finishedAt) && w.finishedAt >= w.startedAt)
+    .sort((a, b) => a.startedAt - b.startedAt || a.finishedAt - b.finishedAt);
+  const merged = [];
+  for (const window of windows) {
+    const last = merged[merged.length - 1];
+    if (last && window.startedAt <= last.finishedAt) last.finishedAt = Math.max(last.finishedAt, window.finishedAt);
+    else merged.push({ ...window });
+  }
+  let floor = Number.isFinite(entry.floor) ? entry.floor : null;
+  while (merged.length > MAX_WINDOWS_PER_TAB) {
+    const dropped = merged.shift();
+    floor = floor === null ? dropped.finishedAt : Math.max(floor, dropped.finishedAt);
+  }
+  // Windows the floor already covers carry no information.
+  return { floor, windows: floor === null ? merged : merged.filter((w) => w.finishedAt > floor) };
+}
+
+/** Union `incoming` into the tab's exclusion (restore / tab replacement). */
+function mergeExclusion(tabId, incoming) {
+  const current = exclusionsByTab.get(tabId) ?? { floor: null, windows: [] };
+  const floors = [current.floor, incoming.floor].filter((f) => Number.isFinite(f));
+  const entry = normalizeExclusion({
+    floor: floors.length ? Math.max(...floors) : null,
+    windows: [...current.windows, ...incoming.windows],
+  });
+  if (entry.floor === null && !entry.windows.length) exclusionsByTab.delete(tabId);
+  else exclusionsByTab.set(tabId, entry);
+  return entry;
+}
+
 /** @type {Map<string, Set<Function>>} takeoverId -> waiter resolvers */
 const waitersByTakeover = new Map();
 /** Highest epoch ever issued or restored; the next takeover gets epoch + 1. */
@@ -84,10 +126,10 @@ function settleWaiters(record, reason) {
 function endRecord(record, reason) {
   byTab.delete(record.tabId);
   record.finishedAt = Date.now();
-  const windows = windowsByTab.get(record.tabId) ?? [];
-  windows.push({ startedAt: record.startedAt, finishedAt: record.finishedAt });
-  while (windows.length > MAX_WINDOWS_PER_TAB) windows.shift();
-  windowsByTab.set(record.tabId, windows);
+  mergeExclusion(record.tabId, {
+    floor: null,
+    windows: [{ startedAt: record.startedAt, finishedAt: record.finishedAt }],
+  });
   settleWaiters(record, reason);
   persistSessionState();
   return copy(record);
@@ -147,9 +189,22 @@ export function wasUserControlledAt(tabId, timestamp) {
   if (!Number.isFinite(timestamp)) return false;
   const live = byTab.get(tabId);
   if (live && timestamp >= live.startedAt) return true;
-  return (windowsByTab.get(tabId) ?? []).some(
+  const entry = exclusionsByTab.get(tabId);
+  if (!entry) return false;
+  if (entry.floor !== null && timestamp <= entry.floor) return true;
+  return entry.windows.some(
     (window) => timestamp >= window.startedAt && timestamp <= window.finishedAt,
   );
+}
+
+/**
+ * Has this tab any user-control window (live or finished)? Callers that
+ * cannot establish when an observation started (a request completing after
+ * a worker recycle or a marker-cap eviction) fail closed on such a tab: the
+ * start may have been inside the human window.
+ */
+export function hasObservationExclusion(tabId) {
+  return byTab.has(tabId) || exclusionsByTab.has(tabId);
 }
 
 /** Guarded phase change; null when the takeover is gone, stale, or not in `from`. */
@@ -281,11 +336,7 @@ export function moveUserControl(fromTabId, toTabId) {
   byTab.delete(fromTabId);
   record.tabId = toTabId;
   byTab.set(toTabId, record);
-  const windows = windowsByTab.get(fromTabId);
-  if (windows) {
-    windowsByTab.delete(fromTabId);
-    windowsByTab.set(toTabId, [...(windowsByTab.get(toTabId) ?? []), ...windows].slice(-MAX_WINDOWS_PER_TAB));
-  }
+  moveExclusion(fromTabId, toTabId);
   lastFinishedByTab.delete(toTabId);
   persistSessionState();
   return copy(record);
@@ -299,6 +350,41 @@ export function forgetUserControl(tabId) {
   const record = byTab.get(tabId);
   lastFinishedByTab.delete(tabId);
   return record ? endRecord(record, 'forgotten') : null;
+}
+
+/** Move a tab's finished-window exclusion to its replacement tab. */
+function moveExclusion(fromTabId, toTabId) {
+  const entry = exclusionsByTab.get(fromTabId);
+  if (!entry || fromTabId === toTabId) return;
+  exclusionsByTab.delete(fromTabId);
+  mergeExclusion(toTabId, entry);
+}
+
+/**
+ * Tab replaced (state.js hook): the exclusion follows even when no takeover
+ * is live — the replacement may carry the same document, console replay
+ * included. A live record moves exactly as moveUserControl does.
+ */
+function moveUserControlTab(fromTabId, toTabId) {
+  if (!isTabId(toTabId) || fromTabId === toTabId) return null;
+  if (byTab.has(fromTabId)) return moveUserControl(fromTabId, toTabId);
+  if (!exclusionsByTab.has(fromTabId)) return null;
+  moveExclusion(fromTabId, toTabId);
+  lastFinishedByTab.delete(toTabId);
+  persistSessionState();
+  return null;
+}
+
+/**
+ * Tab closed (state.js hook): end any live takeover, then prune the
+ * exclusion — the tab and its console replay are gone, and tab ids are
+ * never reused. forgetUserControl alone (abandoned takeover, tab alive)
+ * keeps the exclusion.
+ */
+function dropUserControlTab(tabId) {
+  const ended = forgetUserControl(tabId);
+  if (exclusionsByTab.delete(tabId)) persistSessionState();
+  return ended;
 }
 
 /**
@@ -332,7 +418,28 @@ export function serializeUserControlState() {
     version: 1,
     epoch: lastEpoch,
     records: [...byTab.values()].sort((a, b) => a.epoch - b.epoch).map(copy),
+    // Per tab: a floor (or null) plus at most MAX_WINDOWS_PER_TAB windows.
+    // It rides the existing session persists — no write per request or
+    // console message — and stays small enough not to change their cost.
+    exclusions: [...exclusionsByTab.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([tabId, entry]) => ({
+        tabId,
+        floor: entry.floor,
+        windows: entry.windows.map((w) => [w.startedAt, w.finishedAt]),
+      })),
   };
+}
+
+/** A stored exclusion entry worth restoring, normalized; null if corrupt. */
+function validStoredExclusion(raw) {
+  if (!raw || typeof raw !== 'object' || !isTabId(raw.tabId)) return null;
+  const windows = (Array.isArray(raw.windows) ? raw.windows : [])
+    .filter((w) => Array.isArray(w) && Number.isFinite(w[0]) && Number.isFinite(w[1]) && w[1] >= w[0])
+    .map(([startedAt, finishedAt]) => ({ startedAt, finishedAt }));
+  const floor = Number.isFinite(raw.floor) ? raw.floor : null;
+  if (floor === null && !windows.length) return null;
+  return { tabId: raw.tabId, ...normalizeExclusion({ floor, windows }) };
 }
 
 /** A stored record worth restoring, normalized; null for anything corrupt. */
@@ -357,8 +464,8 @@ function validStoredRecord(raw) {
 }
 
 /**
- * Restore records saved by serializeUserControlState (worker recycle).
- * Corrupt input restores nothing and never throws. A live record for a tab
+ * Restore records and exclusions saved by serializeUserControlState
+ * (worker recycle). Corrupt input restores nothing and never throws. A live record for a tab
  * wins over the stored one (a takeover begun before the load finished is
  * newer than storage). `context` comes from state.js on load (kept current
  * until a late registration claims the blob): tabs closed or unlocked,
@@ -367,8 +474,24 @@ function validStoredRecord(raw) {
  * Returns the records actually restored.
  */
 export function restoreUserControlState(raw, context) {
-  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.records)) return [];
+  if (!raw || typeof raw !== 'object') return [];
   if (Number.isInteger(raw.epoch) && raw.epoch > lastEpoch) lastEpoch = raw.epoch;
+  // Exclusions restore independently of the records: a stale daemon, an
+  // unlocked tab, or a released session ends the takeover, but the human
+  // window stays unobservable to whoever reads the tab next. Only a closed
+  // tab prunes one; a replaced tab's exclusion follows the replacement.
+  if (Array.isArray(raw.exclusions)) {
+    for (const entry of raw.exclusions) {
+      const exclusion = validStoredExclusion(entry);
+      if (!exclusion) continue;
+      for (let hops = 0; context?.replacedTabs?.has(exclusion.tabId) && hops < 200; hops++) {
+        exclusion.tabId = context.replacedTabs.get(exclusion.tabId);
+      }
+      if (!isTabId(exclusion.tabId) || context?.closedTabIds?.has(exclusion.tabId)) continue;
+      mergeExclusion(exclusion.tabId, exclusion);
+    }
+  }
+  if (!Array.isArray(raw.records)) return [];
   const restored = [];
   const seenTakeovers = new Set([...byTab.values()].map((r) => r.takeoverId));
   for (const entry of raw.records) {
@@ -400,6 +523,6 @@ export function restoreUserControlState(raw, context) {
 registerPersistedSection('userControl', {
   serialize: serializeUserControlState,
   restore: restoreUserControlState,
-  moveTab: moveUserControl,
-  dropTab: forgetUserControl,
+  moveTab: moveUserControlTab,
+  dropTab: dropUserControlTab,
 });
