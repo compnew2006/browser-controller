@@ -325,6 +325,11 @@ describe('handleUserControlEvent', () => {
     const bridge = {
       callTool: async (name: string, params: Record<string, unknown>, sessionId?: string) => {
         order.push(`${name}:${String(params.tabId)}:${String(sessionId)}`);
+        // Legacy record (no browserId): the resume verifies a single
+        // connected profile before reading, instead of guessing.
+        if (name === 'browser_tabs') {
+          return { success: true, text: 'profiles', browsers: [{ browserId: 'browser-1' }], selectedBrowserId: 'browser-1' };
+        }
         return { success: true, tabId: 7, text: 'ready', url: 'https://example.com' };
       },
       sendControl: (type: string, payload?: Record<string, unknown>) => {
@@ -339,7 +344,7 @@ describe('handleUserControlEvent', () => {
     // Through the production composition: it injects the bridge resume.
     const handler = composeUserControlHandler(() => undefined, bridge, { tasksDir: dir });
     await handler(event({ phase: 'finished', finishedAt: 2_000 }));
-    await vi.waitFor(() => expect(order).toEqual(['browser_snapshot:7:sess-1', 'run:task-1', 'taskLockRelease:task-1:sess-1']));
+    await vi.waitFor(() => expect(order).toEqual(['browser_tabs:undefined:sess-1', 'browser_snapshot:7:sess-1', 'run:task-1', 'taskLockRelease:task-1:sess-1']));
   });
 });
 

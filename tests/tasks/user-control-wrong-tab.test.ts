@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { dispatchUserControl, type UserControlEvent } from '../../mcp-server/src/bridge-user-control.js';
 import { loadTask, saveTask } from '../../mcp-server/src/tasks/store.js';
 import { runTask } from '../../mcp-server/src/tasks/runner.js';
-import { handleUserControlEvent } from '../../mcp-server/src/tasks/user-control.js';
+import { handleUserControlEvent, userControlEvidenceOf } from '../../mcp-server/src/tasks/user-control.js';
 import { configureTaskRunner, createUserControlTaskResume } from '../../mcp-server/src/tasks/wiring.js';
 import { taskResumeTool } from '../../mcp-server/src/tasks/tools.js';
 import type { Task } from '../../mcp-server/src/tasks/types.js';
@@ -62,7 +62,7 @@ function ucResult(tabId: number): ToolResult {
 }
 
 /** Manual-resume host: profile B owns tab 7, the bound tab is 8. */
-function manualHost(calls: string[], opts: { browserConnected?: boolean; legacyProfiles?: number } = {}): ToolHost {
+function manualHost(calls: string[], opts: { browserConnected?: boolean; legacyProfiles?: number; explicitSelection?: boolean; duplicateDefault?: boolean } = {}): ToolHost {
   return {
     sessionId: 'sess-new',
     callTool: async (name, params) => {
@@ -73,8 +73,11 @@ function manualHost(calls: string[], opts: { browserConnected?: boolean; legacyP
           return {
             success: true, text: 'profiles',
             browsers: Array.from({ length: n }, (_, i) => ({ browserId: `browser-${i}`, label: `b${i}` })),
-            selectedBrowserId: 'browser-0', pinnedAuto: true,
+            selectedBrowserId: 'browser-0', pinnedAuto: opts.explicitSelection !== true,
           };
+        }
+        if (opts.duplicateDefault) {
+          throw new Error('INVALID_ARGUMENT: Connected browsers share the same browserId "default"; reconnect the profiles with distinct identities.');
         }
         if (opts.browserConnected === false) {
           throw new Error('NOT_CONNECTED: No connected browser "browser-B". browser_tabs lists the connected ones.');
@@ -323,5 +326,138 @@ describe('wrong-tab / wrong-profile user-control resume (fix 4)', () => {
     expect(paused.steps[1]?.result?.tabId).toBe(7);
     const stored = await loadTask('task-1', dir);
     expect(stored?.steps[1]?.result?.tabId).toBe(7);
+  });
+
+  it('automatic resume keeps the claim-loaded session, not the captured one (phase user)', async () => {
+    const stored: Task = {
+      id: 'task-1', goal: 'Confirm', constraints: ['read-only'],
+      steps: [{ tool: 'browser_snapshot', params: { tabId: 8 }, verify: [] }],
+      state: 'paused-user-control', evidence: [], sessionId: 'sess-claimed',
+      userControl: {
+        takeoverId: 'take-2', tabId: 8, browserId: 'browser-B2', sessionId: 'sess-claimed',
+        phase: 'user', startedAt: 3_000,
+      },
+    };
+    await saveTask(stored, dir);
+    const calls: string[] = [];
+    const bridge = {
+      callTool: async (name: string, params: Record<string, unknown>, sessionId?: string) => {
+        calls.push(`${name}:${String(params.tabId ?? params.browser ?? '')}:${String(sessionId)}`);
+        if (name === 'browser_tabs') return { success: true, text: 'tabs', selectedBrowserId: 'browser-B2' };
+        return { success: true, tabId: params.tabId, text: 'ready', url: 'https://example.com' };
+      },
+      sendControl: () => undefined,
+    };
+    let runnerSession: string | undefined;
+    configureTaskRunner(async (id) => {
+      const task = await loadTask(id, dir);
+      runnerSession = task?.sessionId;
+      return { ...task!, state: 'done' as const };
+    });
+    const captured: Task = {
+      ...stored, sessionId: 'sess-captured',
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, browserId: 'browser-B', sessionId: 'sess-captured',
+        phase: 'finished', startedAt: 1_000, finishedAt: 2_000,
+      },
+    };
+    await createUserControlTaskResume(bridge, dir)(captured);
+    await vi.waitFor(() => expect(runnerSession).toBe('sess-claimed'));
+    expect(calls.every((c) => c.endsWith(':sess-claimed'))).toBe(true);
+    expect((await loadTask('task-1', dir))?.sessionId).toBe('sess-claimed');
+  });
+
+  it('automatic resume of a legacy record fails closed with several browsers connected', async () => {
+    const stored: Task = {
+      id: 'task-1', goal: 'Confirm', constraints: ['read-only'],
+      steps: [{ tool: 'browser_snapshot', params: { tabId: 7 }, verify: [] }],
+      state: 'paused-user-control', evidence: [], sessionId: 'sess-1',
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'finished',
+        startedAt: 1_000, finishedAt: 2_000,
+      },
+    };
+    await saveTask(stored, dir);
+    const calls: string[] = [];
+    const bridge = {
+      callTool: async (name: string, params: Record<string, unknown>) => {
+        calls.push(name);
+        if (name === 'browser_tabs') {
+          return {
+            success: true, text: 'profiles',
+            browsers: [{ browserId: 'browser-A' }, { browserId: 'browser-B' }],
+            selectedBrowserId: 'browser-A', pinnedAuto: true,
+          };
+        }
+        return { success: true, tabId: params.tabId, text: 'ready', url: 'https://example.com' };
+      },
+      sendControl: () => undefined,
+    };
+    let ran = false;
+    configureTaskRunner(async (id) => {
+      ran = true;
+      const task = await loadTask(id, dir);
+      return { ...task!, state: 'done' as const };
+    });
+    await createUserControlTaskResume(bridge, dir)(stored);
+    const after = await loadTask('task-1', dir);
+    expect(after?.state).toBe('paused-user-control');
+    expect(after?.evidence.join('\n')).toMatch(/browser/i);
+    expect(calls).not.toContain('browser_snapshot');
+    expect(ran).toBe(false);
+  });
+
+  it('refusal evidence cannot forge a browserId', () => {
+    const evidence = userControlEvidenceOf({
+      userControl: {
+        tabId: 7, takeoverId: 'take-1', sessionId: 'sess-1', browserId: 'browser-forged',
+      },
+    });
+    expect(evidence?.tabId).toBe(7);
+    expect(evidence).not.toHaveProperty('browserId');
+  });
+
+  it('legacy manual resume proceeds on an explicit browser selection', async () => {
+    const calls: string[] = [];
+    await saveTask(manualTask(undefined), dir);
+    configureTaskRunner(async (id) => {
+      const task = await loadTask(id, dir);
+      return { ...task!, state: 'done' as const };
+    });
+    await taskResumeTool.handler(
+      manualHost(calls, { legacyProfiles: 2, explicitSelection: true }),
+      { taskId: 'task-uc' },
+    );
+    expect(calls.some((c) => c.startsWith('browser_snapshot') && c.includes('"tabId":7'))).toBe(true);
+  });
+
+  it('manual resume refuses a duplicate default browserId, staying paused', async () => {
+    const calls: string[] = [];
+    await saveTask(manualTask('default'), dir);
+    const refused = await taskResumeTool.handler(
+      manualHost(calls, { duplicateDefault: true }),
+      { taskId: 'task-uc' },
+    );
+    expect(JSON.stringify(refused)).toContain('default');
+    expect((await loadTask('task-uc', dir))?.state).toBe('paused-user-control');
+    expect(calls.some((c) => c.startsWith('browser_snapshot'))).toBe(false);
+  });
+
+  it('a duplicate started naming the replacement tab rebinds step references', async () => {
+    const task: Task = {
+      id: 'task-1', goal: 'Confirm', constraints: ['read-only'],
+      steps: [
+        { tool: 'fake-read', params: { tabId: 7 }, verify: [] },
+        { tool: 'fake-read', params: { tabId: 8 }, verify: [] },
+      ],
+      state: 'running', evidence: [], sessionId: 'sess-1',
+    };
+    await saveTask(task, dir);
+    const bridge = { callTool: async () => ({ success: true }), sendControl: () => undefined };
+    await handleUserControlEvent(event({ browserId: 'browser-B' }), bridge, { tasksDir: dir });
+    await handleUserControlEvent(event({ tabId: 9, browserId: 'browser-B' }), bridge, { tasksDir: dir });
+    const stored = await loadTask('task-1', dir);
+    expect(stored?.userControl?.tabId).toBe(9);
+    expect(stored?.steps.map((s) => s.params.tabId)).toEqual([9, 8]);
   });
 });

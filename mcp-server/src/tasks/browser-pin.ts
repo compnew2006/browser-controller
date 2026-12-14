@@ -25,7 +25,7 @@ import type { TaskUserControl } from './types.js';
 export async function pinHostToTakeoverBrowser(
   host: ToolHost,
   control: TaskUserControl,
-  options: { requireKnownBrowser?: boolean } = {},
+  options: { requireKnownBrowser?: boolean; allowExplicitSelection?: boolean } = {},
 ): Promise<void> {
   if (control.browserId) {
     const result = outcomeOf(
@@ -75,6 +75,7 @@ export async function pinHostToTakeoverBrowser(
   // An explicit selection (not the auto pin) is the agent asserting which
   // profile owns the tab; honour it. The auto pin is just the primary.
   const explicitlySelected =
+    options.allowExplicitSelection === true &&
     raw !== undefined && typeof raw.selectedBrowserId === 'string' && raw.pinnedAuto !== true;
   if (explicitlySelected) return;
   throw new Error(

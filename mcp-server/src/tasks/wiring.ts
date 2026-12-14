@@ -282,7 +282,10 @@ export function createUserControlTaskResume(
   return async (task) => {
     await resumeAfterUserControl(task.id, {
       tasksDir,
-      sessionId: task.sessionId,
+      // No sessionId stamp: the claim-loaded task's session stands. Passing
+      // the captured session would overwrite a newer takeover's session
+      // after the probe pinned that session's browser, continuing unpinned
+      // on the captured one (wrong profile).
       // The tab (and browser) come from the task loaded under the claim,
       // not the captured one: a newer takeover may have replaced the
       // pause while this resume waited, and reading the captured tab
@@ -290,7 +293,18 @@ export function createUserControlTaskResume(
       readPage: async (toRead) => {
         const host = daemonToolHost(bridge, toRead.sessionId ?? task.sessionId);
         const tabId = toRead.userControl?.tabId;
-        if (toRead.userControl) await pinHostToTakeoverBrowser(host, toRead.userControl);
+        if (toRead.userControl) {
+          // Fail closed on a legacy record too: several connected browsers
+          // and no recorded profile means the tab id is ambiguous — stay
+          // paused for a manual resume instead of auto-reading the primary.
+          await pinHostToTakeoverBrowser(host, toRead.userControl, { requireKnownBrowser: true });
+          if (toRead.userControl.browserId) {
+            toRead.evidence.push(
+              `resume pinned session ${toRead.sessionId ?? task.sessionId ?? 'unknown'} to browser ` +
+                `${toRead.userControl.browserId} (the takeover profile) before re-reading tab ${toRead.userControl.tabId}`,
+            );
+          }
+        }
         const params: Record<string, unknown> = {};
         if (tabId !== undefined) params.tabId = tabId;
         const result = outcomeOf(await host.callTool('browser_snapshot', params));

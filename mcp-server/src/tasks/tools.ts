@@ -267,7 +267,16 @@ async function readPageForResume(
   // completed steps can be a different tab in a multi-tab task. Login
   // resume passes no takeover and keeps the bound-tab path.
   if (takeover && task.userControl) {
-    await pinHostToTakeoverBrowser(host, task.userControl, { requireKnownBrowser: true });
+    await pinHostToTakeoverBrowser(host, task.userControl, {
+      requireKnownBrowser: true,
+      allowExplicitSelection: true,
+    });
+    if (task.userControl.browserId) {
+      task.evidence.push(
+        `resume pinned this session to browser ${task.userControl.browserId} ` +
+          `(the takeover profile) before re-reading tab ${task.userControl.tabId}`,
+      );
+    }
   }
   const tabId = takeover?.tabId ?? boundTabOf(task);
   const params: Record<string, unknown> = {};

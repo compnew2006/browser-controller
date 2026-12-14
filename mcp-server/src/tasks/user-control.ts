@@ -58,7 +58,6 @@ export interface UserControlBridge {
 export interface UserControlEvidence {
   takeoverId?: string;
   tabId: number;
-  browserId?: string;
   sessionId?: string;
   taskId?: string;
   dispatchState?: 'not-started' | 'in-flight';
@@ -77,7 +76,6 @@ function evidenceFromRecord(raw: unknown): UserControlEvidence | undefined {
   if (!Number.isSafeInteger(raw.tabId) || (raw.tabId as number) < 0) return undefined;
   const evidence: UserControlEvidence = { tabId: raw.tabId as number };
   if (typeof raw.takeoverId === 'string' && raw.takeoverId !== '') evidence.takeoverId = raw.takeoverId;
-  if (typeof raw.browserId === 'string' && raw.browserId !== '') evidence.browserId = raw.browserId;
   if (typeof raw.sessionId === 'string' && raw.sessionId !== '') evidence.sessionId = raw.sessionId;
   if (typeof raw.taskId === 'string' && raw.taskId !== '') evidence.taskId = raw.taskId;
   if (raw.dispatchState === 'not-started' || raw.dispatchState === 'in-flight') {
@@ -249,8 +247,9 @@ export function recordOf(evidence: UserControlEvidence, task: Task, stored: Task
   const storedControl = stored?.userControl;
   const sameStored =
     storedControl && evidence.takeoverId !== undefined && storedControl.takeoverId === evidence.takeoverId;
+  // Browser identity comes only from daemon-attached records (the started
+  // frame's connection), never from refusal evidence a tool result carries.
   const browserId =
-    evidence.browserId ??
     (sameStored ? storedControl.browserId : undefined) ??
     (evidence.takeoverId !== undefined && task.userControl?.takeoverId === evidence.takeoverId
       ? task.userControl.browserId

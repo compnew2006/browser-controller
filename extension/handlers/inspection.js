@@ -397,7 +397,9 @@ export async function handleSnapshot(params) {
   const full = rebound ? { ...reply, text: `${reply.text}\n${reboundNote(rebound)}` } : reply;
   // Comparison belongs after daemon vault sanitization; expose only the page's
   // ephemeral identity as machine metadata and leave the full text untouched.
-  return params.delta === true ? { ...full, snapshotEpoch: __snapshotEpoch } : full;
+  // Name the tab read, so a resume re-read can refuse a snapshot that
+  // answered for a different tab than the takeover's.
+  return params.delta === true ? { ...full, tabId, snapshotEpoch: __snapshotEpoch } : { ...full, tabId };
 }
 
 /**
