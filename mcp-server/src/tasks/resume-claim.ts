@@ -12,7 +12,10 @@
  * process boundary either.
  *
  * So the resume entry (`resumeAfterUserControl`, `user-control.ts`)
- * first takes this claim: an `O_EXCL` file `<tasksDir>/<taskId>.resume-claim`
+ * and every task run (`runTask`, `runner.ts` — a run already in flight,
+ * e.g. holding in an exempt `browser_wait {until:"user-done"}` step,
+ * must arbitrate against a Done auto-resume, not race it) first take
+ * this claim: an `O_EXCL` file `<tasksDir>/<taskId>.resume-claim`
  * holding `{pid, token, taskId, claimedAt}`. Creation is atomic across
  * processes, so exactly one resume holds it; the holder keeps it from
  * its authoritative re-load through the `running` save, the page
@@ -62,6 +65,14 @@ export interface ResumeClaimOptions {
 /** A held claim: `release()` on every settle/failure path, exactly once. */
 export interface ResumeClaim {
   release(): void;
+  /**
+   * The handle handed to a resume continuation: `adopt()` (called by the
+   * runner, or synchronously before backgrounding it) makes the resume's
+   * own `release()` a no-op so ownership has no gap; a continuation that
+   * never adopts leaves the resume to release the claim itself.
+   */
+  transfer(): ResumeClaim;
+  adopt(): void;
 }
 
 /** The claim file for one task, beside its `<taskId>.json` record. */
@@ -187,12 +198,27 @@ export async function acquireResumeClaim(
   }, HEARTBEAT_MS);
   heartbeat.unref();
   let released = false;
+  let adopted = false;
+  const releaseFile = (): void => {
+    if (released) return;
+    released = true;
+    clearInterval(heartbeat);
+    releaseClaim(claimPath, token);
+  };
+  const owner: ResumeClaim = {
+    release: releaseFile,
+    transfer: () => owner,
+    adopt() {
+      adopted = true;
+    },
+  };
   return {
     release() {
-      if (released) return;
-      released = true;
-      clearInterval(heartbeat);
-      releaseClaim(claimPath, token);
+      if (!adopted) releaseFile();
+    },
+    transfer: () => owner,
+    adopt() {
+      adopted = true;
     },
   };
 }

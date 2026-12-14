@@ -456,11 +456,46 @@ describe('browser_task user-control status and resume (Task 5)', () => {
 
   it('manual resume refuses while the user still controls the tab', async () => {
     const host = makeFakeHost();
+    const callTool = host.callTool.bind(host);
+    host.callTool = async (tool, params, activity) => {
+      if (tool === 'browser_snapshot') {
+        // The extension gate refuses the probe snapshot while the user
+        // holds the tab: nothing is observed, the pause stands.
+        host.calls.push({ tool, params });
+        return {
+          success: false,
+          error: 'USER_IN_CONTROL: The user is controlling tab 42. Wait with browser_wait {tabId:42, until:"user-done"}; then take a fresh snapshot before acting.',
+          code: 'USER_IN_CONTROL',
+          userControl: {
+            code: 'USER_IN_CONTROL', tabId: 42, takeoverId: 'take-1', epoch: 1,
+            sessionId: 'test-session-1', taskId: 'task-uc', phase: 'user',
+            dispatchState: 'not-started', started: false,
+          },
+        };
+      }
+      return callTool(tool, params, activity);
+    };
     await saveTask(pausedUcTask('user'), dir);
     await expect(taskResumeTool.handler(host, { taskId: 'task-uc' }))
       .rejects.toThrowError(/USER_IN_CONTROL|still controls/);
-    expect((await loadTask('task-uc', dir))?.state).toBe('paused-user-control');
-    expect(host.calls.filter((call) => call.tool === 'browser_snapshot')).toEqual([]);
+    const stored = await loadTask('task-uc', dir);
+    expect(stored?.state).toBe('paused-user-control');
+    expect(stored?.userControl?.phase).toBe('user');
+    expect(host.calls.filter((call) => call.tool === 'browser_snapshot')).toHaveLength(1);
+  });
+
+  it('manual resume after a daemon restart before Done probes, stamps the session, and completes', { timeout: 30_000 }, async () => {
+    const host = makeFakeHost();
+    host.sessionId = 'test-session-2';
+    // Phase "user" on disk, but adoption cleared the takeover and
+    // suppressed its frames: the probe snapshot reads clean.
+    await saveTask(pausedUcTask('user'), dir);
+    const resumed = jsonOf(await taskResumeTool.handler(host, { taskId: 'task-uc' }));
+    expect(resumed.state).toBe('running');
+    const done = await waitForTask('task-uc', (task) => task.state === 'done' && task.report?.json.state === 'done');
+    expect(done.sessionId).toBe('test-session-2');
+    expect(done.userControl?.phase).toBe('finished');
+    expect(done.evidence.join('\n')).toContain('no longer live');
   });
 
   it('manual resume after finished re-reads the page and completes the task', { timeout: 30_000 }, async () => {

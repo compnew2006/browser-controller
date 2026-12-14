@@ -52,7 +52,8 @@ import { answerQuestion } from './questions.js';
 import { deletePendingQuestion, listPendingQuestions } from './question-store.js';
 import { saveTaskWithReport } from './reporting.js';
 import { lastKnownUrl, resumeAfterLogin, type SessionPage } from './session.js';
-import { resumeAfterUserControl } from './user-control.js';
+import { resumeAfterUserControl } from './user-control-resume.js';
+import type { ResumeClaim } from './resume-claim.js';
 import { pageSnapshotFromResult, resultText } from './verify.js';
 import { isTaskRunning, resumeTaskInBackground, taskRunOptions, wireQuestionSend } from './wiring.js';
 import type { Task } from './types.js';
@@ -280,7 +281,11 @@ async function readPageForResume(host: ToolHost, task: Task): Promise<SessionPag
  * never takes the tab back, and after Done it is safe to retry — the
  * re-read and unknown-step reconciliation run before anything executes.
  * The resume runs through `taskRunOptions`, so a resumed mutating step
- * still needs its approval (P4), never a bypass.
+ * still needs its approval (P4), never a bypass. A user-control pause
+ * whose takeover is no longer live (daemon restarted before Done) is
+ * probed by the resume re-read and resumes; a live takeover refuses.
+ * The calling session is stamped on the task, so a second takeover
+ * under it auto-resumes after Done instead of being dropped.
  */
 export const taskResumeTool: ToolDefinition = {
   name: 'browser_task_resume',
@@ -297,15 +302,27 @@ export const taskResumeTool: ToolDefinition = {
         formatError(ERROR_CODES.INVALID_ARGUMENT, `cannot resume task ${args.taskId}: task is ${task.state}, not paused-login or paused-user-control`),
       );
     }
-    const resume = task.state === 'paused-user-control' ? resumeAfterUserControl : resumeAfterLogin;
-    const resumed = await resume(args.taskId, {
-      tasksDir,
-      readPage: (toRead) => readPageForResume(host, toRead),
-      continueWith: (toContinue) => {
-        resumeTaskInBackground(toContinue.id, taskRunOptions(host, wireQuestionSend(host), tasksDir, toContinue.id));
-        return Promise.resolve(toContinue);
-      },
-    });
+    const continueInBackground = (toContinue: Task, claim?: ResumeClaim) => {
+      claim?.adopt(); // before backgrounding: the resume must not release it
+      resumeTaskInBackground(
+        toContinue.id,
+        taskRunOptions(host, wireQuestionSend(host), tasksDir, toContinue.id, claim),
+      );
+      return Promise.resolve(toContinue);
+    };
+    const resumed =
+      task.state === 'paused-user-control'
+        ? await resumeAfterUserControl(args.taskId, {
+            tasksDir,
+            sessionId: host.sessionId ?? undefined,
+            readPage: (toRead) => readPageForResume(host, toRead),
+            continueWith: continueInBackground,
+          })
+        : await resumeAfterLogin(args.taskId, {
+            tasksDir,
+            readPage: (toRead) => readPageForResume(host, toRead),
+            continueWith: continueInBackground,
+          });
     return textResult(JSON.stringify(taskSummary(resumed, [])));
   },
 };

@@ -58,7 +58,8 @@ import { answerQuestion, askQuestion, type QuestionSendFn } from './questions.js
 import { runTask, type RunTaskOptions } from './runner.js';
 import { loadTask } from './store.js';
 import { saveTaskWithReport } from './reporting.js';
-import { resumeAfterUserControl } from './user-control.js';
+import { resumeAfterUserControl } from './user-control-resume.js';
+import type { ResumeClaim } from './resume-claim.js';
 import { pageSnapshotFromResult, resultText } from './verify.js';
 import type { Task } from './types.js';
 
@@ -97,7 +98,13 @@ function toFrame(activity: ToolActivity | undefined): ActivityContextFrame | und
  * failing a mutating step outright, and the answer resumes from the same
  * step with the approval the answer recorded.
  */
-export function taskRunOptions(host: ToolHost, send: QuestionSendFn, tasksDir?: string, taskId?: string): RunTaskOptions {
+export function taskRunOptions(
+  host: ToolHost,
+  send: QuestionSendFn,
+  tasksDir?: string,
+  taskId?: string,
+  resumeClaim?: ResumeClaim,
+): RunTaskOptions {
   const taskHost: ToolHost = taskId ? {
     ...(host.sessionId !== undefined ? { sessionId: host.sessionId } : {}),
     callTool: (tool, params, activity) => {
@@ -112,6 +119,7 @@ export function taskRunOptions(host: ToolHost, send: QuestionSendFn, tasksDir?: 
   } : host;
   return {
     ...(tasksDir !== undefined ? { tasksDir } : {}),
+    ...(resumeClaim !== undefined ? { resumeClaim } : {}),
     host: taskHost,
     ...(taskId ? { releaseTaskLock: (settledTaskId: string) => host.callTool(TASK_LOCK_RELEASE_WIRE_ACTION, { taskId: settledTaskId }) } : {}),
     questions: {
@@ -166,7 +174,9 @@ export function configureTaskRunner(fn?: TaskRunnerFn): void {
 export async function runTaskWithReport(id: string, options: RunTaskOptions = {}): Promise<Task> {
   if (runningTasks.has(id)) {
     // Already running in this process: a duplicate resume (finished
-    // frame resend, manual + automatic) must not execute it twice.
+    // frame resend, manual + automatic) must not execute it twice. A
+    // transferred claim is released here — no runner will own it.
+    options.resumeClaim?.release();
     const stored = await loadTask(id, options.tasksDir).catch(() => null);
     if (stored) return stored;
     throw new Error(`task ${id} is already running in this process`);
@@ -209,6 +219,9 @@ export async function runTaskWithReport(id: string, options: RunTaskOptions = {}
     delete task.cancelled;
     return saveTaskWithReport(task, options.tasksDir);
   } finally {
+    // Idempotent: the runner already released a claim it owned; this
+    // covers a transferred claim whose runner never started.
+    options.resumeClaim?.release();
     try {
       await options.releaseTaskLock?.(id);
     } catch (error) {
@@ -270,6 +283,7 @@ export function createUserControlTaskResume(
     const tabId = task.userControl?.tabId;
     await resumeAfterUserControl(task.id, {
       tasksDir,
+      sessionId: task.sessionId,
       readPage: async () => {
         const params: Record<string, unknown> = {};
         if (tabId !== undefined) params.tabId = tabId;
@@ -281,7 +295,8 @@ export function createUserControlTaskResume(
         }
         return pageSnapshotFromResult(result, `browser_snapshot${tabId !== undefined ? ` tab ${tabId}` : ''}`);
       },
-      continueWith: (toContinue) => {
+      continueWith: (toContinue, claim) => {
+        claim.adopt(); // before backgrounding: the resume must not release it
         const runOptions = taskRunOptions(
           host,
           (message) => {
@@ -289,6 +304,7 @@ export function createUserControlTaskResume(
           },
           tasksDir,
           toContinue.id,
+          claim,
         );
         runOptions.releaseTaskLock = async (settledTaskId: string) => {
           bridge.sendControl('taskLockRelease', { sessionId: task.sessionId, taskId: settledTaskId });

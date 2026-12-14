@@ -220,10 +220,14 @@ describe('userControl over the bridge WebSocket', () => {
     await new Promise((r) => setTimeout(r, 50));
   });
 
-  async function connect(handler: ((event: UserControlEvent) => void | Promise<unknown>) | null) {
+  async function connect(
+    handler: ((event: UserControlEvent) => void | Promise<unknown>) | null,
+    onReady?: () => void,
+  ) {
     const port = await freePort();
     const bridge = new ExtensionBridge({ port, pingIntervalMs: 60_000, ...testBridgeCredentials() });
     if (handler) bridge.setUserControlHandler(handler);
+    if (onReady) bridge.setExtensionReadyHandler(onReady);
     bridges.push(bridge);
     await bridge.start();
     const frames: Array<Record<string, unknown>> = [];
@@ -267,6 +271,12 @@ describe('userControl over the bridge WebSocket', () => {
       { type: 'userControlAck', takeoverId: 't-1', phase: 'finished', ok: true },
     ]);
     expect(forwarded.map((e) => e.phase)).toEqual(['started', 'finished']);
+  });
+
+  it('calls the extension-ready handler once the helloAck proves adoption completed', async () => {
+    let ready = 0;
+    await connect(null, () => { ready += 1; });
+    await vi.waitFor(() => expect(ready).toBe(1), { timeout: 5_000 });
   });
 
   it('acks ok:false on the wire for a malformed frame and stays alive for the next one', async () => {

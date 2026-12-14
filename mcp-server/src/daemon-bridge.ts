@@ -22,10 +22,16 @@
  *   them, task pause/resume (`tasks/user-control.ts`) records the
  *   transition, and the daemon forwards an IPC event to the owning
  *   session — one composition, never a second ack path.
+ * - on the first extension-ready (helloAck proves the extension adopted
+ *   this daemon instance and cleared/suppressed the old one's takeovers),
+ *   stranded pre-restart user-control pauses are swept to `finished` for
+ *   a safe manual resume (`tasks/user-control-sweep.ts`); never
+ *   auto-resumed as the dead session.
  */
 import { ExtensionBridge } from './bridge.js';
 import { DEFAULT_WS_HOST, DEFAULT_WS_PORT } from './daemon-config.js';
 import { pendingQuestions, restorePendingQuestions } from './tasks/questions.js';
+import { createStrandedUserControlSweep } from './tasks/user-control-sweep.js';
 import { createTaskAnswerContinuation, createUserControlTaskResume } from './tasks/wiring.js';
 import {
   handleUserControlEvent,
@@ -95,6 +101,9 @@ export async function createDaemonBridge(options: DaemonBridgeOptions): Promise<
   bridge.setTaskAnswerHandler(createTaskAnswerContinuation(bridge));
   bridge.setUserControlHandler(composeUserControlHandler(options.onUserControl, bridge));
   bridge.setPendingTaskQuestionsProvider(() => pendingQuestions());
+  bridge.setExtensionReadyHandler(
+    createStrandedUserControlSweep({ liveSessionIds: options.sessionRoster }),
+  );
   try {
     await restorePendingQuestions();
   } catch (error) {

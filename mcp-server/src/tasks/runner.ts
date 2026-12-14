@@ -1,62 +1,41 @@
 /**
  * The sequential task runner (specs/011-professional-browsing-layer, FR-002/FR-003/FR-020).
- *
- * `runTask` loads a task, runs its steps in order through the registry
- * tools, and stops at the first failure (tool error, failed verification,
- * unknown tool, refused mutating step, invalid params) with the evidence
- * recorded. Progress saves after every step, so a paused task resumes
- * from its first unfinished step, never from the start.
- *
- * Seams: verification is `verify.ts` against a fresh `browser_snapshot`
- * read after the step (a snapshot step's own result is its snapshot);
- * with no snapshot tool/host the step fails `verify-failed` — a tool
- * result alone is never evidence. Tool resolution defaults to the
- * registry `toolMap` (loaded lazily: registry -> task tools -> runner
- * would cycle); tests inject fakes. Params are schema-validated
- * (`prepareToolParams`) before the P4 gate reads them. Tab binding: the
- * current tab (opened by a step, or first of a `browser_tabs list`) is
- * injected into later tabId steps and recorded on the step, so a resume
- * rebinds to it.
- *
- * Session check (Design §2): on the verification snapshot, a landing on
- * a login URL the task did not mean to be on is an expiry — pause
- * `paused-login`, step `unknown` for resume reconciliation; a security
- * warning fails `verify-failed`; a login page without redirect proof
- * (the page the task meant to be on, seeded from completed steps) is
- * judged by verification. `runTask` refuses `paused-login` directly:
- * `resumeAfterLogin` re-checks the page first, the single entry point.
- * Likewise `paused-question` resumes only through `answerQuestion`, and
- * `paused-user-control` only through `resumeAfterUserControl`.
- *
- * Recovery (Design §6, `recovery.ts`): retryable failures retry inside
- * the policy budget under the first attempt's approval; an unknown
- * outcome (incl. a coded TIMEOUT on a mutating step) reconciles before
- * any retry, so a resumed mutating step never executes twice blind.
- *
- * Read-only default (FR-020, ruling P4; classification in
- * `mutations.ts`, not the retry-safety `idempotent` flag): a mutating
- * step is refused
- * unless approved — the `allow-mutations` constraint, or, when
- * `options.questions.ask` is wired, a mutation-approval question that
- * pauses `paused-question` (`yes` records a per-step approval, `no`
- * fails with the refusal as evidence). The question path adds a route;
- * it never weakens the gate.
- *
- * Cross-process (cancel Task 8; user control design 2026-12-14 Task 5):
- * every save re-reads the stored record (`user-control.ts` guard). A
- * stored cancel marker aborts the run at that save; a stored
- * `paused-user-control` pause wins over a stale save (verified progress
- * merges, the run stops). A step refused `USER_IN_CONTROL` before
- * dispatch pauses with the step not-run; interrupted in flight or
- * during its verification snapshot it pauses with the step `unknown`.
- * A fast Done recorded before the refusal settles reconciles/re-reads
- * and continues this run exactly once instead of stranding a pause.
+ * `runTask` runs steps in order, stops at the first failure with evidence
+ * recorded, and saves progress after every step (resume = first unfinished).
+ * Verification is `verify.ts` against a fresh snapshot — a tool result alone
+ * is never evidence; no snapshot tool/host fails `verify-failed`. Tools
+ * default to the registry `toolMap` (lazy: registry -> task tools -> runner
+ * would cycle); params are schema-validated before the P4 gate; the bound
+ * tab is injected into later tabId steps and recorded for resume rebind.
+ * Session check (§2) on the verification snapshot: a login landing the task
+ * did not mean is an expiry (`paused-login`, step `unknown`); a security
+ * warning fails; a meant login page is judged by verification. Paused
+ * states resume only through their re-checking entries (`resumeAfterLogin`,
+ * `answerQuestion`, `resumeAfterUserControl`), never directly.
+ * Recovery (§6): retries stay inside the policy budget under the first
+ * approval; an unknown outcome reconciles before any retry.
+ * Read-only default (P4, `mutations.ts`): a mutating step is refused unless
+ * approved (`allow-mutations`, or a mutation-approval question pausing
+ * `paused-question`); the question path never weakens the gate.
+ * Cross-process: a run holds the resume claim (`resume-claim.ts`) for its
+ * whole execution — transferred from `resumeAfterUserControl`, or taken
+ * here — so a Done auto-resume arbitrates against a run in flight (e.g.
+ * holding in an exempt `browser_wait {until:"user-done"}` step) instead of
+ * dispatching the same step twice; an unclaimable contender refuses, and a
+ * claim won after a wait re-loads and returns a settled/paused record
+ * without executing. Every save re-reads the stored record
+ * (`user-control.ts` guard): a cancel marker aborts, a stored
+ * `paused-user-control` pause wins over a stale save (progress merges).
+ * A `USER_IN_CONTROL` refusal pauses step not-run (`not-started`) or
+ * `unknown` (in flight / verification snapshot); a fast Done recorded
+ * before the refusal settles reconciles/re-reads and continues once.
  */
 import type { ToolDefinition, ToolHost, ToolResult } from '../tools/types.js';
 import { rawResultOf } from '../tools/types.js';
 import { NO_DEFAULT_TAB, TAB_OR_ORIGIN } from '../tools/batch-limits.js';
 import { prepareToolParams } from '../tools/params.js';
 import { loadTask } from './store.js';
+import { acquireResumeClaim, type ResumeClaim } from './resume-claim.js';
 import { TaskCancelledExternally } from './cancel-guard.js';
 import {
   TaskPausedForUserControl,
@@ -108,6 +87,10 @@ export interface RunTaskOptions {
     knownLoginUrls?: readonly string[];
     detectSession?: DetectSessionFn;
   };
+  /** Claim transferred from `resumeAfterUserControl`; this run owns and releases it. */
+  resumeClaim?: ResumeClaim;
+  /** Bound on waiting for another run/resume claim; tests shrink it. */
+  claimWaitMs?: number;
   /** Recovery policy (Design §6); `policy` overrides are tests-only. */
   recovery?: {
     policy?: RetryPolicy;
@@ -163,6 +146,9 @@ async function failStep(
 
 /** Run a saved task from its first unfinished step; throws for a missing or directly-unresumable paused task. */
 export async function runTask(id: string, options: RunTaskOptions = {}): Promise<Task> {
+  // Adopt a transferred claim synchronously, before any await, so the
+  // resume that handed it over does not release it under this run.
+  options.resumeClaim?.adopt();
   // Registry loaded lazily: a static import would cycle registry -> task tools -> runner.
   const tools = options.tools ?? (await import('../tools/registry.js')).toolMap;
   const verify = options.verify ?? verifyStep;
@@ -188,16 +174,41 @@ export async function runTask(id: string, options: RunTaskOptions = {}): Promise
     );
   }
 
-  // A zero-step task cannot complete with no evidence: fail it visibly.
-  if (task.steps.length === 0) {
-    task.state = 'failed';
-    task.evidence.push('failed: the task has no steps — a zero-step task cannot run and completes with no evidence');
-    await saveTaskUnlessCancelled(task, options.tasksDir);
-    return task;
+  // Run ownership (whole-branch I-3): hold the claim for the whole run,
+  // so a Done auto-resume (or duplicate run) in another process waits
+  // and then refuses/re-loads instead of dispatching the same step.
+  const claim =
+    options.resumeClaim ??
+    (await acquireResumeClaim(id, options.tasksDir, { waitMs: options.claimWaitMs }));
+  if (!claim) {
+    throw new Error(
+      `cannot run task ${id}: another process is already resuming or running it — check the task status instead of running it again`,
+    );
   }
-
   try {
-    return await runTaskSteps(task, id, tools, verify, hostRequired, options);
+    // Re-load under the claim: a contender that waited may find the task
+    // settled, cancelled, or paused by the winner — return that record
+    // without executing anything.
+    const current = await loadTask(id, options.tasksDir);
+    if (!current) throw new Error(`task not found: ${id}`);
+    if (
+      current.cancelled === true ||
+      current.state === 'done' ||
+      current.state === 'failed' ||
+      current.state === 'paused-login' ||
+      current.state === 'paused-question' ||
+      current.state === 'paused-user-control'
+    ) {
+      return current;
+    }
+    // A zero-step task cannot complete with no evidence: fail it visibly.
+    if (current.steps.length === 0) {
+      current.state = 'failed';
+      current.evidence.push('failed: the task has no steps — a zero-step task cannot run and completes with no evidence');
+      await saveTaskUnlessCancelled(current, options.tasksDir);
+      return current;
+    }
+    return await runTaskSteps(current, id, tools, verify, hostRequired, options);
   } catch (error) {
     if (error instanceof TaskPausedForUserControl) {
       // Another process paused the task for user control while this run
@@ -214,6 +225,8 @@ export async function runTask(id: string, options: RunTaskOptions = {}): Promise
       return error.stored;
     }
     throw error;
+  } finally {
+    claim.release();
   }
 }
 

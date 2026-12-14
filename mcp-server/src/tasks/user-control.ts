@@ -15,13 +15,20 @@
  * - Cross-process: every runner save re-reads the stored record
  *   (`saveTaskUnlessPausedOrCancelled`); a stored pause wins over a stale
  *   save, verified progress merges into the paused record, the run stops.
- * - `resumeAfterUserControl` is the single resume entry: refuses while the
- *   user controls, re-reads before continuing through the ordinary runner
- *   (approvals never bypassed); a failed re-read stays paused-finished for
- *   manual retry. Automatic + manual resume can race at Done, so the entry
- *   first takes the cross-process claim (`resume-claim.ts`, atomic `O_EXCL`
- *   file held through the handoff, stale-reclaimed): exactly one resume
- *   dispatches steps, the other waits, re-loads, refuses as a duplicate.
+ * - `resumeAfterUserControl` (`user-control-resume.ts`) is the single
+ *   resume entry: re-reads before continuing through the ordinary runner (approvals never bypassed); a
+ *   failed re-read stays paused for manual retry. A phase-`user` pause is
+ *   probed with that re-read: a live takeover refuses it (`USER_IN_CONTROL`,
+ *   stays paused), while a takeover the extension no longer holds (daemon
+ *   restarted before Done; adoption suppressed its frames — see
+ *   `user-control-sweep.ts`) reads clean, is marked finished, and resumes.
+ *   The resuming session is stamped on the task, so a second takeover
+ *   under that session is recorded, not dropped as wrong-session.
+ *   Automatic + manual resume and a run already in flight can race at
+ *   Done, so the entry first takes the cross-process claim
+ *   (`resume-claim.ts`, atomic `O_EXCL`, stale-reclaimed) and transfers
+ *   it to the runner, which holds it for the whole run: exactly one
+ *   dispatch path proceeds, the others wait, re-load, and refuse.
  * - The default background resume is built in `wiring.ts` and injected, so
  *   this module imports neither wiring nor the runner — no import cycle.
  */
@@ -32,10 +39,9 @@ import { createLogger } from '../core/logger.js';
 import { rawResultOf, type ToolResult } from '../tools/types.js';
 import { TaskCancelledExternally } from './cancel-guard.js';
 import { saveTaskWithReport } from './reporting.js';
-import { acquireResumeClaim } from './resume-claim.js';
 import { loadTask, saveTask } from './store.js';
 import type { Task, TaskStep, TaskUserControl } from './types.js';
-import { resultText, type PageSnapshot } from './verify.js';
+import { resultText } from './verify.js';
 
 const log = createLogger('TaskUserControl');
 
@@ -149,7 +155,7 @@ function mergeProgress(stored: Task, task: Task): Task {
   return stored;
 }
 
-async function loadStored(id: string, tasksDir?: string): Promise<Task | null> {
+export async function loadStored(id: string, tasksDir?: string): Promise<Task | null> {
   try {
     return await loadTask(id, tasksDir);
   } catch {
@@ -210,7 +216,7 @@ export async function assertNotPausedForUserControl(task: Task, tasksDir?: strin
   }
 }
 
-function recordOf(evidence: UserControlEvidence, task: Task, stored: Task | null): TaskUserControl {
+export function recordOf(evidence: UserControlEvidence, task: Task, stored: Task | null): TaskUserControl {
   const storedControl = stored?.userControl;
   const sameStored =
     storedControl && evidence.takeoverId !== undefined && storedControl.takeoverId === evidence.takeoverId;
@@ -330,137 +336,9 @@ export async function settleUserControlInterruption(
   return { kind: 'paused', task };
 }
 
-function firstUnfinishedStep(task: Task): number {
+export function firstUnfinishedStep(task: Task): number {
   const index = task.steps.findIndex((step) => step.result?.status !== 'ok');
   return index === -1 ? Math.max(0, task.steps.length - 1) : index;
-}
-
-/** How `resumeAfterUserControl` re-reads the page and continues the task. */
-export interface ResumeAfterUserControlOptions {
-  tasksDir?: string;
-  /** Read the current page (a fresh snapshot) before continuing. Required. */
-  readPage: (task: Task) => Promise<PageSnapshot>;
-  /** Continue executing the task once the re-read passes — normally the background runner. */
-  continueWith?: (task: Task) => Promise<Task>;
-  /** Bound on waiting for another process's resume claim; tests shrink it. */
-  claimWaitMs?: number;
-}
-
-/** The stored record must be a finished user-control pause to resume. */
-function requireFinishedPause(task: Task | null, taskId: string): Task & { userControl: TaskUserControl } {
-  if (!task) throw new Error(`task not found: ${taskId}`);
-  if (task.state !== 'paused-user-control' || !task.userControl) {
-    throw new Error(
-      `cannot resume task ${taskId} after user control: task is ${task.state}, not paused-user-control`,
-    );
-  }
-  if (task.userControl.phase !== 'finished') {
-    throw new Error(
-      formatError(
-        ERROR_CODES.USER_IN_CONTROL,
-        `cannot resume task ${taskId}: the user still controls tab ${task.userControl.tabId} ` +
-          `(takeover ${task.userControl.takeoverId}) — wait for Done, then resume`,
-      ),
-    );
-  }
-  return task as Task & { userControl: TaskUserControl };
-}
-
-/**
- * Single resume entry: refuse while user controls, claim running, re-read,
- * then continue. Re-read failure stays paused. The claim
- * (`resume-claim.ts`) is taken before the authoritative re-load and held
- * through the `continueWith` handoff, released on every settle/failure
- * path: the daemon's automatic resume and a manual resume racing at Done
- * cannot both dispatch the first unfinished step — the loser waits for
- * the claim, re-loads `running`, and refuses as a duplicate (or claims
- * and retries itself when the winner's re-read failed back to paused).
- */
-export async function resumeAfterUserControl(
-  taskId: string,
-  options: ResumeAfterUserControlOptions,
-): Promise<Task> {
-  // Pre-check before contending: a task that cannot resume at all (still
-  // user-controlled, already running, settled) refuses without a claim.
-  requireFinishedPause(await loadTask(taskId, options.tasksDir), taskId);
-  if (typeof options.readPage !== 'function') {
-    throw new Error(`cannot resume task ${taskId} after user control: no page reader supplied to re-read the page`);
-  }
-  const claim = await acquireResumeClaim(taskId, options.tasksDir, { waitMs: options.claimWaitMs });
-  if (!claim) {
-    throw new Error(
-      `cannot resume task ${taskId} after user control: another process is already resuming it — ` +
-        'check the task status instead of resuming again',
-    );
-  }
-  try {
-    return await resumeClaimedAfterUserControl(taskId, options);
-  } finally {
-    claim.release();
-  }
-}
-
-/** The resume itself, under the claim: re-load, claim `running`, re-read, hand off. */
-async function resumeClaimedAfterUserControl(
-  taskId: string,
-  options: ResumeAfterUserControlOptions,
-): Promise<Task> {
-  const task = requireFinishedPause(await loadTask(taskId, options.tasksDir), taskId);
-  const index = firstUnfinishedStep(task);
-  task.state = 'running';
-  delete task.report;
-  task.evidence.push(
-    `user control finished (takeover ${task.userControl.takeoverId} on tab ${task.userControl.tabId}) — ` +
-      `re-reading the page before resuming at step ${index + 1} of ${task.steps.length}`,
-  );
-  try {
-    await saveTaskUnlessPausedOrCancelled(task, options.tasksDir);
-  } catch (error) {
-    if (error instanceof TaskPausedForUserControl) return error.stored;
-    if (error instanceof TaskCancelledExternally) return error.stored;
-    throw error;
-  }
-  try {
-    await options.readPage(task);
-  } catch (error) {
-    const again = userControlEvidenceOf(error);
-    const detail = error instanceof Error ? error.message : String(error);
-    task.state = 'paused-user-control';
-    if (again) {
-      task.userControl = recordOf(again, task, null);
-      task.evidence.push(
-        `resume re-read refused: the user is controlling tab ${again.tabId} again ` +
-          `(takeover ${task.userControl.takeoverId}) — staying paused-user-control until Done`,
-      );
-    } else {
-      task.evidence.push(
-        `resume re-read failed at step ${index + 1} of ${task.steps.length}: ${detail} — ` +
-          'staying paused-user-control (takeover finished) for a manual resume; nothing was continued unread',
-      );
-    }
-    const storedNow = await loadStored(task.id, options.tasksDir);
-    if (
-      storedNow?.state === 'paused-user-control' &&
-      storedNow.userControl?.phase === 'user' &&
-      storedNow.userControl.takeoverId !== task.userControl?.takeoverId
-    ) {
-      // A new takeover paused the task while the re-read was in flight.
-      return storedNow;
-    }
-    return saveTaskWithReport(task, options.tasksDir);
-  }
-  task.evidence.push(
-    `user control re-read passed at step ${index + 1} of ${task.steps.length} — resuming from the same step`,
-  );
-  try {
-    await saveTaskUnlessPausedOrCancelled(task, options.tasksDir);
-  } catch (error) {
-    if (error instanceof TaskPausedForUserControl) return error.stored;
-    if (error instanceof TaskCancelledExternally) return error.stored;
-    throw error;
-  }
-  if (options.continueWith) return options.continueWith(task);
-  return task;
 }
 
 /** How `handleUserControlEvent` records transitions and resumes. */
@@ -492,8 +370,19 @@ export async function handleUserControlEvent(
   ) {
     return;
   }
-  if (task.sessionId !== undefined && task.sessionId !== event.sessionId) return;
-  if (task.sessionId === undefined) task.sessionId = event.sessionId;
+  if (task.sessionId !== undefined && task.sessionId !== event.sessionId) {
+    // A finished frame for the very takeover this pause waits on is
+    // recorded even when the session moved (cross-session manual resume
+    // before the stamp existed, or a re-login): dropping it would ack
+    // the transition away and strand the pause. The session transition
+    // is recorded below. Any other wrong-session frame is absorbed.
+    const matchesStored =
+      event.phase === 'finished' &&
+      task.state === 'paused-user-control' &&
+      task.userControl?.takeoverId === event.takeoverId;
+    if (!matchesStored) return;
+  }
+  task.sessionId = event.sessionId;
 
   if (event.phase === 'started') {
     const current = task.userControl;

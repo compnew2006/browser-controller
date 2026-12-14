@@ -57,6 +57,8 @@ export class ExtensionBridge {
   private userControlHandler: UserControlHandler | null = null;
   /** Pending questions a reconnecting extension is re-asked (Design §5): set by the daemon. */
   private pendingTaskQuestionsProvider: (() => Question[]) | null = null;
+  /** Called when an extension becomes ready (helloAck: adoption done): set by the daemon. */
+  private extensionReadyHandler: (() => void) | null = null;
   private requestId = 0;
   private port: number;
   private host: string;
@@ -74,20 +76,13 @@ export class ExtensionBridge {
   private lastExtensionAt = Date.now();
   /** Reason a connection that had been ready was refused, until some browser connects fine. Fails calls fast. */
   private handshakeError: string | null = null;
-  /**
-   * Reason a connection was refused before it proved itself. Any local process can open the
-   * socket, so this is only a diagnostic for a timed-out wait: it never fails a call early.
-   */
+  /** Pre-proof refusal reason: diagnostic only (any local process can open the socket), never fails a call early. */
   private lastRefusal: string | null = null;
   private pingLoop = new PingLoop();
   private connectionWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   /** Optional HTTP handler (set by the daemon) for /pair, /status, etc. */
   private httpHandler: HttpRequestHandler | null = null;
-  /**
-   * The extension Origin (`chrome-extension://<id>`) we pin on first contact,
-   * used by the exact-match origin gate. null until the first extension-origin
-   * request lands (TOFU). See isAllowedOrigin() for why this is per-process.
-   */
+  /** Extension Origin pinned on first contact (TOFU, per-process; see isAllowedOrigin). */
   private pinnedExtensionOrigin: string | null = null;
 
   constructor(options: BridgeOptions) {
@@ -131,6 +126,11 @@ export class ExtensionBridge {
     this.pendingTaskQuestionsProvider = provider;
   }
 
+  /** Set by the daemon: run once an extension is ready (its helloAck proves adoption completed). */
+  setExtensionReadyHandler(handler: () => void): void {
+    this.extensionReadyHandler = handler;
+  }
+
   private markExtensionReady(conn: ExtensionConnection, info?: { browserId?: unknown; browserLabel?: unknown; capabilities?: unknown }): void {
     this.conns.markReady(conn, info);
     // A reconnect of the same browser replaces its old socket.
@@ -154,6 +154,11 @@ export class ExtensionBridge {
       for (const question of this.pendingTaskQuestionsProvider()) {
         this.sendToConn(conn, { type: 'taskQuestion', question });
       }
+    }
+    try {
+      this.extensionReadyHandler?.();
+    } catch (error) {
+      log.warn(`extension-ready handler failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
