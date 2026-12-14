@@ -217,7 +217,10 @@ function isInconclusiveFailure(outcome: VerifyOutcome): boolean {
  *   retry cannot execute the action twice.
  * - `unknown`: the page could not be re-read, was empty, or shows an
  *   error page — nothing was confirmed either way, the step keeps its
- *   unknown result, and nothing may be retried.
+ *   unknown result, and nothing may be retried. A `succeededUnverified`
+ *   step (dispatch succeeded, verification frozen) also stays unknown
+ *   when the effect is absent: a missing confirmation is not proof a
+ *   known-successful mutation did not happen, so it is never replayed.
  * The caller persists the task: this function mutates the in-memory task
  * only (one evidence line, and the step's result on `confirmed`).
  */
@@ -271,6 +274,20 @@ export async function reconcileUnknown(
     const evidence = formatError(
       ERROR_CODES.OUTCOME_UNKNOWN,
       `the re-read page cannot show whether ${where} happened — ${outcome.evidence}; the outcome stays unknown; do not retry`,
+    );
+    task.evidence.push(`reconciled ${where}: unknown — ${evidence}`);
+    return { outcome: 'unknown', evidence, url: snapshot.url };
+  }
+  if (step.result?.succeededUnverified) {
+    // The dispatch is known to have succeeded; only verification was
+    // frozen. A fresh read without the effect therefore proves nothing —
+    // the user may have navigated away from the confirmation while
+    // holding the tab — so the mutation stays unverified and must never
+    // be replayed on this evidence alone.
+    const evidence = formatError(
+      ERROR_CODES.OUTCOME_UNKNOWN,
+      `the dispatch for ${where} succeeded but was never verified, and the fresh read does not show its effect — ${outcome.evidence}; ` +
+        'the mutation stays unverified and will not be replayed on a missing confirmation; do not retry',
     );
     task.evidence.push(`reconciled ${where}: unknown — ${evidence}`);
     return { outcome: 'unknown', evidence, url: snapshot.url };

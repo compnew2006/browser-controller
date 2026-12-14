@@ -64,6 +64,16 @@ export interface StepResult {
   status: StepStatus;
   /** What happened: the failure reason, or a short note on success. */
   detail?: string;
+  /**
+   * The mutating dispatch itself returned success, but verification never
+   * ran (a user-control takeover froze the verification snapshot). Only
+   * meaningful with `status: 'unknown'`: a fresh read after Done may still
+   * confirm the effect, but its absence there is not proof the mutation
+   * did not happen — the user may have navigated away from the
+   * confirmation while holding the tab — so reconciliation must leave it
+   * unverified instead of permitting a replay (`recovery.ts`).
+   */
+  succeededUnverified?: true;
 }
 
 /** One step of a task: an MCP tool and its arguments, its verification rules, and its recorded result. */

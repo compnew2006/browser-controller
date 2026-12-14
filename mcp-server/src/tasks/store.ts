@@ -131,11 +131,19 @@ function validateVerifyRule(raw: unknown): VerifyRule {
 }
 
 function validateStepResult(raw: unknown): StepResult {
-  if (!isRecord(raw) || typeof raw.status !== 'string' || !STEP_STATUSES.has(raw.status) || !hasOnlyKeys(raw, ['status', 'detail'])) {
+  if (!isRecord(raw) || typeof raw.status !== 'string' || !STEP_STATUSES.has(raw.status) || !hasOnlyKeys(raw, ['status', 'detail', 'succeededUnverified'])) {
     throw corrupt('a step result needs a known status');
   }
   if (raw.detail !== undefined && typeof raw.detail !== 'string') throw corrupt('a step result detail must be a string');
-  return raw.detail === undefined ? { status: raw.status as StepResult['status'] } : { status: raw.status as StepResult['status'], detail: raw.detail };
+  // The marker only ever means "dispatch succeeded, never verified" on an
+  // unknown step; anything else is a corrupt record, not a weaker claim.
+  if (raw.succeededUnverified !== undefined && (raw.succeededUnverified !== true || raw.status !== 'unknown')) {
+    throw corrupt('a step result succeededUnverified marker needs an unknown status');
+  }
+  const result: StepResult = { status: raw.status as StepResult['status'] };
+  if (raw.detail !== undefined) result.detail = raw.detail;
+  if (raw.succeededUnverified === true) result.succeededUnverified = true;
+  return result;
 }
 
 function validateStep(raw: unknown): TaskStep {

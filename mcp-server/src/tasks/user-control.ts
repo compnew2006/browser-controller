@@ -9,6 +9,9 @@
  *   `dispatchState` (Task 3): `not-started` pauses step not-run, `in-flight`
  *   (or a verification-snapshot refusal) pauses step `unknown`, reconciled
  *   after Done by the existing unknown machinery — never blindly replayed.
+ *   A mutating dispatch that already returned success before its snapshot
+ *   froze is `unknown` + `succeededUnverified`: the fresh read may confirm
+ *   it, but a confirmation the user navigated away from never replays it.
  * - Fast Done before the runner settles: the finished takeover is recorded
  *   on the running task with no second resume; the run in flight
  *   reconciles/re-reads and continues exactly once.
@@ -58,6 +61,14 @@ export interface UserControlEvidence {
   sessionId?: string;
   taskId?: string;
   dispatchState?: 'not-started' | 'in-flight';
+  /**
+   * Runner-asserted only (never parsed from the extension's refusal): the
+   * mutating dispatch already returned success and only the verification
+   * snapshot was frozen, so the step is recorded `unknown` with
+   * `succeededUnverified` and reconciliation must not replay it on a
+   * missing confirmation (`types.ts`).
+   */
+  succeededUnverified?: true;
 }
 
 function evidenceFromRecord(raw: unknown): UserControlEvidence | undefined {
@@ -140,7 +151,15 @@ function mergeProgress(stored: Task, task: Task): Task {
     if (!storedStep || !step.result) return;
     if (step.result.status !== 'ok' && step.result.status !== 'unknown') return;
     if (storedStep.result?.status === 'ok') return;
-    storedStep.result = step.result;
+    // A succeeded-unverified marker already stored is never merged away
+    // by a stale unknown result that predates it.
+    const succeededUnverified =
+      step.result.status === 'unknown'
+        ? (step.result.succeededUnverified ?? storedStep.result?.succeededUnverified)
+        : undefined;
+    storedStep.result = succeededUnverified
+      ? { ...step.result, succeededUnverified: true as const }
+      : step.result;
     if (typeof step.params.tabId === 'number') {
       storedStep.params = { ...storedStep.params, tabId: step.params.tabId };
     }
@@ -247,6 +266,9 @@ export async function settleUserControlInterruption(
 ): Promise<{ kind: 'paused' | 'retry'; task: Task }> {
   const stored = await loadStored(task.id, options.tasksDir);
   if (stored?.cancelled === true) throw new TaskCancelledExternally(stored);
+  // A re-settle (stale Done, re-freeze during reconciliation) carries no
+  // marker in its evidence; the step's recorded marker must survive it.
+  const succeededUnverified = evidence.succeededUnverified ?? step.result?.succeededUnverified;
   const storedControl = stored?.userControl;
   const finished =
     storedControl?.phase === 'finished' &&
@@ -260,9 +282,12 @@ export async function settleUserControlInterruption(
       if (step.result?.status !== 'ok') {
         step.result = {
           status: 'unknown',
-          detail:
-            `interrupted in flight by user control (takeover ${storedControl.takeoverId} on tab ${evidence.tabId}); ` +
-            'the user pressed Done before the pause was recorded — reconciling before any re-run',
+          ...(succeededUnverified ? { succeededUnverified: true as const } : {}),
+          detail: succeededUnverified
+            ? `dispatch succeeded but user control froze its verification (takeover ${storedControl.takeoverId} on tab ${evidence.tabId}); ` +
+              'the user pressed Done before the pause was recorded — a fresh read may confirm it, but a missing confirmation will not replay it'
+            : `interrupted in flight by user control (takeover ${storedControl.takeoverId} on tab ${evidence.tabId}); ` +
+              'the user pressed Done before the pause was recorded — reconciling before any re-run',
         };
       }
       task.evidence.push(
@@ -304,9 +329,12 @@ export async function settleUserControlInterruption(
   if (evidence.dispatchState !== 'not-started' && step.result?.status !== 'ok') {
     step.result = {
       status: 'unknown',
-      detail:
-        `interrupted in flight by user control on tab ${evidence.tabId} — the outcome is unknown ` +
-        'until the resume reconciles it after Done; it will not be replayed blind',
+      ...(succeededUnverified ? { succeededUnverified: true as const } : {}),
+      detail: succeededUnverified
+        ? `dispatch succeeded but user control on tab ${evidence.tabId} froze its verification — unverified ` +
+          'until a fresh read after Done confirms it; a missing confirmation will not replay it'
+        : `interrupted in flight by user control on tab ${evidence.tabId} — the outcome is unknown ` +
+          'until the resume reconciles it after Done; it will not be replayed blind',
     };
     task.evidence.push(`step ${index + 1} (${step.tool}): unknown — ${step.result.detail}`);
   }

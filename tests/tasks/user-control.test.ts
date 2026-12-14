@@ -501,6 +501,172 @@ describe('runner user-control pauses', () => {
     expect(paused.userControl?.tabId).toBe(7);
   });
 
+  // A mutating dispatch that returned success, with only its verification
+  // snapshot frozen by the takeover. `page` is what a fresh read sees.
+  async function successfulSubmitBlockedAtSnapshot(): Promise<{
+    tools: Map<string, ToolDefinition>;
+    submits: () => number;
+    setPage: (text: string) => void;
+    page: () => string;
+  }> {
+    let submits = 0;
+    let snapshots = 0;
+    let page = 'checkout';
+    await saveTask(baseTask({
+      state: 'planned',
+      constraints: ['allow-mutations'],
+      steps: [
+        { tool: 'fake-submit', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'order confirmed' }] },
+      ],
+    }), dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-submit', tool('fake-submit', async () => {
+        submits += 1;
+        page = 'order confirmed';
+        return textResult('submitted');
+      }, false)],
+      ['browser_snapshot', tool('browser_snapshot', async () => {
+        snapshots += 1;
+        // Only the verification snapshot is frozen; later reads see `page`.
+        return snapshots === 1 ? ucResult('in-flight') : textResult(page);
+      })],
+    ]);
+    const paused = await runTask('task-1', { tasksDir: dir, tools, host: dummyHost });
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('unknown');
+    expect(submits).toBe(1);
+    return { tools, submits: () => submits, setPage: (text) => { page = text; }, page: () => page };
+  }
+
+  async function doneAndResume(
+    tools: Map<string, ToolDefinition>,
+    page: () => string,
+  ): Promise<Task> {
+    let resumed: Task | undefined;
+    await handleUserControlEvent(event({ phase: 'finished', finishedAt: 2_000 }), fakeBridge, {
+      tasksDir: dir,
+      resume: async (toResume) => {
+        resumed = await resumeAfterUserControl(toResume.id, {
+          tasksDir: dir,
+          readPage: async () => ({ url: 'https://example.com', text: page(), ref: 'browser_snapshot tab 7' }),
+          continueWith: (_task, claim) => runTask(toResume.id, { tasksDir: dir, tools, host: dummyHost, resumeClaim: claim }),
+        });
+      },
+    });
+    await vi.waitFor(() => expect(resumed).toBeDefined());
+    return resumed!;
+  }
+
+  it('a successful submit is not replayed when the user navigates away from its confirmation', async () => {
+    const { tools, submits, setPage, page } = await successfulSubmitBlockedAtSnapshot();
+    // While holding the tab, the user leaves the confirmation page.
+    setPage('home page');
+    const result = await doneAndResume(tools, page);
+    // Missing confirmation after a known-successful dispatch is not proof
+    // the submit did not happen: it stays unverified, never replayed.
+    expect(submits()).toBe(1);
+    expect(result.state).toBe('failed');
+    expect(result.steps[0]?.result?.detail).toContain('OUTCOME_UNKNOWN');
+    expect(result.evidence.join('\n')).toMatch(/unverified/);
+  });
+
+  it('a successful submit blocked at verification is confirmed by the fresh read after Done', async () => {
+    const { tools, submits, page } = await successfulSubmitBlockedAtSnapshot();
+    const result = await doneAndResume(tools, page);
+    expect(submits()).toBe(1);
+    expect(result.state).toBe('done');
+    expect(result.steps[0]?.result?.status).toBe('ok');
+  });
+
+  it('fast Done after a successful submit still does not replay it off a missing confirmation', async () => {
+    let submits = 0;
+    let snapshots = 0;
+    let page = 'checkout';
+    await saveTask(baseTask({
+      state: 'planned',
+      constraints: ['allow-mutations'],
+      steps: [
+        { tool: 'fake-submit', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'order confirmed' }] },
+      ],
+    }), dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-submit', tool('fake-submit', async () => {
+        submits += 1;
+        page = 'order confirmed';
+        return textResult('submitted');
+      }, false)],
+      ['browser_snapshot', tool('browser_snapshot', async () => {
+        snapshots += 1;
+        if (snapshots > 1) return textResult(page);
+        // The user navigated away and pressed Done before the runner
+        // settles the frozen verification snapshot.
+        page = 'home page';
+        const stored = await loadTask('task-1', dir);
+        stored!.userControl = {
+          takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'finished',
+          startedAt: 1_000, finishedAt: 2_000,
+        };
+        await saveTask(stored!, dir);
+        return ucResult('in-flight');
+      })],
+    ]);
+    const result = await runTask('task-1', { tasksDir: dir, tools, host: dummyHost });
+    expect(submits).toBe(1);
+    expect(result.state).toBe('failed');
+    expect(result.evidence.join('\n')).toMatch(/unverified/);
+  });
+
+  it('a re-freeze during reconciliation does not lose the succeeded-unverified marker', async () => {
+    let submits = 0;
+    let snapshots = 0;
+    let page = 'checkout';
+    await saveTask(baseTask({
+      state: 'planned',
+      constraints: ['allow-mutations'],
+      steps: [
+        { tool: 'fake-submit', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'order confirmed' }] },
+      ],
+    }), dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-submit', tool('fake-submit', async () => {
+        submits += 1;
+        page = 'order confirmed';
+        return textResult('submitted');
+      }, false)],
+      ['browser_snapshot', tool('browser_snapshot', async () => {
+        snapshots += 1;
+        if (snapshots === 1) {
+          // Fast Done before the frozen verification snapshot settles.
+          const stored = await loadTask('task-1', dir);
+          stored!.userControl = {
+            takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'finished',
+            startedAt: 1_000, finishedAt: 2_000,
+          };
+          await saveTask(stored!, dir);
+          return ucResult('in-flight');
+        }
+        // The reconcile re-read is frozen again (stale Done): the run
+        // pauses a second time instead of reconciling.
+        if (snapshots === 2) return ucResult('in-flight');
+        return textResult(page);
+      })],
+    ]);
+    const paused = await runTask('task-1', { tasksDir: dir, tools, host: dummyHost });
+    expect(paused.state).toBe('paused-user-control');
+    expect(submits).toBe(1);
+    // The user navigates away from the confirmation; a manual resume
+    // re-reads the page and reconciles the step.
+    page = 'home page';
+    const result = await resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      readPage: async () => ({ url: 'https://example.com', text: page, ref: 'browser_snapshot tab 7' }),
+      continueWith: (_task, claim) => runTask('task-1', { tasksDir: dir, tools, host: dummyHost, resumeClaim: claim }),
+    });
+    expect(submits).toBe(1);
+    expect(result.state).toBe('failed');
+    expect(result.evidence.join('\n')).toMatch(/unverified/);
+  });
+
   it('fast Done before the runner pauses: an in-flight step reconciles and the run finishes once', async () => {
     let clicks = 0;
     const task = baseTask({

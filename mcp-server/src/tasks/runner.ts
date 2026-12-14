@@ -483,10 +483,14 @@ async function runTaskSteps(
     } catch (error) {
       const evidence = userControlEvidenceOf(error);
       if (evidence) {
-        // The step executed but its verification read was frozen: the
-        // outcome is unknown, reconciled after Done like any in-flight
-        // interruption — never verified on the tool result alone.
-        const settled = await settle(step, index, { ...evidence, dispatchState: 'in-flight' });
+        // Verification read frozen: outcome unknown, reconciled after
+        // Done — never verified on the tool result alone. A mutating
+        // dispatch that returned success is `succeededUnverified`: if the
+        // user navigates away from its confirmation, the missing
+        // confirmation must not read as "did not happen" and replay it.
+        // Read-only steps keep the plain unknown path (nothing doubles).
+        const succeededUnverified = isMutatingTool(def, validated) ? true as const : undefined;
+        const settled = await settle(step, index, { ...evidence, dispatchState: 'in-flight', succeededUnverified });
         if (settled.kind === 'paused') return settled.task;
         index -= 1;
         continue;
