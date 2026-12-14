@@ -38,6 +38,15 @@ export type TaskState =
 export interface TaskUserControl {
   takeoverId: string;
   tabId: number;
+  /**
+   * The browser profile that owned the tab (the extension connection's
+   * browserId, attached by the daemon — never sent by the extension frame).
+   * Tab ids are only unique inside one profile, so a resume must pin its
+   * session to this browser before re-reading `tabId`. Absent on records
+   * written before this field existed; a manual resume then refuses while
+   * several browsers are connected instead of guessing.
+   */
+  browserId?: string;
   sessionId: string;
   phase: 'user' | 'finished';
   startedAt: number;
@@ -74,6 +83,13 @@ export interface StepResult {
    * unverified instead of permitting a replay (`recovery.ts`).
    */
   succeededUnverified?: true;
+  /**
+   * The tab the interrupted dispatch targeted, persisted with an `unknown`
+   * result so reconciliation re-reads that tab — not whatever tab earlier
+   * completed steps bound (multi-tab tasks). Only meaningful with
+   * `status: 'unknown'`.
+   */
+  tabId?: number;
 }
 
 /** One step of a task: an MCP tool and its arguments, its verification rules, and its recorded result. */

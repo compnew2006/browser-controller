@@ -59,6 +59,7 @@ import { runTask, type RunTaskOptions } from './runner.js';
 import { loadTask } from './store.js';
 import { saveTaskWithReport } from './reporting.js';
 import { resumeAfterUserControl } from './user-control-resume.js';
+import { pinHostToTakeoverBrowser } from './browser-pin.js';
 import type { ResumeClaim } from './resume-claim.js';
 import { pageSnapshotFromResult, resultText } from './verify.js';
 import type { Task } from './types.js';
@@ -279,12 +280,17 @@ export function createUserControlTaskResume(
   tasksDir?: string,
 ): (task: Task) => Promise<void> {
   return async (task) => {
-    const host = daemonToolHost(bridge, task.sessionId);
-    const tabId = task.userControl?.tabId;
     await resumeAfterUserControl(task.id, {
       tasksDir,
       sessionId: task.sessionId,
-      readPage: async () => {
+      // The tab (and browser) come from the task loaded under the claim,
+      // not the captured one: a newer takeover may have replaced the
+      // pause while this resume waited, and reading the captured tab
+      // could mark that takeover finished without probing its tab.
+      readPage: async (toRead) => {
+        const host = daemonToolHost(bridge, toRead.sessionId ?? task.sessionId);
+        const tabId = toRead.userControl?.tabId;
+        if (toRead.userControl) await pinHostToTakeoverBrowser(host, toRead.userControl);
         const params: Record<string, unknown> = {};
         if (tabId !== undefined) params.tabId = tabId;
         const result = outcomeOf(await host.callTool('browser_snapshot', params));
@@ -293,10 +299,18 @@ export function createUserControlTaskResume(
           error.result = rawResultOf(result);
           throw error;
         }
+        const raw = rawResultOf(result);
+        if (tabId !== undefined && raw && typeof raw.tabId === 'number' && raw.tabId !== tabId) {
+          throw new Error(
+            `resume re-read answered for tab ${raw.tabId}, not the takeover tab ${tabId} — ` +
+              'refusing to continue on a different tab',
+          );
+        }
         return pageSnapshotFromResult(result, `browser_snapshot${tabId !== undefined ? ` tab ${tabId}` : ''}`);
       },
       continueWith: (toContinue, claim) => {
         claim.adopt(); // before backgrounding: the resume must not release it
+        const host = daemonToolHost(bridge, toContinue.sessionId ?? task.sessionId);
         const runOptions = taskRunOptions(
           host,
           (message) => {
@@ -307,7 +321,7 @@ export function createUserControlTaskResume(
           claim,
         );
         runOptions.releaseTaskLock = async (settledTaskId: string) => {
-          bridge.sendControl('taskLockRelease', { sessionId: task.sessionId, taskId: settledTaskId });
+          bridge.sendControl('taskLockRelease', { sessionId: toContinue.sessionId ?? task.sessionId, taskId: settledTaskId });
         };
         resumeTaskInBackground(toContinue.id, runOptions);
         return Promise.resolve(toContinue);

@@ -32,6 +32,8 @@ export interface UserControlEvent {
   tabId: number;
   sessionId: string;
   taskId: string | null;
+  /** The sending connection's browser profile, attached by the daemon at dispatch; never read from the frame. */
+  browserId?: string;
   startedAt: number;
   finishedAt: number | null;
 }
@@ -120,6 +122,7 @@ export function dispatchUserControl(
   msg: unknown,
   handler: UserControlHandler | null,
   sendAck: (ack: UserControlAck) => void,
+  browserId?: string,
 ): boolean {
   if (!isRecord(msg) || msg.type !== 'userControl') return false;
   if (!isId(msg.takeoverId) || !isPhase(msg.phase)) {
@@ -140,7 +143,7 @@ export function dispatchUserControl(
     return true;
   }
   void Promise.resolve()
-    .then(() => handler(event))
+    .then(() => handler(browserId ? { ...event, browserId } : event))
     .then(
       () => ack(true),
       (error: unknown) => {

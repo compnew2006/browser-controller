@@ -131,7 +131,7 @@ function validateVerifyRule(raw: unknown): VerifyRule {
 }
 
 function validateStepResult(raw: unknown): StepResult {
-  if (!isRecord(raw) || typeof raw.status !== 'string' || !STEP_STATUSES.has(raw.status) || !hasOnlyKeys(raw, ['status', 'detail', 'succeededUnverified'])) {
+  if (!isRecord(raw) || typeof raw.status !== 'string' || !STEP_STATUSES.has(raw.status) || !hasOnlyKeys(raw, ['status', 'detail', 'succeededUnverified', 'tabId'])) {
     throw corrupt('a step result needs a known status');
   }
   if (raw.detail !== undefined && typeof raw.detail !== 'string') throw corrupt('a step result detail must be a string');
@@ -140,9 +140,13 @@ function validateStepResult(raw: unknown): StepResult {
   if (raw.succeededUnverified !== undefined && (raw.succeededUnverified !== true || raw.status !== 'unknown')) {
     throw corrupt('a step result succeededUnverified marker needs an unknown status');
   }
+  if (raw.tabId !== undefined && (raw.status !== 'unknown' || !Number.isSafeInteger(raw.tabId) || (raw.tabId as number) < 0)) {
+    throw corrupt('a step result tabId needs an unknown status and a tab id');
+  }
   const result: StepResult = { status: raw.status as StepResult['status'] };
   if (raw.detail !== undefined) result.detail = raw.detail;
   if (raw.succeededUnverified === true) result.succeededUnverified = true;
+  if (raw.tabId !== undefined) result.tabId = raw.tabId as number;
   return result;
 }
 
@@ -232,7 +236,7 @@ function validateEvidenceReport(raw: unknown): EvidenceReport {
  * was pressed while the user still holds the tab, or the reverse.
  */
 function validateUserControl(raw: unknown): TaskUserControl {
-  if (!isRecord(raw) || !hasOnlyKeys(raw, ['takeoverId', 'tabId', 'sessionId', 'phase', 'startedAt', 'finishedAt'])) {
+  if (!isRecord(raw) || !hasOnlyKeys(raw, ['takeoverId', 'tabId', 'browserId', 'sessionId', 'phase', 'startedAt', 'finishedAt'])) {
     throw corrupt('a task user-control record needs takeoverId, tabId, sessionId, phase and startedAt');
   }
   const isId = (value: unknown): value is string =>
@@ -243,6 +247,9 @@ function validateUserControl(raw: unknown): TaskUserControl {
     typeof value === 'number' && Number.isFinite(value) && value >= 0;
   if (!isId(raw.takeoverId) || !isId(raw.sessionId)) {
     throw corrupt('a task user-control record needs takeover and session ids');
+  }
+  if (raw.browserId !== undefined && !isId(raw.browserId)) {
+    throw corrupt('a task user-control record browser id must be an id');
   }
   if (!Number.isSafeInteger(raw.tabId) || (raw.tabId as number) < 0) {
     throw corrupt('a task user-control record needs a tab id');
@@ -267,6 +274,7 @@ function validateUserControl(raw: unknown): TaskUserControl {
     phase: raw.phase,
     startedAt: raw.startedAt,
   };
+  if (raw.browserId !== undefined) record.browserId = raw.browserId as string;
   if (raw.finishedAt !== undefined) record.finishedAt = raw.finishedAt as number;
   return record;
 }

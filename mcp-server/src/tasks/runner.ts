@@ -263,14 +263,15 @@ async function runTaskSteps(
   let lastUrl: string | undefined = lastKnownUrl(task);
 
   // The page re-read reconciliation runs against: a fresh snapshot on
-  // the tab the task is bound to (or the caller's injected reader).
+  // the tab the interrupted step targeted — its explicit/interrupted tab,
+  // never merely the tab earlier completed steps bound (a multi-tab task
+  // reconciled on the bound tab can confirm an effect that never happened
+  // on the interrupted one). The caller's injected reader ignores the tab.
   let ucReadEvidence: UserControlEvidence | undefined;
-  const baseReadPage =
-    options.recovery?.readPage ??
-    (() => readFreshSnapshot(tools, options.host, boundTabId, 'to reconcile the step'));
-  const reconcileReadPage = async (): Promise<PageSnapshot> => {
+  const reconcileReadPage = async (tabId?: number): Promise<PageSnapshot> => {
     try {
-      return await baseReadPage();
+      if (options.recovery?.readPage) return await options.recovery.readPage();
+      return await readFreshSnapshot(tools, options.host, tabId ?? boundTabId, 'to reconcile the step');
     } catch (error) {
       ucReadEvidence ??= userControlEvidenceOf(error);
       throw error;
@@ -285,7 +286,7 @@ async function runTaskSteps(
     ucSettles.set(key, count);
     return settleUserControlInterruption(task, step, index, evidence, {
       tasksDir: options.tasksDir,
-      reread: reconcileReadPage,
+      reread: (tabId) => reconcileReadPage(tabId),
       forcePause: count > 1,
     });
   };
@@ -303,10 +304,12 @@ async function runTaskSteps(
     // re-execute a step that may already have run (Design §6).
     if (step.result?.status === 'unknown') {
       ucReadEvidence = undefined;
+      const unknownTabId = step.result?.tabId ??
+        (typeof step.params.tabId === 'number' ? step.params.tabId : undefined);
       let resumed;
       try {
         resumed = await reconcileUnknownStep(task, step, {
-          readPage: reconcileReadPage,
+          readPage: () => reconcileReadPage(unknownTabId),
           verify,
           save: () => saveTaskUnlessCancelled(task, options.tasksDir),
           fail: (detail) => {
@@ -323,7 +326,10 @@ async function runTaskSteps(
         continue;
       }
       if (resumed.url !== undefined) lastUrl = resumed.url;
-      if (resumed.outcome === 'confirmed') continue;
+      if (resumed.outcome === 'confirmed') {
+        if (unknownTabId !== undefined) boundTabId = unknownTabId;
+        continue;
+      }
       if (resumed.outcome === 'unknown') return task;
       // `not-happened`: fall through to execute the step.
     }
@@ -434,7 +440,9 @@ async function runTaskSteps(
           policy: options.recovery?.policy,
           mutating: isMutatingTool(def, validated),
           sleep: options.recovery?.sleep,
-          readPage: reconcileReadPage,
+          readPage: () => reconcileReadPage(
+            typeof validated.tabId === 'number' ? validated.tabId : undefined,
+          ),
           verify,
           fail: (detail) => {
             const evidence = ucEvidence ?? ucReadEvidence ?? userControlEvidenceOf(new Error(detail));
@@ -530,6 +538,7 @@ async function runTaskSteps(
       }
       step.result = {
         status: 'unknown',
+        ...(verifyTabId !== undefined ? { tabId: verifyTabId } : {}),
         detail: formatError(
           ERROR_CODES.OUTCOME_UNKNOWN,
           `the step executed but the session expired before verification — the outcome is unknown until the resume reconciles it; url=${snapshot.url}`,
@@ -588,6 +597,10 @@ async function runTaskSteps(
     }
     const detail = notes.length > 0 ? `${outcome.evidence} (${notes.join('; ')})` : outcome.evidence;
     step.result = { status: 'ok', detail };
+    // The tab this step acted on is the task's current tab: later implicit
+    // steps bind to it, matching boundTabFromCompletedSteps on a resume
+    // (which takes the last completed step's explicit tab).
+    if (verifyTabId !== undefined) boundTabId = verifyTabId;
     task.evidence.push(`step ${index + 1} (${step.tool}): ok — ${detail}`);
     await saveTaskUnlessCancelled(task, options.tasksDir);
   }

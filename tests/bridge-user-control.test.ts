@@ -265,7 +265,7 @@ describe('userControl over the bridge WebSocket', () => {
     client.send(JSON.stringify(started()));
     const acks = await waitForAck(frames, 'started', 2);
     expect(acks[1]).toEqual({ type: 'userControlAck', takeoverId: 't-1', phase: 'started', ok: true });
-    expect(forwarded).toEqual([EVENT]);
+    expect(forwarded).toEqual([{ ...EVENT, browserId: 'default' }]);
     client.send(JSON.stringify(finished()));
     expect(await waitForAck(frames, 'finished')).toEqual([
       { type: 'userControlAck', takeoverId: 't-1', phase: 'finished', ok: true },
@@ -290,6 +290,6 @@ describe('userControl over the bridge WebSocket', () => {
     client.send(JSON.stringify(started()));
     const acks = await waitForAck(frames, 'started', 2);
     expect(acks[1].ok).toBe(true);
-    expect(forwarded).toEqual([EVENT]);
+    expect(forwarded).toEqual([{ ...EVENT, browserId: 'default' }]);
   });
 });

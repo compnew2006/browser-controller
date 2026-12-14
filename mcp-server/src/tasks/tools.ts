@@ -53,6 +53,7 @@ import { deletePendingQuestion, listPendingQuestions } from './question-store.js
 import { saveTaskWithReport } from './reporting.js';
 import { lastKnownUrl, resumeAfterLogin, type SessionPage } from './session.js';
 import { resumeAfterUserControl } from './user-control-resume.js';
+import { pinHostToTakeoverBrowser } from './browser-pin.js';
 import type { ResumeClaim } from './resume-claim.js';
 import { pageSnapshotFromResult, resultText } from './verify.js';
 import { isTaskRunning, resumeTaskInBackground, taskRunOptions, wireQuestionSend } from './wiring.js';
@@ -255,8 +256,20 @@ function boundTabOf(task: Task): number | undefined {
  * other site the user may have reached by takeover. A failed read throws,
  * so the resume fails instead of continuing unread.
  */
-async function readPageForResume(host: ToolHost, task: Task): Promise<SessionPage> {
-  const tabId = task.state === 'paused-user-control' ? task.userControl?.tabId ?? boundTabOf(task) : boundTabOf(task);
+async function readPageForResume(
+  host: ToolHost,
+  task: Task,
+  takeover?: { tabId: number },
+): Promise<SessionPage> {
+  // A user-control resume re-reads the takeover tab the caller names from
+  // the claim-loaded task — explicitly, because the finished-phase path
+  // has already flipped the task to `running`, and the bound tab of the
+  // completed steps can be a different tab in a multi-tab task. Login
+  // resume passes no takeover and keeps the bound-tab path.
+  if (takeover && task.userControl) {
+    await pinHostToTakeoverBrowser(host, task.userControl, { requireKnownBrowser: true });
+  }
+  const tabId = takeover?.tabId ?? boundTabOf(task);
   const params: Record<string, unknown> = {};
   if (tabId !== undefined) params.tabId = tabId;
   const result = outcomeOf(await host.callTool('browser_snapshot', params));
@@ -267,6 +280,13 @@ async function readPageForResume(host: ToolHost, task: Task): Promise<SessionPag
     // Keep the refusal evidence so a user-control re-pause can name the takeover.
     error.result = rawResultOf(result);
     throw error;
+  }
+  const raw = rawResultOf(result);
+  if (takeover && raw && typeof raw.tabId === 'number' && raw.tabId !== takeover.tabId) {
+    throw new Error(
+      `resume re-read answered for tab ${raw.tabId}, not the takeover tab ${takeover.tabId} — ` +
+        'refusing to continue on a different tab',
+    );
   }
   const snapshot = pageSnapshotFromResult(result, `browser_snapshot${tabId !== undefined ? ` tab ${tabId}` : ''}`);
   return { ...snapshot, expectedUrl: lastKnownUrl(task) };
@@ -315,7 +335,8 @@ export const taskResumeTool: ToolDefinition = {
         ? await resumeAfterUserControl(args.taskId, {
             tasksDir,
             sessionId: host.sessionId ?? undefined,
-            readPage: (toRead) => readPageForResume(host, toRead),
+            readPage: (toRead) =>
+              readPageForResume(host, toRead, toRead.userControl ? { tabId: toRead.userControl.tabId } : undefined),
             continueWith: continueInBackground,
           })
         : await resumeAfterLogin(args.taskId, {

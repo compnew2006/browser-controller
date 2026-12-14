@@ -58,6 +58,7 @@ export interface UserControlBridge {
 export interface UserControlEvidence {
   takeoverId?: string;
   tabId: number;
+  browserId?: string;
   sessionId?: string;
   taskId?: string;
   dispatchState?: 'not-started' | 'in-flight';
@@ -76,6 +77,7 @@ function evidenceFromRecord(raw: unknown): UserControlEvidence | undefined {
   if (!Number.isSafeInteger(raw.tabId) || (raw.tabId as number) < 0) return undefined;
   const evidence: UserControlEvidence = { tabId: raw.tabId as number };
   if (typeof raw.takeoverId === 'string' && raw.takeoverId !== '') evidence.takeoverId = raw.takeoverId;
+  if (typeof raw.browserId === 'string' && raw.browserId !== '') evidence.browserId = raw.browserId;
   if (typeof raw.sessionId === 'string' && raw.sessionId !== '') evidence.sessionId = raw.sessionId;
   if (typeof raw.taskId === 'string' && raw.taskId !== '') evidence.taskId = raw.taskId;
   if (raw.dispatchState === 'not-started' || raw.dispatchState === 'in-flight') {
@@ -157,9 +159,17 @@ function mergeProgress(stored: Task, task: Task): Task {
       step.result.status === 'unknown'
         ? (step.result.succeededUnverified ?? storedStep.result?.succeededUnverified)
         : undefined;
-    storedStep.result = succeededUnverified
-      ? { ...step.result, succeededUnverified: true as const }
-      : step.result;
+    // The interrupted tab rides with the unknown result (reconciliation
+    // re-reads it); a stale merge must not drop a stored one either.
+    const interruptedTabId =
+      step.result.status === 'unknown'
+        ? (step.result.tabId ?? storedStep.result?.tabId)
+        : undefined;
+    storedStep.result = {
+      ...step.result,
+      ...(succeededUnverified ? { succeededUnverified: true as const } : {}),
+      ...(interruptedTabId !== undefined ? { tabId: interruptedTabId } : {}),
+    };
     if (typeof step.params.tabId === 'number') {
       storedStep.params = { ...storedStep.params, tabId: step.params.tabId };
     }
@@ -239,9 +249,16 @@ export function recordOf(evidence: UserControlEvidence, task: Task, stored: Task
   const storedControl = stored?.userControl;
   const sameStored =
     storedControl && evidence.takeoverId !== undefined && storedControl.takeoverId === evidence.takeoverId;
+  const browserId =
+    evidence.browserId ??
+    (sameStored ? storedControl.browserId : undefined) ??
+    (evidence.takeoverId !== undefined && task.userControl?.takeoverId === evidence.takeoverId
+      ? task.userControl.browserId
+      : undefined);
   return {
     takeoverId: evidence.takeoverId ?? `unknown-${evidence.tabId}-${Date.now()}`,
     tabId: evidence.tabId,
+    ...(browserId ? { browserId } : {}),
     sessionId: evidence.sessionId ?? task.sessionId ?? stored?.sessionId ?? 'unknown-session',
     phase: 'user',
     startedAt: sameStored ? storedControl.startedAt : Date.now(),
@@ -250,8 +267,8 @@ export function recordOf(evidence: UserControlEvidence, task: Task, stored: Task
 
 export interface SettleUserControlOptions {
   tasksDir?: string;
-  /** Re-read the page after a fast Done, before a not-started step retries. */
-  reread?: () => Promise<unknown>;
+  /** Re-read the interrupted tab after a fast Done, before a not-started step retries. */
+  reread?: (tabId: number) => Promise<unknown>;
   /** Pause even though a finished record exists (the tab still refuses: stale Done). */
   forcePause?: boolean;
 }
@@ -282,6 +299,7 @@ export async function settleUserControlInterruption(
       if (step.result?.status !== 'ok') {
         step.result = {
           status: 'unknown',
+          tabId: evidence.tabId,
           ...(succeededUnverified ? { succeededUnverified: true as const } : {}),
           detail: succeededUnverified
             ? `dispatch succeeded but user control froze its verification (takeover ${storedControl.takeoverId} on tab ${evidence.tabId}); ` +
@@ -298,7 +316,7 @@ export async function settleUserControlInterruption(
     }
     if (options.reread) {
       try {
-        await options.reread();
+        await options.reread(evidence.tabId);
       } catch (error) {
         const again = userControlEvidenceOf(error);
         if (again) {
@@ -329,6 +347,7 @@ export async function settleUserControlInterruption(
   if (evidence.dispatchState !== 'not-started' && step.result?.status !== 'ok') {
     step.result = {
       status: 'unknown',
+      tabId: evidence.tabId,
       ...(succeededUnverified ? { succeededUnverified: true as const } : {}),
       detail: succeededUnverified
         ? `dispatch succeeded but user control on tab ${evidence.tabId} froze its verification — unverified ` +
@@ -376,6 +395,24 @@ export interface HandleUserControlOptions {
   resume?: (task: Task) => void | Promise<unknown>;
 }
 
+/**
+ * Chrome replaced the takeover tab (discard/prerender): the finished (or
+ * resent started) frame names the replacement id for the same tab. Every
+ * step reference to the old id — unfinished steps that would dispatch on
+ * it, the bound-tab record on completed steps, an unknown step's
+ * interrupted tab — moves to the replacement; references to other tabs
+ * are explicit multi-tab intent and stay.
+ */
+function rebindReplacedTab(task: Task, from: number, to: number): void {
+  if (from === to) return;
+  for (const step of task.steps) {
+    if (step.params.tabId === from) step.params = { ...step.params, tabId: to };
+    if (step.result?.status === 'unknown' && step.result.tabId === from) {
+      step.result = { ...step.result, tabId: to };
+    }
+  }
+}
+
 function isUnknownRecord(record: TaskUserControl): boolean {
   return record.takeoverId.startsWith('unknown-') || record.sessionId === 'unknown-session';
 }
@@ -418,7 +455,16 @@ export async function handleUserControlEvent(
     if (current?.takeoverId === event.takeoverId && current.phase === 'finished') return;
     if (task.state === 'paused-user-control' && current) {
       if (current.takeoverId === event.takeoverId) {
-        // Duplicate started (or a started after its finished): absorbed.
+        // Duplicate started: absorbed — unless Chrome replaced the tab
+        // meanwhile and this resend names the replacement.
+        if (current.tabId !== event.tabId || (event.browserId && current.browserId !== event.browserId)) {
+          rebindReplacedTab(task, current.tabId, event.tabId);
+          task.userControl = {
+            ...current, tabId: event.tabId,
+            ...(event.browserId ? { browserId: event.browserId } : {}),
+          };
+          await saveTaskWithReport(task, options.tasksDir);
+        }
         return;
       }
       if (isUnknownRecord(current) && current.tabId === event.tabId) {
@@ -426,6 +472,7 @@ export async function handleUserControlEvent(
         task.userControl = {
           takeoverId: event.takeoverId,
           tabId: event.tabId,
+          ...(event.browserId ? { browserId: event.browserId } : {}),
           sessionId: event.sessionId,
           phase: 'user',
           startedAt: event.startedAt,
@@ -441,6 +488,7 @@ export async function handleUserControlEvent(
     task.userControl = {
       takeoverId: event.takeoverId,
       tabId: event.tabId,
+      ...(event.browserId ? { browserId: event.browserId } : {}),
       sessionId: event.sessionId,
       phase: 'user',
       startedAt: event.startedAt,
@@ -461,9 +509,11 @@ export async function handleUserControlEvent(
       (isUnknownRecord(current) && current.tabId === event.tabId);
     if (!matches) return;
     if (current.phase === 'finished') return;
+    rebindReplacedTab(task, current.tabId, event.tabId);
     task.userControl = {
       takeoverId: event.takeoverId,
       tabId: event.tabId,
+      ...((event.browserId ?? current.browserId) ? { browserId: event.browserId ?? current.browserId } : {}),
       sessionId: event.sessionId,
       phase: 'finished',
       startedAt: current.startedAt,
@@ -498,9 +548,11 @@ export async function handleUserControlEvent(
   // exactly once, so no second resume starts here.
   if (current?.takeoverId === event.takeoverId && current.phase === 'finished') return;
   if (current && current.phase === 'user' && current.takeoverId !== event.takeoverId) return;
+  if (current?.takeoverId === event.takeoverId) rebindReplacedTab(task, current.tabId, event.tabId);
   task.userControl = {
     takeoverId: event.takeoverId,
     tabId: event.tabId,
+    ...((event.browserId ?? current?.browserId) ? { browserId: event.browserId ?? current?.browserId } : {}),
     sessionId: event.sessionId,
     phase: 'finished',
     startedAt: current?.startedAt ?? event.startedAt,

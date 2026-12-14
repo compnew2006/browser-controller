@@ -343,7 +343,7 @@ export class ExtensionBridge {
             // only ok:true clears the extension's outbox.
             if (dispatchUserControl(msg, this.userControlHandler, (ack) => {
               this.sendToConn(conn, { type: 'userControlAck', ...ack });
-            })) return;
+            }, conn.browserId)) return;
             this.handleResponse(msg, conn);
           } catch (err) {
             log.error('Parse error:', err);

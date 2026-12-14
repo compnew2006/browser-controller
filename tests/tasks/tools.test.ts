@@ -50,7 +50,7 @@ function makeFakeHost(): ToolHost & { calls: Array<{ tool: string; params: Recor
         return { success: true, tabId: typeof params.tabId === 'number' ? params.tabId : 42, text: 'page text', url: 'https://example.com' };
       }
       if (tool === 'browser_tabs') {
-        return { success: true, text: '7 [own] Example https://example.com', tabs: [{ tabId: 7, role: 'own' }], openTabCount: 1 };
+        return { success: true, text: '7 [own] Example https://example.com', tabs: [{ tabId: 7, role: 'own' }], openTabCount: 1, browsers: [{ browserId: 'browser-1', label: 'one' }], selectedBrowserId: 'browser-1' };
       }
       if (tool === 'browser_click') return { success: true, text: 'clicked' };
       if (tool === TASK_QUESTION_WIRE_ACTION) return { success: true, sent: true };
