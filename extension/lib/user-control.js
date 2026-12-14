@@ -35,6 +35,21 @@ const waitersByTakeover = new Map();
 /** Highest epoch ever issued or restored; the next takeover gets epoch + 1. */
 let lastEpoch = 0;
 
+/**
+ * Task 3 seam: the router registers how to freeze the owning agent (abort its
+ * in-flight call, mark its queued calls refused). It runs synchronously the
+ * moment a takeover record is created — before the shield is suspended and
+ * human input released — whoever began the takeover (notch, popup, restore).
+ * A throwing hook never blocks the takeover: the gate still refuses new work.
+ */
+let freezeHook = null;
+export function registerUserControlFreezeHook(hook) {
+  freezeHook = typeof hook === 'function' ? hook : null;
+}
+function freezeAgent(record) {
+  try { freezeHook?.({ ...record }); } catch { /* the gate is the fail-closed backstop */ }
+}
+
 const copy = (record) => (record ? { ...record } : null);
 const isTabId = (tabId) => Number.isInteger(tabId) && tabId >= 0;
 const cleanOptional = (value) => (typeof value === 'string' && value ? value : null);
@@ -93,6 +108,7 @@ export function beginTakeover(tabId, context) {
   byTab.set(tabId, record);
   lastFinishedByTab.delete(tabId);
   persistSessionState();
+  freezeAgent(record);
   return copy(record);
 }
 
@@ -329,6 +345,9 @@ export function restoreUserControlState(raw, context) {
     seenTakeovers.add(record.takeoverId);
     restored.push(copy(record));
   }
+  // A record restored into a worker that already has calls in flight freezes
+  // its agent exactly like a fresh takeover does.
+  for (const record of restored) freezeAgent(record);
   return restored;
 }
 

@@ -14,8 +14,9 @@
  * hooks here (overlay imports this module, never the reverse). Suspending
  * removes the shield's input listeners so the owner can type; restoring
  * reinstalls them BEFORE finishTakeover resolves any waiter. The router/CDP
- * gate that freezes the agent during user control is Task 3: it registers
- * started/finished event hooks below and must not be read as done here.
+ * gate that freezes the agent during user control is lib/user-control-gate.js
+ * plus dispatch/router.js: the freeze fires from beginTakeover itself, and
+ * the daemon started/finished frames hang off the event hooks below.
  */
 import {
   beginResume, beginTakeover, finishTakeover, markUserControl, userControlFor,
@@ -62,10 +63,10 @@ export function registerUserControlShieldHooks(hooks) {
 }
 
 /**
- * Task 3 seam: daemon started/finished frames hang off these hooks.
- * `started(record)` runs after markUserControl; `finished(record)` after
- * finishTakeover (shield already restored, waiters already resolved).
- * A throwing hook never strands the tab.
+ * Daemon started/finished frames hang off these hooks (the router registers
+ * them into lib/user-control-events.js). `started(record)` runs after
+ * markUserControl; `finished(record)` after finishTakeover (shield already
+ * restored, waiters already resolved). A throwing hook never strands the tab.
  */
 export function registerUserControlEventHooks(hooks) {
   eventHooks = { started: hooks?.started ?? null, finished: hooks?.finished ?? null };
@@ -195,12 +196,22 @@ export async function refreshUserControlUi(tabId, frameId = null) {
   }
   entry.phase = record ? record.phase : 'agent';
   const pushed = await pushUi(tabId, entry, frameId);
-  if (record?.phase === 'takeover-pending' || record?.phase === 'resuming') {
-    if (record.phase === 'takeover-pending') await completeTakeover(tabId, entry, record);
-    else await completeResume(tabId, entry, record);
+  // Re-read after the push: it may have straddled a whole takeover/Done
+  // cycle, and completing from the stale snapshot would suspend the shield
+  // in agent phase (or restore it over a new user phase). The completion
+  // functions revalidate again at their start, after any chaining delay.
+  const current = userControlFor(tabId);
+  if (current?.phase === 'takeover-pending' || current?.phase === 'resuming') {
+    if (current.phase === 'takeover-pending') await completeTakeover(tabId, entry, current);
+    else await completeResume(tabId, entry, current);
     // This refresh's first push may have landed after the completion it
     // joined configured the final phase; re-push so the page ends correct.
     entry.phase = userControlFor(tabId)?.phase ?? 'agent';
+    await pushUi(tabId, entry, frameId, { install: false });
+  } else if (entry.phase !== (current?.phase ?? 'agent')) {
+    // The cycle finished under this refresh's push: repaint the real phase
+    // instead of leaving the stale snapshot's phase on the page.
+    entry.phase = current?.phase ?? 'agent';
     await pushUi(tabId, entry, frameId, { install: false });
   }
   return pushed;
@@ -284,6 +295,11 @@ function completeTakeover(tabId, entry, record) {
 }
 
 async function runCompleteTakeover(tabId, entry, record) {
+  // Revalidate phase + takeoverId at the start (N1): a stale snapshot whose
+  // push or chaining straddled a full cycle must not suspend the shield in
+  // agent phase and strand it suspended.
+  const current = userControlFor(tabId);
+  if (!current || current.takeoverId !== record.takeoverId || current.phase !== 'takeover-pending') return null;
   entry.phase = 'takeover-pending';
   await configureAll(tabId, entry);
   const suspended = shieldHooks.suspend ? await shieldHooks.suspend(tabId, entry.context).catch(() => false) : true;
@@ -307,6 +323,10 @@ function completeResume(tabId, entry, record) {
 }
 
 async function runCompleteResume(tabId, entry, record) {
+  // Mirror revalidation (N1): never restore the shield over a newer takeover
+  // or after this one already finished/failed back to user.
+  const current = userControlFor(tabId);
+  if (!current || current.takeoverId !== record.takeoverId || current.phase !== 'resuming') return null;
   entry.phase = 'resuming';
   await configureAll(tabId, entry);
   const restored = shieldHooks.restore

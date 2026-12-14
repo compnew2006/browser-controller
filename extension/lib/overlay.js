@@ -8,7 +8,8 @@
  * (popup setting, see agentCursorEnabled) and only needs hiding from screenshots.
  */
 import { persistSessionState, tabControl, taskLockShields } from './state.js';
-import { userControlFor } from './user-control.js';
+import { serializeUserControlState, userControlFor } from './user-control.js';
+import { isInputRelease, userControlInputGate } from './user-control-gate.js';
 import {
   deriveShieldContext, forgetUserControlUi, hideUserControlUi, injectUserControlFrame,
   installUserControlUi, moveUserControlUi, refreshUserControlUi, registerUserControlShieldHooks,
@@ -99,6 +100,23 @@ export async function restoreTaskLockShields() {
 }
 
 /**
+ * Rebuild pill/notch state for every restored takeover after a worker
+ * recycle: the records persisted, but the UI registry and shield state did
+ * not, so without this the page notch's Done would fail sender validation
+ * and the tab would strand in user control. refreshLockShield restores the
+ * correct phase per record and completes an interrupted pending/resuming
+ * transition. Runs at startup after loadSessionState (connection.js).
+ */
+export async function restoreUserControlShields() {
+  let restored = true;
+  for (const record of serializeUserControlState().records) {
+    if (!await chrome.tabs.get(record.tabId).catch(() => null)) continue;
+    if (!await refreshLockShield(record.tabId)) restored = false;
+  }
+  return restored;
+}
+
+/**
  * The agent cursor is opt-in (popup → Settings): its glide holds mouse
  * actions up to 150 ms on a visible tab. Read per action, so the switch applies
  * at once; off when the setting can't be read.
@@ -120,22 +138,32 @@ export async function agentMouseMovementLockEnabled() {
 export async function dispatchAgentInput(tabId, send, method, params) {
   const targetTabId = resolveShieldTabId(tabId);
   const shieldState = activeShields.get(targetTabId);
-  if (userControlPhaseFor(targetTabId) && userControlPhaseFor(targetTabId) !== 'agent') {
-    throw new Error('USER_IN_CONTROL: the user is controlling this tab; agent input is held until Done.');
-  }
+  // While the user holds the tab, agent input is refused (the agent cannot
+  // press Done); a release still goes out so no press stays down. In the user
+  // phase the shield listeners are suspended and the frame lets input through,
+  // so a release needs no permit; in pending/resuming it does, but clearing
+  // that permit must not restore the frame's hit-testing over the owner.
+  const refused = userControlInputGate(targetTabId, method, params);
+  if (refused) throw refused;
+  const phase = userControlPhaseFor(targetTabId);
+  const userHeld = phase && phase !== 'agent';
+  if (userHeld && phase === 'user' && isInputRelease(method, params)) return send(method, params);
   if (!shieldState?.options.blockMouseMovement) return send(method, params);
   if (!shieldState.readiness || !await shieldState.readiness) {
     throw new Error('AGENT_INPUT_SHIELD_UNAVAILABLE: the movement shield is not installed in the current tab.');
   }
 
   const permit = createAgentInputPermit(method, params);
+  if (userHeld) permit.restoreMouseTarget = false;
   const frameIds = await installAgentInputPermit(targetTabId, permit);
 
   try {
     return await send(method, params);
   } finally {
     try {
-      await clearAgentInputPermit(targetTabId, permit.id, { restoreMouseTarget: permit.allowMouseTarget, frameIds });
+      await clearAgentInputPermit(targetTabId, permit.id, {
+        restoreMouseTarget: permit.restoreMouseTarget ?? permit.allowMouseTarget, frameIds,
+      });
     } catch {
       // The page may have navigated or closed while the input was in flight.
     }
@@ -395,7 +423,11 @@ export async function refreshLockShield(tabId, frameId = null) {
 export function moveLockShield(fromTabId, toTabId) {
   if (fromTabId === toTabId) return false;
   const shieldState = activeShields.get(fromTabId);
-  if (!shieldState) return false;
+  if (!shieldState) {
+    // No shield state (user phase after a worker recycle): the takeover UI
+    // still follows the tab, and the caller refreshes it on the replacement.
+    return moveUserControlUi(fromTabId, toTabId);
+  }
   activeShields.delete(fromTabId);
   activeShields.set(toTabId, shieldState);
   moveTaskLockShield(fromTabId, toTabId);

@@ -9,6 +9,8 @@ import { releaseTabUi } from '../lib/lock-ops.js';
 import { tabLockedMessage } from '../lib/tab-concurrency.js';
 import { ensureTaskLockShield } from '../lib/overlay.js';
 import { isPrivateVaultTab, isPrivateVaultUrl } from '../lib/vault-actions.js';
+import { userControlFor } from '../lib/user-control.js';
+import { gateRefusal } from '../lib/user-control-gate.js';
 
 /**
  * A locked tab belongs to its owner session: closing or focusing it from another session
@@ -58,19 +60,38 @@ async function listTabs(sessionId) {
     const owner = tabLocks.owner(tab.id);
     // Another session driving an unowned tab right now (or within the last 30s) counts as its tab.
     const driver = tabControl.controller(tab.id)?.sessionId ?? null;
-    if (owner !== undefined && owner === sessionId) own.push(tab);
+    // A takeover retains the owning session's ownership even without a lock:
+    // its tab is the owner's, and to every other session it is only counted —
+    // its title/address are not observable while the user controls it.
+    const control = userControlFor(tab.id);
+    if (control && control.sessionId === sessionId) own.push(tab);
+    else if (control) otherAgents += 1;
+    else if (owner !== undefined && owner === sessionId) own.push(tab);
     else if (owner !== undefined || (driver && driver !== sessionId)) otherAgents += 1;
     else if (tab.id === focusedId) user.push(tab);
     else rest.push(tab);
   }
-  const line = (tab, role) => `${tab.id} [${role}${tab.incognito ? ', incognito' : ''}] ${titleOf(tab)} ${addressOf(tab.url)}`;
+  const line = (tab, role) => {
+    const control = userControlFor(tab.id);
+    const held = control && control.sessionId === sessionId ? ', user controlling' : '';
+    return `${tab.id} [${role}${held}${tab.incognito ? ', incognito' : ''}] ${titleOf(tab)} ${addressOf(tab.url)}`;
+  };
   const lines = [
     ...own.map((t) => line(t, 'own')),
     ...user.map((t) => line(t, 'user, focused')),
     ...rest.map((t) => line(t, 'other')),
   ];
   if (otherAgents) lines.push(`+${otherAgents} ${otherAgents === 1 ? 'tab' : 'tabs'} used by other agents`);
-  const roleOf = (role) => (tab) => ({ tabId: tab.id, role });
+  const roleOf = (role) => (tab) => {
+    const control = userControlFor(tab.id);
+    const userControl = control && control.sessionId === sessionId
+      ? {
+        phase: control.phase, takeoverId: control.takeoverId, epoch: control.epoch,
+        sessionId: control.sessionId, taskId: control.taskId, startedAt: control.startedAt,
+      }
+      : undefined;
+    return { tabId: tab.id, role, ...(userControl ? { userControl } : {}) };
+  };
   return {
     success: true,
     text: lines.length ? lines.join('\n') : 'no tabs',
@@ -95,7 +116,9 @@ export async function handleTabs(params, sessionId, agentName, _signal, _inputAc
       const result = await listTabs(sessionId);
       const taskId = typeof activityContext?.taskId === 'string' ? activityContext.taskId : null;
       const selectedTabId = result.tabs?.[0]?.tabId;
-      if (taskId && sessionId && Number.isInteger(selectedTabId)) {
+      // List is exempt metadata: while the user controls the selected tab the
+      // shield is deliberately suspended, so there is nothing to ensure.
+      if (taskId && sessionId && Number.isInteger(selectedTabId) && !userControlFor(selectedTabId)) {
         const label = agentName ? `agent ${agentName} controlling the tab` : 'agent controlling the tab';
         if (!await ensureTaskLockShield(selectedTabId, sessionId, taskId, label)) {
           throw new Error('MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not install the task input shield before continuing, so the task did not continue.');
@@ -105,6 +128,9 @@ export async function handleTabs(params, sessionId, agentName, _signal, _inputAc
     }
     case 'close': {
       const id = requireTabId(tabId, 'close');
+      // The router gate refuses first; this keeps a direct handler call honest.
+      const refused = gateRefusal(id, 'browser_tabs', params, sessionId, { grant: tabLocks.grantOf(id) });
+      if (refused) throw refused;
       refuseLocked(id, sessionId);
       await resolveTab(id);
       await chrome.tabs.remove(id);
@@ -113,6 +139,8 @@ export async function handleTabs(params, sessionId, agentName, _signal, _inputAc
     }
     case 'focus': {
       const id = requireTabId(tabId, 'focus');
+      const refused = gateRefusal(id, 'browser_tabs', params, sessionId, { grant: tabLocks.grantOf(id) });
+      if (refused) throw refused;
       refuseLocked(id, sessionId);
       const tab = await resolveTab(id);
       await chrome.tabs.update(id, { active: true });

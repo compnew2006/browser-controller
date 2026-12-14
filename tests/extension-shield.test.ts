@@ -719,4 +719,36 @@ describe('user-control takeover pill/notch wiring (Task 2)', () => {
     expect(uiConfigs().at(-1)).toMatchObject({ phase: 'agent' });
     expect(uiConfigs().at(-1)!.token).not.toBe(token);
   });
+
+  it('Done shield failure returns to user phase with retry UI, no finished frame, waiter unresolved', async () => {
+    await handleMessage({ id: 'uc3', tool: 'browser_wait', params: { tabId: 3, ms: 1 }, sessionId: 's1', agentName: 'Vitest' });
+    await flush();
+    const token = uiConfigs().at(-1)!.token as string;
+    expect(await sendUiMessage({ type: 'userControlTakeover', token }, uiSender()))
+      .toMatchObject({ success: true, phase: 'user' });
+    expect(sent.filter((f) => f.type === 'userControl' && f.phase === 'started')).toHaveLength(1);
+
+    // A waiter is parked on Done; the shield reinstall then fails.
+    await handleMessage({
+      id: 'uc-wait', tool: 'browser_wait',
+      params: { tabId: 3, until: 'user-done', timeout: 40 }, sessionId: 's1',
+    });
+    faults.shieldInjectionThrows = true;
+    expect(await sendUiMessage({ type: 'userControlDone', token }, uiSender()))
+      .toMatchObject({ success: false, code: 'USER_CONTROL_SHIELD_RESTORE_FAILED', phase: 'user' });
+    faults.shieldInjectionThrows = false;
+    expect(userControlFor(3)).toMatchObject({ phase: 'user' });
+    expect(uiConfigs().at(-1)).toMatchObject({ phase: 'user' }); // retry notch
+    expect(sent.filter((f) => f.type === 'userControl' && f.phase === 'finished')).toEqual([]);
+    await flush(100);
+    const waiter = sent.find((f) => f.id === 'uc-wait');
+    expect(waiter?.success).toBe(true);
+    expect((waiter!.result as any).userControl).toMatchObject({ done: false, timedOut: true });
+
+    // Retry Done with a healthy shield: finishes and emits exactly one frame.
+    expect(await sendUiMessage({ type: 'userControlDone', token }, uiSender()))
+      .toMatchObject({ success: true, phase: 'agent' });
+    expect(userControlFor(3)).toBeNull();
+    expect(sent.filter((f) => f.type === 'userControl' && f.phase === 'finished')).toHaveLength(1);
+  });
 });

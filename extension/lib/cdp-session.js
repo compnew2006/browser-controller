@@ -20,6 +20,21 @@
 import { raceReject } from './timing.js';
 import { cardInputGate, cardsReady } from './vault-card.js';
 
+/**
+ * The user-control input gate (lib/user-control-gate.js registers itself on
+ * import): importing it here would cycle (gate -> user-control -> state ->
+ * this module). While the user controls a tab it refuses agent
+ * Input.* dispatch except releases, so no handler path — dispatchAgentInput
+ * or a bare sender — can click or type, or press the Done notch.
+ */
+let userControlGate = null;
+export function registerCdpInputGate(gate) {
+  userControlGate = typeof gate === 'function' ? gate : null;
+}
+function inputRefusal(tabId, method, params) {
+  return userControlGate?.(tabId, method, params) ?? cardInputGate(tabId, method, params);
+}
+
 export const IDLE_MS = 30_000;
 /** A CDP command on a frozen renderer never answers: bound the setup probes. */
 const SETUP_MS = 5_000;
@@ -280,7 +295,7 @@ export async function ensureCdp(tabId, timings) {
   return async (method, params = {}) => {
     // While a vault approval card shows on the tab, the agent's input never reaches it (specs/006 D5).
     await cardsReady;
-    const refused = cardInputGate(tabId, method, params);
+    const refused = inputRefusal(tabId, method, params);
     if (refused) throw refused;
     return chrome.debugger.sendCommand({ tabId }, method, params).catch((err) => {
       // The debugger went away without its onDetach event (a detach this extension made, a
@@ -301,7 +316,7 @@ const DEBUGGER_GONE = /not attached|Detached while|No target with given id/i;
  */
 export async function sendAttached(tabId, method, params = {}) {
   await cardsReady;
-  const refused = cardInputGate(tabId, method, params);
+  const refused = inputRefusal(tabId, method, params);
   if (refused) throw refused;
   return chrome.debugger.sendCommand({ tabId }, method, params);
 }

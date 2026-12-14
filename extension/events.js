@@ -44,6 +44,9 @@ import {
 } from "./lib/vault-actions.js";
 import { dropCard, takeCardDecision } from "./lib/vault-card.js";
 import { handleUserControlMessage } from "./lib/user-control-ui.js";
+import { forgetUserControl, userControlFor } from "./lib/user-control.js";
+import { moveActiveCalls } from "./lib/user-control-gate.js";
+import { queueUserControlEvent } from "./lib/user-control-events.js";
 import { getActivityLog } from "./lib/activity-log.js";
 import { peekTaskQuestion, recordTaskQuestion, takeTaskQuestion, waitForTaskAnswerAck } from "./lib/task-questions.js";
 
@@ -278,8 +281,15 @@ export function registerEventListeners() {
   // inject would just throw (swallowed) and there is nothing to remove.
   chrome.tabs.onRemoved.addListener(async (tabId) => {
     void getActivityLog().closeVisit(tabId).catch(() => {});
+    // A takeover on the closing tab ends with it: capture the record, forget
+    // it (waiters resolve), and notify the daemon with a finished frame.
+    const takeover = userControlFor(tabId);
     forgetLockShield(tabId);
     dropTabState(tabId);
+    if (takeover) {
+      const ended = forgetUserControl(tabId) ?? { ...takeover, finishedAt: Date.now() };
+      queueUserControlEvent('finished', ended);
+    }
     await releaseVaultTabState(tabId);
     persistSessionState();
   });
@@ -288,7 +298,13 @@ export function registerEventListeners() {
   // the old one's lock and control, as a frozen tab replaced by browser_navigate does.
   chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
     followReplacedTab(removedTabId, addedTabId);
-    if (moveLockShield(removedTabId, addedTabId)) void refreshLockShield(addedTabId);
+    moveActiveCalls(removedTabId, addedTabId);
+    // The record moved with followReplacedTab; refresh whenever the shield/UI
+    // moved or a takeover now lives on the replacement (user phase after a
+    // worker recycle has no shield state to move).
+    if (moveLockShield(removedTabId, addedTabId) || userControlFor(addedTabId)) {
+      void refreshLockShield(addedTabId);
+    }
     void getActivityLog().closeVisit(removedTabId).catch(() => {});
     chrome.tabs.get(addedTabId).then((tab) => {
       if (typeof tab.url === 'string') void getActivityLog().rotateVisit(addedTabId, tab.url).catch(() => {});

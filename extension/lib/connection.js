@@ -10,7 +10,10 @@ import {
   tabControl,
   loadSessionState,
 } from './state.js';
-import { hideLockShield, clearAgentCursor, restoreTaskLockShields } from './overlay.js';
+import {
+  hideLockShield, clearAgentCursor, restoreTaskLockShields, restoreUserControlShields,
+} from './overlay.js';
+import { resendUserControlEvents } from './user-control-events.js';
 import { adoptDaemonInstance as resetDaemonInstanceState } from './daemon-instance.js';
 import { buildExtensionHelloAck, OLDER_DAEMON_REASON, validateDaemonHello } from './protocol.js';
 import { daemonWebSocketUrl, isDaemonListening, withTimeout } from './connection-transport.js';
@@ -218,6 +221,9 @@ export async function initConnection() {
   // Task shield leases survive worker suspension. Reinstall their page overlays
   // before the daemon can send another step or the user can resume task control.
   await restoreTaskLockShields();
+  // Takeover records survive too, but their UI registry did not: rebuild the
+  // pill/notch in the correct phase so Done works and the gate stays honest.
+  await restoreUserControlShields();
 
   chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: KEEPALIVE_INTERVAL_MIN });
   chrome.alarms.onAlarm.addListener((alarm) => {
@@ -391,6 +397,9 @@ export async function connect() {
           updateBadge('connected');
           broadcastStatus('Connected');
           vaultChannel.sendProtectionState();
+          // Unacked userControl started/finished frames go out again (the
+          // daemon dedupes by takeoverId+phase); live takeovers reconcile.
+          resendUserControlEvents();
           return;
         }
         if (!daemonAuthenticated) {

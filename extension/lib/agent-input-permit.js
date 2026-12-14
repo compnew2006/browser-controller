@@ -81,7 +81,10 @@ export async function installAgentInputPermit(tabId, permit) {
           window.__bcAgentInputPermit = null;
           window.__bcAgentInputUntil = 0;
           const shield = document.getElementById('__bc-lock-shield');
-          if (incomingPermit.allowMouseTarget && shield?.__bcBlockMouseMovement) shield.style.pointerEvents = 'auto';
+          // restoreMouseTarget false (a release during user control): the frame
+          // must stay click-through for the owner, never re-blocked by a permit.
+          if (incomingPermit.allowMouseTarget && incomingPermit.restoreMouseTarget !== false
+            && shield?.__bcBlockMouseMovement) shield.style.pointerEvents = 'auto';
         }, incomingPermit.durationMs);
         const shield = document.getElementById('__bc-lock-shield');
         if (incomingPermit.allowMouseTarget && shield?.__bcBlockMouseMovement) shield.style.pointerEvents = 'none';

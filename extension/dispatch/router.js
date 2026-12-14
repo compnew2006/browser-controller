@@ -7,7 +7,7 @@
 import { runOnTab as runOnTabLib, tabLockedMessage, CONTROL_LINGER_MS } from '../lib/tab-concurrency.js';
 import {
   tabLocks, tabMutex, tabControl, persistSessionState, wedgedTabs, sessionAgentNames,
-  releaseSessionSettings, claimTabSetting, releaseBodyCapture, sessionSettingOwners, isSessionStateUnavailable,
+  releaseSessionSettings, sessionSettingOwners, isSessionStateUnavailable,
 } from '../lib/state.js';
 import { sendJson, updateBadge, broadcastStatus, isWsConnected, setCurrentActivity } from '../lib/connection.js';
 import {
@@ -25,12 +25,23 @@ import { handleWait, handleScroll, handleSnapshot, handleGetPageText } from '../
 import { handleEvaluate } from '../handlers/evaluate.js';
 import { handleTabs } from '../handlers/tabs.js';
 import { handleScreenshot } from '../handlers/screenshot.js';
-import { handleEmulate, clearEmulation } from '../handlers/emulate.js';
+import { handleEmulate } from '../handlers/emulate.js';
 import { handleLogs } from '../handlers/logs.js';
-import { handleMock, releaseMock } from '../handlers/mock.js';
+import { handleMock } from '../handlers/mock.js';
 import { handleInspectElement } from '../handlers/inspect.js';
 import { handleClassifyAction } from '../handlers/action-safety.js';
-import { handleVaultAction, isPrivateVaultTab } from '../lib/vault-actions.js';
+import { isPrivateVaultTab } from '../lib/vault-actions.js';
+import { releaseUserControlForSession, serializeUserControlState } from '../lib/user-control.js';
+import { hideUserControlUi, registerUserControlEventHooks } from '../lib/user-control-ui.js';
+import {
+  finishActiveCall, gateRefusal, markCallStarted, raceInterruption, trackActiveCall,
+  userInControlResponse,
+} from '../lib/user-control-gate.js';
+import {
+  handleUserControlAck, queueUserControlEvent, setUserControlEventSender,
+} from '../lib/user-control-events.js';
+import { handleVaultMessage } from './vault-router.js';
+import { clearTabSetting, noteTabSetting } from './tab-settings.js';
 import { buildSiteContext, captureTabUrlBounded } from '../lib/site-context.js';
 import { handleMemoryContext } from '../handlers/memory-context.js';
 import { beginActivity, createInputActivity, finishActivity, finishActivityBatch } from '../lib/activity-log.js';
@@ -52,7 +63,16 @@ import { isTaskQuestionMessage, recordTaskQuestion, resolveTaskAnswerAck } from 
  * handleMessage's try/finally so it can't leak.
  */
 const activeControllers = new Map();
-const activeVaultActions = new Map();
+
+// User-control wiring (Task 3): the daemon frame sender and the
+// started/finished hooks the notch transitions emit through. The freeze and
+// the CDP input gate are registered by lib/user-control-gate.js on import;
+// the freeze fires from beginTakeover, before human input is released.
+setUserControlEventSender(sendJson);
+registerUserControlEventHooks({
+  started: (record) => queueUserControlEvent('started', record),
+  finished: (record) => queueUserControlEvent('finished', record),
+});
 
 // Static registry: built once at module load. Legacy wire-name aliases are gone:
 // the tool files send their canonical .name, so aliases would only mask future drift
@@ -176,6 +196,12 @@ function sendResponse(id, response) {
  * (e.g. REF_GONE freshRefs) travels alongside as `result` so the tool layer
  * can surface it verbatim instead of a bare message.
  */
+/** A thrown/refused error as the wire failure; USER_IN_CONTROL carries its evidence payload. */
+function sendErrorResponse(id, err) {
+  if (err?.userControl) sendResponse(id, userInControlResponse(err));
+  else sendResponse(id, { success: false, error: err?.message || String(err) });
+}
+
 function sendToolResponse(id, result) {
   if (result && typeof result === "object" && result.success === false) {
     sendResponse(id, {
@@ -193,38 +219,6 @@ function cancelledError() {
   return new Error('TIMEOUT: the call was cancelled before it ran (its caller had left), so the tab was not touched');
 }
 
-/**
- * Clear one tab setting whose owner session was released (state.js claimTabSetting). Each kind
- * goes through the module that owns it. A tab already gone has nothing left to clear.
- */
-function clearTabSetting(tabId, kind) {
-  try {
-    if (kind === 'mock') releaseMock(tabId);
-    else if (kind === 'bodies') releaseBodyCapture(tabId);
-    else if (kind === 'emulation') clearEmulation(tabId).catch(() => {}); // a failed clear: the tab is already gone or lost its session
-  } catch { /* the tab is already gone */ }
-}
-
-/**
- * Record which session owns a tab setting after a call changed it (state.js claimTabSetting).
- * A call that only reads (no override or rule given) keeps the current owner. A call that
- * clears the setting drops the claim.
- */
-function noteTabSetting(tool, params, sessionId, result) {
-  if (!result || result.success === false || params.tabId == null) return;
-  const { tabId } = params;
-  if (tool === 'browser_mock' && params.rules !== undefined) {
-    const cleared = Array.isArray(params.rules) && params.rules.length === 0;
-    claimTabSetting(tabId, 'mock', cleared ? null : sessionId);
-  } else if (tool === 'browser_emulate') {
-    const changed = Object.keys(params).some((key) => key !== 'tabId' && params[key] !== undefined);
-    const cleared = params.reset === true || !Object.keys(result.active ?? {}).length;
-    if (changed) claimTabSetting(tabId, 'emulation', cleared ? null : sessionId);
-  } else if (tool === 'browser_logs' && params.bodies !== undefined) {
-    claimTabSetting(tabId, 'bodies', params.bodies === true && result.bodyCapture?.active ? sessionId : null);
-  }
-}
-
 /** Which tabId does this call target? null = tab-agnostic (tabs list/create). */
 function extractTabId(_tool, params) {
   return typeof params.tabId === "number" ? params.tabId : null;
@@ -237,62 +231,6 @@ function extractTabId(_tool, params) {
  */
 const canDrawShield = (tabId) => !wedgedTabs.has(tabId) && !getOpenDialog(tabId);
 
-// 'prompt' draws the approval card under the tab's lock; 'promptClose' never waits for that lock.
-const VAULT_TAB_ACTIONS = new Set(['inspect', 'fill', 'prompt']);
-const vaultPermissionDenied = () => ({ success: false, code: 'VAULT_PERMISSION_DENIED' });
-
-/** A malformed vault call is dropped before any work starts. */
-function isVaultActionMessage(msg) {
-  return typeof msg.id === 'string' && /^v\d+$/.test(msg.id) && typeof msg.action === 'string'
-    && !!msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params)
-    && typeof msg.sessionId === 'string' && !!msg.sessionId;
-}
-
-function vaultErrorCode(error) {
-  const message = error instanceof Error ? error.message : '';
-  return /^VAULT_[A-Z_]+/.exec(message)?.[0] || 'VAULT_PERMISSION_DENIED';
-}
-
-/** A tab-bound vault action holds that tab's lock and shows it busy, like any other call. */
-function runVaultActionInTab(params, sessionId, agentName, controller, action) {
-  return runOnTabLib(tabLocks, tabMutex, params.tabId, sessionId, async () => {
-    if (controller.signal.aborted) return vaultPermissionDenied();
-    const call = tabControl.begin(params.tabId, sessionId, typeof agentName === 'string' ? agentName : 'Credential vault');
-    try {
-      setCurrentActivity('credential vault');
-      updateBadge('active');
-      return await action();
-    } finally {
-      setCurrentActivity(null);
-      updateBadge(isWsConnected() ? 'connected' : 'disconnected');
-      tabControl.end(call);
-    }
-  });
-}
-
-async function handleVaultMessage(msg) {
-  if (msg.type === 'vaultActionCancel') {
-    if (typeof msg.id === 'string') activeVaultActions.get(msg.id)?.abort();
-    return;
-  }
-  if (!isVaultActionMessage(msg)) return;
-  const controller = new AbortController();
-  activeVaultActions.set(msg.id, controller);
-  const action = async () => (controller.signal.aborted
-    ? vaultPermissionDenied()
-    : handleVaultAction(msg.action, msg.params, controller.signal));
-  try {
-    const result = VAULT_TAB_ACTIONS.has(msg.action) && Number.isInteger(msg.params.tabId)
-      ? await runVaultActionInTab(msg.params, msg.sessionId, msg.agentName, controller, action)
-      : await action();
-    sendJson({ type: 'vaultActionResponse', id: msg.id, success: true, result });
-  } catch (error) {
-    sendJson({ type: 'vaultActionResponse', id: msg.id, success: true, result: { success: false, code: vaultErrorCode(error) } });
-  } finally {
-    activeVaultActions.delete(msg.id);
-  }
-}
-
 /** Every session id that owns a lock or a tab setting, or that this worker has seen call. */
 function knownSessionOwners() {
   const owners = new Set(sessionAgentNames.keys());
@@ -300,12 +238,20 @@ function knownSessionOwners() {
   for (const { sessionId } of tabControl.entries.values()) if (sessionId) owners.add(sessionId);
   for (const owner of sessionSettingOwners()) owners.add(owner);
   for (const owner of taskShieldOwners()) owners.add(owner);
+  for (const { sessionId } of serializeUserControlState().records) owners.add(sessionId);
   return owners;
 }
 
 /** Free everything `owner` (a daemon session id) holds: locks, control, tab settings, name. */
-function releaseSessionOwner(owner) {
+async function releaseSessionOwner(owner) {
   if (!owner) return;
+  // User control first, UI before record: remove the pill/notch while the
+  // takeover is still live (hideLockShield deliberately no-ops then), then
+  // clear the record so the dead agent never regains control and its waiters
+  // resolve. Bounded: a frozen page must not strand the release.
+  const takeovers = serializeUserControlState().records.filter((r) => r.sessionId === owner);
+  for (const record of takeovers) await overlayStep(hideUserControlUi(record.tabId));
+  for (const record of releaseUserControlForSession(owner)) queueUserControlEvent('finished', record);
   // releaseByOwner is synchronous and returns the released tabIds before
   // any shield calls below run — no async race (review NOTE 7a).
   const released = tabLocks.releaseByOwner(owner);
@@ -318,7 +264,7 @@ function releaseSessionOwner(owner) {
   // would restore the just-released lock from session storage and
   // resurrect stale exclusivity (spec-review finding).
   persistSessionState();
-  for (const tabId of new Set([...released, ...controlled, ...taskShieldTabs])) {
+  for (const tabId of new Set([...released, ...controlled, ...taskShieldTabs, ...takeovers.map((r) => r.tabId)])) {
     // Another live controller must keep its own indicator.
     if (tabControl.controller(tabId) || hasTaskLockShield(tabId)) continue;
     hideLockShield(tabId);
@@ -336,6 +282,10 @@ export async function handleMessage(msg) {
     await handleVaultMessage(msg);
     return;
   }
+  if (msg.type === 'userControlAck') {
+    handleUserControlAck(msg);
+    return; // control message — no response expected
+  }
   if (msg.type === 'activityBatchFinished') {
     finishActivityBatch(msg);
     return;
@@ -345,7 +295,7 @@ export async function handleMessage(msg) {
   if (msg.type === "releaseSession") {
     // Session ids are unique even when two live clients share a display name.
     // Releasing one session therefore cannot unlock its sibling's tabs.
-    releaseSessionOwner(msg.sessionId);
+    await releaseSessionOwner(msg.sessionId);
     return; // control message — no response expected
   }
   if (msg.type === "taskLockRelease") {
@@ -360,7 +310,7 @@ export async function handleMessage(msg) {
     const ids = msg.sessionIds;
     if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) return;
     const live = new Set(ids);
-    for (const owner of knownSessionOwners()) if (!live.has(owner)) releaseSessionOwner(owner);
+    for (const owner of knownSessionOwners()) if (!live.has(owner)) await releaseSessionOwner(owner);
     return; // control message — no response expected
   }
   if (msg.type === "cancel") {
@@ -439,6 +389,20 @@ export async function handleMessage(msg) {
     return;
   }
 
+  // User-control gate, before the mutex/dispatch and before every bypass
+  // path: while the user holds the tab the owning agent must not act on or
+  // observe it (close/focus/dialog/navigate and observation included), other
+  // sessions stay TAB_LOCKED, and only list/status metadata plus the
+  // user-done wait are exempt. Rechecked inside the mutex below.
+  const gateError = gateRefusal(tabId, tool, p, sessionId,
+    { taskId, grant: Number.isInteger(tabId) ? tabLocks.grantOf(tabId) : null });
+  if (gateError) {
+    sendErrorResponse(id, gateError);
+    return;
+  }
+  const exemptCall = (tool === 'browser_tabs' && (p.action === undefined || p.action === 'list'))
+    || (tool === 'browser_wait' && p.until === 'user-done');
+
   // ESCAPE HATCH (field report: frozen-tab deadlock): tabs close/focus must
   // NEVER queue behind the per-tab mutex. A page frozen by a native dialog
   // (GWT-style) pins its mutex forever — an in-flight executeScript can't be
@@ -451,12 +415,16 @@ export async function handleMessage(msg) {
   // navigate/reload are the recovery path and need no page cooperation.
   const bypassesMutex = (tool === 'browser_tabs' && (p.action === 'close' || p.action === 'focus'))
     || tool === 'browser_handle_dialog'
-    || (tool === 'browser_navigate' && wedgedTabs.has(tabId));
+    || (tool === 'browser_navigate' && wedgedTabs.has(tabId))
+    // Exempt metadata/wait calls read no page: they must not queue behind a
+    // zombie handler the takeover interrupted, or the wait could not answer.
+    || exemptCall;
 
   // Skipping the queue must not skip lock ownership: runOnTab enforces it for
   // queued calls, so the frozen-tab navigate and the dialog paths check it here
   // (a plain in-memory lookup, so it cannot wait on a frozen page).
-  if ((tool === 'browser_navigate' || tool === 'browser_handle_dialog') && bypassesMutex) {
+  if ((tool === 'browser_navigate' || tool === 'browser_handle_dialog'
+    || (tool === 'browser_wait' && p.until === 'user-done')) && bypassesMutex) {
     const owner = tabLocks.owner(tabId);
     if (owner && owner !== sessionId) {
       sendResponse(id, { success: false, error: tabLockedMessage(tabId, tabLocks.grantOf(tabId)) });
@@ -468,43 +436,47 @@ export async function handleMessage(msg) {
   if (tabId == null || bypassesMutex) {
     const controller = new AbortController();
     activeControllers.set(id, controller);
+    const entry = trackActiveCall({ id, tabId, sessionId, taskId, tool, params: p, controller });
     // tabs close/focus/reload and dialogs name a tab but skip the queue: they
     // still count as the agent acting on it (tabs list/create have no tab).
     // Skipping the queue also skips runOnTab's ownership gate, so a caller the
-    // tab's lock would refuse is not recorded as its controller.
+    // tab's lock would refuse is not recorded as its controller. Exempt
+    // metadata/wait calls never mark the agent as controlling the tab.
     const lockOwner = tabId == null ? undefined : tabLocks.owner(tabId);
-    const call = tabId != null && (lockOwner === undefined || lockOwner === sessionId)
+    const call = tabId != null && !exemptCall && (lockOwner === undefined || lockOwner === sessionId)
       ? tabControl.begin(tabId, sessionId, agentName)
       : null;
-    try {
-      const result = await dispatch(
-        tool,
-        p,
-        sessionId,
-        agentName,
-        controller.signal,
-        p?.observe === true,
-        msg.activityContext,
-      );
-      sendToolResponse(id, result);
-    } catch (err) {
-      sendResponse(id, { success: false, error: err.message || String(err) });
-    } finally {
+    const cleanup = () => {
       activeControllers.delete(id);
+      finishActiveCall(entry);
       tabControl.end(call);
-    }
+    };
+    markCallStarted(entry);
+    const outcome = await raceInterruption(entry,
+      dispatch(tool, p, sessionId, agentName, controller.signal, p?.observe === true, msg.activityContext),
+      cleanup);
+    if (outcome.kind !== 'interrupted') cleanup();
+    if (outcome.kind === 'result') sendToolResponse(id, outcome.value);
+    else sendErrorResponse(id, outcome.error);
     return;
   }
 
   // Acquire this tab's mutex and honor the unique session's lock ownership.
   const controller = new AbortController();
   activeControllers.set(id, controller);
+  const entry = trackActiveCall({ id, tabId, sessionId, taskId, tool, params: p, controller });
   runOnTabLib(
     tabLocks,
     tabMutex,
     tabId,
     sessionId,
     async () => {
+      // A queued call a takeover interrupted is refused not-started when it
+      // reaches the front — even if Done already landed, its intent predates
+      // the user's changes. The gate recheck covers other sessions (TAB_LOCKED).
+      if (entry.interrupted) throw entry.interrupted;
+      const refused = gateRefusal(tabId, tool, p, sessionId, { taskId, grant: tabLocks.grantOf(tabId) });
+      if (refused) throw refused;
       // X1: a call its caller cancelled while it queued behind the tab's mutex never runs.
       if (controller.signal.aborted) throw cancelledError();
       // Record that this agent is acting on the tab so the popup's Open Tabs
@@ -530,7 +502,7 @@ export async function handleMessage(msg) {
         // the user enabled it, the action must not run unless the shield is active.
         if (canDrawShield(tabId)) {
           const showCursor = !!(await overlayStep(agentCursorEnabled()));
-          shieldPromise = showLockShield(tabId, agentName ? `agent ${agentName} controlling the tab` : 'agent controlling the tab', showCursor, movementLockEnabled === true);
+          shieldPromise = showLockShield(tabId, agentName ? `agent ${agentName} controlling the tab` : 'agent controlling the tab', showCursor, movementLockEnabled === true, { sessionId, agentName, taskId });
           shieldInstalled = (await overlayStep(shieldPromise)) === true;
           if (shieldInstalled && movementLockEnabled === true && taskId && sessionId) {
             shieldInstalled = retainTaskLockShield(tabId, sessionId, taskId);
@@ -542,6 +514,11 @@ export async function handleMessage(msg) {
           }
         }
         try {
+          // A takeover during the shield step refuses the call not-started,
+          // ahead of the shield/setting errors it also caused.
+          if (entry.interrupted) throw entry.interrupted;
+          const refusedNow = gateRefusal(tabId, tool, p, sessionId, { taskId, grant: tabLocks.grantOf(tabId) });
+          if (refusedNow) throw refusedNow;
           if (movementLockEnabled === null) {
             throw new Error('MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not read the extension setting, so the tab was left untouched.');
           }
@@ -550,18 +527,30 @@ export async function handleMessage(msg) {
           }
           // The shield step above can take a while: check again before the handler sends anything.
           if (controller.signal.aborted) throw cancelledError();
-          const result = await dispatch(tool, p, sessionId, agentName, controller.signal, p?.observe === true, msg.activityContext);
-          sendToolResponse(id, result);
-          noteTabSetting(tool, p, sessionId, result);
+          markCallStarted(entry);
+          const outcome = await raceInterruption(entry,
+            dispatch(tool, p, sessionId, agentName, controller.signal, p?.observe === true, msg.activityContext));
+          if (outcome.kind === 'result') {
+            sendToolResponse(id, outcome.value);
+            noteTabSetting(tool, p, sessionId, outcome.value);
+          } else {
+            sendErrorResponse(id, outcome.error);
+            // Answered, result suppressed; the mutex stays held until the
+            // zombie handler settles so nothing runs beside it.
+            if (outcome.kind === 'interrupted') await outcome.settled;
+          }
         } catch (err) {
-          sendResponse(id, { success: false, error: err.message || String(err) });
+          sendErrorResponse(id, err);
         } finally {
           setCurrentActivity(null);
           updateBadge(isWsConnected() ? 'connected' : 'disconnected');
           // Keep blocking manual input while the tab still shows as controlled.
           // Task shields have their own lifetime; an ordinary call gets the control linger.
           // A wedged renderer cannot run cleanup; discard its state so the next document is not re-locked.
-          if (wedgedTabs.has(tabId)) {
+          if (entry.interrupted) {
+            // The Done restore owns the shield now; this call's cleanup must
+            // not linger/hide it out from under the owner or the resumed agent.
+          } else if (wedgedTabs.has(tabId)) {
             discardLockShieldState(tabId);
           } else if (shieldInstalled && movementLockEnabled && !taskId && tabControl.canLinger(call)) {
             const linger = lingerLockShield(tabId, CONTROL_LINGER_MS);
@@ -583,9 +572,10 @@ export async function handleMessage(msg) {
     },
   )
     .catch((err) => {
-      sendResponse(id, { success: false, error: err.message || String(err) });
+      sendErrorResponse(id, err);
     })
     .finally(() => {
       activeControllers.delete(id);
+      finishActiveCall(entry);
     });
 }
