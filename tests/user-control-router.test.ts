@@ -589,10 +589,20 @@ describe('CDP input gate', () => {
 
 describe('observation suspension and zombie steps (Task 3 fix I1/I2)', () => {
   it('network buffer stores nothing from the user-control window, even a request completing after Done', async () => {
-    networkByTab.delete(3);
-    tabLocks.lock(3, 's1');
-    const drive = (requestId: string, url: string, phase: 'start' | 'finish') => {
-      const base = { requestId, tabId: 3, method: 'POST', url, type: 'xmlhttprequest', timeStamp: Date.now() };
+    // A tab no earlier test touched: finished exclusion windows persist per
+    // tab, so tab 3 carries earlier tests' windows. Explicit ordered
+    // timestamps for the same reason — exclusion windows are inclusive at
+    // startedAt (fail closed), so a pre-window request stamped in the same
+    // millisecond the takeover begins is indistinguishable from a human one
+    // and is withheld at read time. Stamping every phase Date.now() left
+    // that ordering to setup speed and flaked under CI timing.
+    const tabId = 42;
+    tabStore.set(tabId, { id: tabId, windowId: 1, url: 'https://example.com/page', title: 'Page', active: false });
+    networkByTab.delete(tabId);
+    tabLocks.lock(tabId, 's1');
+    const t0 = Date.now();
+    const drive = (requestId: string, url: string, phase: 'start' | 'finish', timeStamp: number) => {
+      const base = { requestId, tabId, method: 'POST', url, type: 'xmlhttprequest', timeStamp };
       if (phase === 'start') {
         listeners.webRequest.before({ ...base, requestBody: { formData: { password: ['hunter2'] } } });
         listeners.webRequest.send({ ...base, requestHeaders: [{ name: 'Cookie', value: 'session=x' }] });
@@ -600,16 +610,16 @@ describe('observation suspension and zombie steps (Task 3 fix I1/I2)', () => {
         listeners.webRequest.completed({ ...base, statusCode: 200, responseHeaders: [] });
       }
     };
-    drive('a1', 'https://example.com/before-window', 'start');
-    drive('a1', 'https://example.com/before-window', 'finish');
-    takeControl(3, 's1');
-    drive('u1', 'https://example.com/user-window-login', 'start');
-    drive('u1', 'https://example.com/user-window-login', 'finish');
-    drive('u2', 'https://example.com/user-window-slow', 'start');
-    finishControl(3);
-    drive('u2', 'https://example.com/user-window-slow', 'finish');
+    drive('a1', 'https://example.com/before-window', 'start', t0 - 2_000);
+    drive('a1', 'https://example.com/before-window', 'finish', t0 - 1_000);
+    takeControl(tabId, 's1');
+    drive('u1', 'https://example.com/user-window-login', 'start', t0 + 1_000);
+    drive('u1', 'https://example.com/user-window-login', 'finish', t0 + 2_000);
+    drive('u2', 'https://example.com/user-window-slow', 'start', t0 + 3_000);
+    finishControl(tabId);
+    drive('u2', 'https://example.com/user-window-slow', 'finish', t0 + 4_000);
     await handleMessage({
-      id: 'net1', tool: 'browser_logs', params: { tabId: 3, kind: 'network', all: true }, sessionId: 's1',
+      id: 'net1', tool: 'browser_logs', params: { tabId, kind: 'network', all: true }, sessionId: 's1',
     });
     await flush(120);
     const reply = frame('net1')!;
@@ -617,7 +627,7 @@ describe('observation suspension and zombie steps (Task 3 fix I1/I2)', () => {
     expect(reply.result.text).toContain('before-window');
     expect(reply.result.text).not.toContain('user-window');
     expect(JSON.stringify(reply.result)).not.toContain('user-window');
-    networkByTab.delete(3);
+    networkByTab.delete(tabId);
   });
 
   it('a zombie navigate gated before its tabs.update step never navigates the tab after takeover', async () => {
