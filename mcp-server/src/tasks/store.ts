@@ -228,7 +228,9 @@ function validateUserControl(raw: unknown): TaskUserControl {
     throw corrupt('a task user-control record needs takeoverId, tabId, sessionId, phase and startedAt');
   }
   const isId = (value: unknown): value is string =>
-    typeof value === 'string' && value !== '' && value.length <= 256;
+    typeof value === 'string' && value !== '' && value.length <= 256 &&
+    // Ids flow into evidence text and logs: no control characters.
+    ![...value].some((char) => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f);
   const isTimestamp = (value: unknown): value is number =>
     typeof value === 'number' && Number.isFinite(value) && value >= 0;
   if (!isId(raw.takeoverId) || !isId(raw.sessionId)) {
@@ -246,6 +248,9 @@ function validateUserControl(raw: unknown): TaskUserControl {
   }
   if (raw.phase === 'finished' && !isTimestamp(raw.finishedAt)) {
     throw corrupt('a finished user-control record needs a finish time');
+  }
+  if (raw.phase === 'finished' && (raw.finishedAt as number) < raw.startedAt) {
+    throw corrupt('a finished user-control record cannot finish before it started');
   }
   const record: TaskUserControl = {
     takeoverId: raw.takeoverId,

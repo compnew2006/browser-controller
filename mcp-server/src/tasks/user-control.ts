@@ -1,33 +1,29 @@
 /**
  * Task pause/resume for user-control takeover (design 2026-12-14, Task 5).
- *
- * - The daemon's composed handler (`daemon-bridge.ts`, inside the mirror,
- *   beside the IPC forward — one ack path) calls `handleUserControlEvent`:
- *   started pauses a planned/running task in `paused-user-control`,
- *   finished resumes it once in the background. A throw leaves the frame
- *   unacked for resend, so every branch is idempotent across resends;
- *   duplicates, wrong session/task, and settled/cancelled tasks absorb.
+ * - The daemon's composed handler (`daemon-bridge.ts`, one ack path) calls
+ *   `handleUserControlEvent`: started pauses a planned/running task in
+ *   `paused-user-control`, finished resumes it once in the background. A
+ *   throw leaves the frame unacked for resend, so every branch is
+ *   idempotent; duplicates, wrong session/task, settled tasks absorb.
  * - The runner meets the freeze as a `USER_IN_CONTROL` refusal carrying
- *   `err.result.userControl.dispatchState` (Task 3): `not-started` pauses
- *   with the step not-run, `in-flight` (or a verification-snapshot
- *   refusal) pauses with the step `unknown`, reconciled after Done by the
- *   existing unknown machinery — never blindly replayed.
- * - Fast Done recorded before the runner settles its refusal: the handler
- *   records the finished takeover on the running task without a second
- *   resume, and the runner reconciles/re-reads and continues exactly once
- *   in the run already in flight. No stuck pause, no double run.
+ *   `dispatchState` (Task 3): `not-started` pauses step not-run, `in-flight`
+ *   (or a verification-snapshot refusal) pauses step `unknown`, reconciled
+ *   after Done by the existing unknown machinery — never blindly replayed.
+ * - Fast Done before the runner settles: the finished takeover is recorded
+ *   on the running task with no second resume; the run in flight
+ *   reconciles/re-reads and continues exactly once.
  * - Cross-process: every runner save re-reads the stored record
- *   (`saveTaskUnlessPausedOrCancelled`, the cancel guard's pattern); a
- *   stored pause wins over a stale save, verified progress merges into
- *   the paused record, and the run stops.
- * - `resumeAfterUserControl` is the single resume entry: it refuses while
- *   the user still controls, re-reads the page before continuing, and
- *   continues through the ordinary runner, so mutation approvals (P4 /
- *   question protocol) are never bypassed. A failed re-read leaves the
- *   task paused-finished for a safe manual retry.
- * - The default background resume is built in `wiring.ts` and injected
- *   by the composition, so this module imports neither wiring nor the
- *   runner and no import cycle closes.
+ *   (`saveTaskUnlessPausedOrCancelled`); a stored pause wins over a stale
+ *   save, verified progress merges into the paused record, the run stops.
+ * - `resumeAfterUserControl` is the single resume entry: refuses while the
+ *   user controls, re-reads before continuing through the ordinary runner
+ *   (approvals never bypassed); a failed re-read stays paused-finished for
+ *   manual retry. Automatic + manual resume can race at Done, so the entry
+ *   first takes the cross-process claim (`resume-claim.ts`, atomic `O_EXCL`
+ *   file held through the handoff, stale-reclaimed): exactly one resume
+ *   dispatches steps, the other waits, re-loads, refuses as a duplicate.
+ * - The default background resume is built in `wiring.ts` and injected, so
+ *   this module imports neither wiring nor the runner — no import cycle.
  */
 import type { UserControlEvent } from '../bridge-user-control.js';
 import { ERROR_CODES, formatError } from '../core/error-codes.js';
@@ -36,6 +32,7 @@ import { createLogger } from '../core/logger.js';
 import { rawResultOf, type ToolResult } from '../tools/types.js';
 import { TaskCancelledExternally } from './cancel-guard.js';
 import { saveTaskWithReport } from './reporting.js';
+import { acquireResumeClaim } from './resume-claim.js';
 import { loadTask, saveTask } from './store.js';
 import type { Task, TaskStep, TaskUserControl } from './types.js';
 import { resultText, type PageSnapshot } from './verify.js';
@@ -345,14 +342,12 @@ export interface ResumeAfterUserControlOptions {
   readPage: (task: Task) => Promise<PageSnapshot>;
   /** Continue executing the task once the re-read passes — normally the background runner. */
   continueWith?: (task: Task) => Promise<Task>;
+  /** Bound on waiting for another process's resume claim; tests shrink it. */
+  claimWaitMs?: number;
 }
 
-/** Single resume entry: refuse while user controls, claim running, re-read, then continue. Re-read failure stays paused. */
-export async function resumeAfterUserControl(
-  taskId: string,
-  options: ResumeAfterUserControlOptions,
-): Promise<Task> {
-  const task = await loadTask(taskId, options.tasksDir);
+/** The stored record must be a finished user-control pause to resume. */
+function requireFinishedPause(task: Task | null, taskId: string): Task & { userControl: TaskUserControl } {
   if (!task) throw new Error(`task not found: ${taskId}`);
   if (task.state !== 'paused-user-control' || !task.userControl) {
     throw new Error(
@@ -368,9 +363,49 @@ export async function resumeAfterUserControl(
       ),
     );
   }
+  return task as Task & { userControl: TaskUserControl };
+}
+
+/**
+ * Single resume entry: refuse while user controls, claim running, re-read,
+ * then continue. Re-read failure stays paused. The claim
+ * (`resume-claim.ts`) is taken before the authoritative re-load and held
+ * through the `continueWith` handoff, released on every settle/failure
+ * path: the daemon's automatic resume and a manual resume racing at Done
+ * cannot both dispatch the first unfinished step — the loser waits for
+ * the claim, re-loads `running`, and refuses as a duplicate (or claims
+ * and retries itself when the winner's re-read failed back to paused).
+ */
+export async function resumeAfterUserControl(
+  taskId: string,
+  options: ResumeAfterUserControlOptions,
+): Promise<Task> {
+  // Pre-check before contending: a task that cannot resume at all (still
+  // user-controlled, already running, settled) refuses without a claim.
+  requireFinishedPause(await loadTask(taskId, options.tasksDir), taskId);
   if (typeof options.readPage !== 'function') {
     throw new Error(`cannot resume task ${taskId} after user control: no page reader supplied to re-read the page`);
   }
+  const claim = await acquireResumeClaim(taskId, options.tasksDir, { waitMs: options.claimWaitMs });
+  if (!claim) {
+    throw new Error(
+      `cannot resume task ${taskId} after user control: another process is already resuming it — ` +
+        'check the task status instead of resuming again',
+    );
+  }
+  try {
+    return await resumeClaimedAfterUserControl(taskId, options);
+  } finally {
+    claim.release();
+  }
+}
+
+/** The resume itself, under the claim: re-load, claim `running`, re-read, hand off. */
+async function resumeClaimedAfterUserControl(
+  taskId: string,
+  options: ResumeAfterUserControlOptions,
+): Promise<Task> {
+  const task = requireFinishedPause(await loadTask(taskId, options.tasksDir), taskId);
   const index = firstUnfinishedStep(task);
   task.state = 'running';
   delete task.report;
@@ -515,7 +550,10 @@ export async function handleUserControlEvent(
       sessionId: event.sessionId,
       phase: 'finished',
       startedAt: current.startedAt,
-      finishedAt: event.finishedAt ?? Date.now(),
+      // The stored start may carry this process's clock (a coded-line
+      // pause) while finishedAt carries the extension's: never record a
+      // finish before the start (the store rejects it).
+      finishedAt: Math.max(event.finishedAt ?? Date.now(), current.startedAt),
     };
     task.evidence.push(
       `user control finished (takeover ${event.takeoverId} on tab ${event.tabId}) — resuming in the background after a page re-read`,
@@ -549,7 +587,7 @@ export async function handleUserControlEvent(
     sessionId: event.sessionId,
     phase: 'finished',
     startedAt: current?.startedAt ?? event.startedAt,
-    finishedAt: event.finishedAt ?? Date.now(),
+    finishedAt: Math.max(event.finishedAt ?? Date.now(), current?.startedAt ?? event.startedAt),
   };
   task.evidence.push(
     `user control finished (takeover ${event.takeoverId} on tab ${event.tabId}) before the pause was recorded — the run in flight reconciles and continues`,

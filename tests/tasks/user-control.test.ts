@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,8 @@ import { loadTask, saveTask, validateTask } from '../../mcp-server/src/tasks/sto
 import { buildEvidenceReport } from '../../mcp-server/src/tasks/evidence.js';
 import { runTask } from '../../mcp-server/src/tasks/runner.js';
 import { handleUserControlEvent, resumeAfterUserControl } from '../../mcp-server/src/tasks/user-control.js';
+import { askQuestion, pendingQuestions } from '../../mcp-server/src/tasks/questions.js';
+import { pauseForLogin } from '../../mcp-server/src/tasks/session.js';
 import { configureTaskRunner, runTaskWithReport } from '../../mcp-server/src/tasks/wiring.js';
 import { composeUserControlHandler } from '../../mcp-server/src/daemon-bridge.js';
 import type { UserControlEvent } from '../../mcp-server/src/bridge-user-control.js';
@@ -161,6 +164,10 @@ describe('task store user-control state', () => {
         },
       },
       { ...good, userControl: { ...good.userControl, surprise: true } },
+      // M-3: a finish before the start, and ids carrying control characters.
+      { ...good, userControl: { ...good.userControl, finishedAt: 500 } },
+      { ...good, userControl: { ...good.userControl, takeoverId: 'take-\u0007-1' } },
+      { ...good, userControl: { ...good.userControl, sessionId: 'sess\n-1' } },
     ];
     for (const raw of corrupt) expect(() => validateTask(raw)).toThrowError();
   });
@@ -627,5 +634,188 @@ describe('runner user-control pauses', () => {
     expect(stayed.state).toBe('paused-user-control');
     expect(stayed.userControl?.phase).toBe('finished');
     expect(stayed.evidence.join('\n')).toContain('re-read');
+  });
+});
+
+describe('resume claim and pause-save guards (Task 5 review I-1/I-2)', () => {
+  const claimPath = () => path.join(dir, 'task-1.resume-claim');
+
+  function pausedTask(phase: 'user' | 'finished'): Task {
+    return baseTask({
+      state: 'paused-user-control',
+      constraints: ['allow-mutations'],
+      steps: [
+        { tool: 'fake-click', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'saved' }] },
+      ],
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase,
+        startedAt: 1_000, ...(phase === 'finished' ? { finishedAt: 2_000 } : {}),
+      },
+    });
+  }
+
+  it('I-1: interleaved daemon + manual resumes execute the mutating step exactly once', async () => {
+    await saveTask(pausedTask('finished'), dir);
+    let clicks = 0;
+    let readPages = 0;
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-click', tool('fake-click', async () => { clicks += 1; return textResult('clicked'); }, false)],
+      ['browser_snapshot', tool('browser_snapshot', async () => textResult('saved'))],
+    ]);
+    // Both processes load paused-finished before either claim lands; the
+    // re-read holds the window open long enough for the second resume to
+    // reach its claim attempt while the first is mid-handoff.
+    const resume = () => resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      readPage: async () => {
+        readPages += 1;
+        await new Promise((resolve) => { setTimeout(resolve, 250); });
+        return { url: 'https://example.com', text: 'before', ref: 'browser_snapshot tab 7' };
+      },
+      continueWith: () => runTask('task-1', { tasksDir: dir, tools, host: dummyHost }),
+    });
+    const results = await Promise.allSettled([resume(), resume()]);
+    const fulfilled = results.filter((result) => result.status === 'fulfilled');
+    const rejected = results.filter((result) => result.status === 'rejected');
+    expect(clicks).toBe(1);
+    expect(readPages).toBe(1);
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String((rejected[0] as PromiseRejectedResult).reason)).toMatch(/cannot resume task task-1/);
+    expect((await loadTask('task-1', dir))?.state).toBe('done');
+    // The claim is released once the handoff settles.
+    expect(fs.existsSync(claimPath())).toBe(false);
+  });
+
+  it('I-1: a live claim blocks a second resume without touching the task', async () => {
+    await saveTask(pausedTask('finished'), dir);
+    fs.writeFileSync(claimPath(), `${JSON.stringify({
+      pid: process.pid, token: 'other-process', taskId: 'task-1', claimedAt: Date.now(),
+    })}\n`, { mode: 0o600 });
+    let continued = false;
+    await expect(resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      claimWaitMs: 200,
+      readPage: async () => ({ url: 'https://example.com', text: 'before' }),
+      continueWith: async (task) => { continued = true; return task; },
+    })).rejects.toThrowError(/already resuming/);
+    expect(continued).toBe(false);
+    expect((await loadTask('task-1', dir))?.state).toBe('paused-user-control');
+    // The other process's claim is not ours to remove.
+    expect(fs.existsSync(claimPath())).toBe(true);
+  });
+
+  it('I-1: a stale claim (dead holder, or heartbeat long stopped) is reclaimed', async () => {
+    await saveTask(pausedTask('finished'), dir);
+    // Heartbeat stopped long ago: the holder died (or its pid was reused).
+    fs.writeFileSync(claimPath(), `${JSON.stringify({
+      pid: process.pid, token: 'dead-daemon', taskId: 'task-1', claimedAt: Date.now() - 600_000,
+    })}\n`, { mode: 0o600 });
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(claimPath(), old, old);
+    let continued = false;
+    const resumed = await resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      claimWaitMs: 200,
+      readPage: async () => ({ url: 'https://example.com', text: 'before' }),
+      continueWith: async (task) => { continued = true; return task; },
+    });
+    expect(continued).toBe(true);
+    expect(resumed.state).toBe('running');
+    expect(fs.existsSync(claimPath())).toBe(false);
+
+    // A fresh claim whose holder pid is dead (daemon died mid-handoff)
+    // is reclaimed at once, without waiting out the heartbeat age.
+    await saveTask(pausedTask('finished'), dir);
+    const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+    fs.writeFileSync(claimPath(), `${JSON.stringify({
+      pid: deadPid, token: 'dead-daemon', taskId: 'task-1', claimedAt: Date.now(),
+    })}\n`, { mode: 0o600 });
+    continued = false;
+    await resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      claimWaitMs: 200,
+      readPage: async () => ({ url: 'https://example.com', text: 'before' }),
+      continueWith: async (task) => { continued = true; return task; },
+    });
+    expect(continued).toBe(true);
+    expect(fs.existsSync(claimPath())).toBe(false);
+  });
+
+  it('I-1: a failed re-read releases the claim so a manual retry can resume', async () => {
+    await saveTask(pausedTask('finished'), dir);
+    const stayed = await resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      readPage: async () => { throw new Error('TAB_NOT_FOUND: tab 7 is gone'); },
+    });
+    expect(stayed.state).toBe('paused-user-control');
+    expect(fs.existsSync(claimPath())).toBe(false);
+    let continued = false;
+    await resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      readPage: async () => ({ url: 'https://example.com', text: 'before' }),
+      continueWith: async (task) => { continued = true; return task; },
+    });
+    expect(continued).toBe(true);
+    expect(fs.existsSync(claimPath())).toBe(false);
+  });
+
+  it('I-2: askQuestion cannot overwrite a stored user-control pause; Done still auto-resumes', async () => {
+    await saveTask(pausedTask('user'), dir);
+    let sent = false;
+    await expect(askQuestion('task-1', 'Allow this change?', ['yes', 'no'], {
+      tasksDir: dir,
+      kind: 'confirm',
+      context: { stepIndex: 0, tool: 'fake-click', params: ['tabId'] },
+      send: () => { sent = true; },
+    })).rejects.toThrowError(/paused-user-control/);
+    expect(sent).toBe(false);
+    expect(pendingQuestions().filter((question) => question.taskId === 'task-1')).toEqual([]);
+    const stored = await loadTask('task-1', dir);
+    expect(stored?.state).toBe('paused-user-control');
+    expect(stored?.userControl?.phase).toBe('user');
+    expect(stored?.userControl?.takeoverId).toBe('take-1');
+
+    const resumed: string[] = [];
+    await handleUserControlEvent(event({ phase: 'finished', finishedAt: 2_000 }), fakeBridge, {
+      tasksDir: dir,
+      resume: (task) => { resumed.push(task.id); },
+    });
+    await vi.waitFor(() => expect(resumed).toEqual(['task-1']));
+    expect((await loadTask('task-1', dir))?.userControl?.phase).toBe('finished');
+  });
+
+  it('I-2: a takeover landing during question delivery is not overwritten by the send-failure save', async () => {
+    await saveTask(baseTask({ state: 'running' }), dir);
+    await expect(askQuestion('task-1', 'Allow this change?', ['yes', 'no'], {
+      tasksDir: dir,
+      kind: 'confirm',
+      send: async () => {
+        // The daemon records the takeover pause while delivery is in flight.
+        await saveTask(pausedTask('user'), dir);
+        throw new Error('extension unreachable');
+      },
+    })).rejects.toThrowError(/paused-user-control/);
+    expect(pendingQuestions().filter((question) => question.taskId === 'task-1')).toEqual([]);
+    const stored = await loadTask('task-1', dir);
+    expect(stored?.state).toBe('paused-user-control');
+    expect(stored?.userControl?.phase).toBe('user');
+  });
+
+  it('I-2: pauseForLogin cannot overwrite a stored user-control pause; Done still auto-resumes', async () => {
+    await saveTask(pausedTask('user'), dir);
+    await expect(pauseForLogin('task-1', 0, dir)).rejects.toThrowError(/paused-user-control/);
+    const stored = await loadTask('task-1', dir);
+    expect(stored?.state).toBe('paused-user-control');
+    expect(stored?.userControl?.phase).toBe('user');
+    expect(stored?.userControl?.takeoverId).toBe('take-1');
+
+    const resumed: string[] = [];
+    await handleUserControlEvent(event({ phase: 'finished', finishedAt: 2_000 }), fakeBridge, {
+      tasksDir: dir,
+      resume: (task) => { resumed.push(task.id); },
+    });
+    await vi.waitFor(() => expect(resumed).toEqual(['task-1']));
+    expect((await loadTask('task-1', dir))?.userControl?.phase).toBe('finished');
   });
 });

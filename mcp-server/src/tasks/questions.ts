@@ -38,6 +38,8 @@
 import { randomUUID } from 'node:crypto';
 import { defaultTasksDir, loadTask, saveTask } from './store.js';
 import { saveTaskWithReport } from './reporting.js';
+import { TaskCancelledExternally } from './cancel-guard.js';
+import { TaskPausedForUserControl, saveTaskUnlessPausedOrCancelled } from './user-control.js';
 import { deletePendingQuestion, listPendingQuestions, loadPendingQuestion, savePendingQuestion } from './question-store.js';
 import type { Task } from './types.js';
 
@@ -199,12 +201,22 @@ function firstUnfinishedStep(task: Task): number {
  * Pause a task for a question: state `paused-question`, the current step
  * number in the evidence, saved. Throws when the task was never saved or is
  * already finished; pausing a finished task would rewrite its outcome.
+ * A stored user-control pause wins (Task 5 review I-2): when the user took
+ * control between the runner's between-steps check and this gate, the
+ * question pause yields — `TaskPausedForUserControl` carries the stored
+ * paused record, no question is asked, and Done auto-resumes the task,
+ * whose runner then re-asks at the same step. The save itself goes
+ * through the same guard, so a takeover landing between the load above
+ * and the save is not overwritten either.
  */
 export async function pauseForQuestion(taskId: string, stepIndex?: number, tasksDir?: string): Promise<Task> {
   const task = await loadTask(taskId, tasksDir);
   if (!task) throw new Error(`task not found: ${taskId}`);
   if (task.state === 'done' || task.state === 'failed') {
     throw new Error(`cannot pause task ${taskId} for a question: task is ${task.state}`);
+  }
+  if (task.state === 'paused-user-control' && task.userControl?.phase === 'user') {
+    throw new TaskPausedForUserControl(task);
   }
   if (stepIndex !== undefined && (!Number.isSafeInteger(stepIndex) || stepIndex < 0 || stepIndex >= task.steps.length)) {
     throw new Error(`cannot pause task ${taskId} for a question: step index ${stepIndex} is out of range`);
@@ -219,7 +231,7 @@ export async function pauseForQuestion(taskId: string, stepIndex?: number, tasks
   task.evidence.push(
     `paused for question at step ${index + 1} of ${task.steps.length} — waiting for the user's answer; resumes from the same step, never from the start`,
   );
-  await saveTask(task, tasksDir);
+  await saveTaskUnlessPausedOrCancelled(task, tasksDir);
   return task;
 }
 
@@ -265,26 +277,39 @@ export async function askQuestion(
     ...(opts.context ? { context: opts.context } : {}),
   };
   pending.set(question.id, question);
-  // Persist before delivering: a daemon restart between the ask and the
-  // answer must not lose the question. A persist failure does not unpause
-  // the task — the question stays pending in memory and answerable this
-  // session, and the failure is recorded as evidence, like a send failure.
   try {
-    await savePendingQuestion(question, opts.tasksDir ?? defaultTasksDir());
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    task.evidence.push(`question ${question.id} could not be persisted: ${detail} — the question stays pending in memory only and will not survive a restart`);
-  }
-  task.evidence.push(`question ${question.id} at step ${index + 1} of ${task.steps.length}: ${trimmed}`);
-  await saveTask(task, opts.tasksDir);
-  if (opts.send) {
+    // Persist before delivering: a daemon restart between the ask and the
+    // answer must not lose the question. A persist failure does not unpause
+    // the task — the question stays pending in memory and answerable this
+    // session, and the failure is recorded as evidence, like a send failure.
     try {
-      await opts.send({ type: 'taskQuestion', question });
+      await savePendingQuestion(question, opts.tasksDir ?? defaultTasksDir());
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      task.evidence.push(`question ${question.id} could not be sent to the extension: ${detail} — the question stays pending and can still be answered`);
-      await saveTask(task, opts.tasksDir);
+      task.evidence.push(`question ${question.id} could not be persisted: ${detail} — the question stays pending in memory only and will not survive a restart`);
     }
+    task.evidence.push(`question ${question.id} at step ${index + 1} of ${task.steps.length}: ${trimmed}`);
+    // Guarded saves (I-2): a takeover pause recorded while the question
+    // was being persisted/delivered wins over these evidence saves.
+    await saveTaskUnlessPausedOrCancelled(task, opts.tasksDir);
+    if (opts.send) {
+      try {
+        await opts.send({ type: 'taskQuestion', question });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        task.evidence.push(`question ${question.id} could not be sent to the extension: ${detail} — the question stays pending and can still be answered`);
+        await saveTaskUnlessPausedOrCancelled(task, opts.tasksDir);
+      }
+    }
+  } catch (error) {
+    if (error instanceof TaskPausedForUserControl || error instanceof TaskCancelledExternally) {
+      // The stored pause/cancel won: this question was never really
+      // asked, so it must not stay pending for a task that is not
+      // paused-question — the resume after Done re-asks at the step.
+      pending.delete(question.id);
+      await forgetPersistedQuestion(question.id, opts.tasksDir);
+    }
+    throw error;
   }
   return question;
 }

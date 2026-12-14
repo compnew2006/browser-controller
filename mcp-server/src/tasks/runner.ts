@@ -526,7 +526,10 @@ async function runTaskSteps(
         // A cancel can land between the save above and `pauseForLogin`'s
         // own load: it refuses a failed record, so the run returns the
         // stored (cancelled) record instead of throwing — the cancel
-        // stands either way, but the run reports it instead of failing on it.
+        // stands either way, but the run reports it instead of failing on
+        // it. A user-control pause landing there throws
+        // `TaskPausedForUserControl` instead, rethrown to `runTask`, which
+        // returns the stored paused record; Done then auto-resumes.
         const stored = await loadTask(id, options.tasksDir).catch(() => null);
         if (stored && stored.state === 'failed') return stored;
         throw error;
