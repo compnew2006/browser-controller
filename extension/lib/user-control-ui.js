@@ -22,7 +22,7 @@ import {
   beginResume, beginTakeover, finishTakeover, markUserControl, userControlFor,
 } from './user-control.js';
 
-const NOTCH_SCRIPT = 'control/user-control-notch.js';
+const NOTCH_SCRIPTS = ['control/user-control-notch-assets.js', 'control/user-control-notch.js'];
 
 /**
  * tabId -> { token, context: {sessionId, agentName, taskId}, phase,
@@ -115,7 +115,7 @@ async function pushUi(tabId, entry, frameId = null, { install = true } = {}) {
   const target = frameId == null ? { tabId, allFrames: true } : { tabId, frameIds: [frameId] };
   try {
     const installed = install
-      ? await chrome.scripting.executeScript({ target, world: 'ISOLATED', files: [NOTCH_SCRIPT] })
+      ? await chrome.scripting.executeScript({ target, world: 'ISOLATED', files: NOTCH_SCRIPTS })
       : [];
     const configured = await chrome.scripting.executeScript({
       target, world: 'ISOLATED', func: configureUi, args: [configFor(entry)],

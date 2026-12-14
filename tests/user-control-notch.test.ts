@@ -14,7 +14,10 @@ import { fileURLToPath } from 'node:url';
  */
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const NOTCH_SOURCE = () => fs.readFileSync(path.join(ROOT, 'extension/control/user-control-notch.js'), 'utf8');
+const NOTCH_SOURCE = () => [
+  'extension/control/user-control-notch-assets.js',
+  'extension/control/user-control-notch.js',
+].map((file) => fs.readFileSync(path.join(ROOT, file), 'utf8')).join('\n');
 
 // ---------------------------------------------------------------------------
 // A small DOM for the injected page script: elements with parents, a closed

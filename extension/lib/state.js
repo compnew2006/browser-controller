@@ -1,8 +1,8 @@
 /**
  * Per-tab state + concurrency instances (extracted from background.js —
  * architecture item: the 2000+ line service worker is now a set of focused ES
- * modules; this one owns ALL mutable cross-handler state so every other
- * module stays stateless-in-itself).
+ * modules; this one owns the mutable cross-handler state, except the
+ * session-owned tab-setting claims in lib/tab-setting-owners.js).
  *
  *   - network buffers are per-tab (capped PER_TAB_CAP). They remain in-memory
  *     debug aids: Chrome can recycle the worker at any moment, and the agent
@@ -21,6 +21,11 @@
 import { TabMutexMap, TabLockMap, TabControlMap } from './tab-concurrency.js';
 import { unpinCdp } from './cdp-session.js';
 import { TASK_ID_PATTERN } from './generated-contract.js';
+import { dropTabSettingOwners } from './tab-setting-owners.js';
+
+export {
+  claimTabSetting, tabSettingOwner, sessionSettingOwners, releaseSessionSettings,
+} from './tab-setting-owners.js';
 
 export const PER_TAB_CAP = 200;
 // Response cap for unbounded result tools (browser_evaluate). browser_text
@@ -160,56 +165,6 @@ export function getTabBuffer(map, tabId) {
     map.set(tabId, arr);
   }
   return arr;
-}
-
-// --- Session-owned tab settings ---------------------------------------------
-// browser_mock rules ('mock'), browser_emulate overrides ('emulation') and browser_logs
-// response bodies ('bodies') outlive the call that set them. The session that set one last
-// owns it: its release (releaseSession) clears it, and a closed tab forgets it. Another
-// session's setting is never touched. Ownership is per tab and kind, so the last setter wins.
-/** @type {Map<number, Map<string, string>>} tabId -> kind -> sessionId */
-const settingOwners = new Map();
-
-/** `sessionId` set `kind` on `tabId`. An anonymous caller (no session) clears the claim: nobody owns it. */
-export function claimTabSetting(tabId, kind, sessionId) {
-  let kinds = settingOwners.get(tabId);
-  if (!kinds) {
-    kinds = new Map();
-    settingOwners.set(tabId, kinds);
-  }
-  if (sessionId) kinds.set(kind, sessionId);
-  else kinds.delete(kind);
-}
-
-/** The session that owns `kind` on `tabId`, or undefined. */
-export function tabSettingOwner(tabId, kind) {
-  return settingOwners.get(tabId)?.get(kind);
-}
-
-/** Every session id that owns a tab setting. */
-export function sessionSettingOwners() {
-  const owners = new Set();
-  for (const kinds of settingOwners.values()) for (const owner of kinds.values()) owners.add(owner);
-  return owners;
-}
-
-/**
- * Take every setting `sessionId` owns, forgetting its claims. Returns [{tabId, kind}] for the
- * caller to clear. Synchronous, like TabLockMap.releaseByOwner.
- * @returns {Array<{tabId: number, kind: string}>}
- */
-export function releaseSessionSettings(sessionId) {
-  const released = [];
-  if (!sessionId) return released;
-  for (const [tabId, kinds] of settingOwners) {
-    for (const [kind, owner] of kinds) {
-      if (owner !== sessionId) continue;
-      kinds.delete(kind);
-      released.push({ tabId, kind });
-    }
-    if (!kinds.size) settingOwners.delete(tabId);
-  }
-  return released;
 }
 
 /**
@@ -600,7 +555,7 @@ export function dropTabState(tabId) {
   const mock = mockByTab.get(tabId);
   mockByTab.delete(tabId);
   mock?.off?.();
-  settingOwners.delete(tabId);
+  dropTabSettingOwners(tabId);
   tabLocks.release(tabId);
   tabControl.release(tabId);
   notifyPersistedSections('dropTab', tabId);

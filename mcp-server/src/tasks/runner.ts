@@ -30,11 +30,11 @@
  * `unknown` (in flight / verification snapshot); a fast Done recorded
  * before the refusal settles reconciles/re-reads and continues once.
  */
-import type { ToolDefinition, ToolHost, ToolResult } from '../tools/types.js';
-import { rawResultOf } from '../tools/types.js';
+import type { ToolDefinition, ToolHost } from '../tools/types.js';
 import { NO_DEFAULT_TAB, TAB_OR_ORIGIN } from '../tools/batch-limits.js';
 import { prepareToolParams } from '../tools/params.js';
 import { loadTask } from './store.js';
+import { boundTabFromCompletedSteps, tabIdFromResult } from './step-tab.js';
 import { acquireResumeClaim, type ResumeClaim } from './resume-claim.js';
 import { TaskCancelledExternally } from './cancel-guard.js';
 import {
@@ -103,32 +103,6 @@ import { ALLOW_MUTATIONS, NAVIGATE_HISTORY_ACTIONS, isMutatingTool, taskAllowsMu
 // Re-exported so existing importers (`tests/tasks/runner.test.ts`) keep
 // importing the classification from the runner, where it used to live.
 export { ALLOW_MUTATIONS, isMutatingTool, taskAllowsMutations };
-
-/** The tab a step's result names: its `tabId`, or the first tab of a `browser_tabs list` result. */
-function tabIdFromResult(result: ToolResult): number | undefined {
-  const raw = rawResultOf(result);
-  if (!raw) return undefined;
-  if (typeof raw.tabId === 'number') return raw.tabId;
-  const tabs = raw.tabs;
-  if (Array.isArray(tabs)) {
-    for (const entry of tabs) {
-      if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>).tabId === 'number') {
-        return (entry as Record<string, unknown>).tabId as number;
-      }
-    }
-  }
-  return undefined;
-}
-
-/** The tab the completed steps already bound, if any — the resume rebind. A step recorded `unknown` executed too, so its tab counts: it is the tab the resume must reconcile — and re-run — on. */
-function boundTabFromCompletedSteps(task: Task): number | undefined {
-  let bound: number | undefined;
-  for (const step of task.steps) {
-    if (step.result?.status !== 'ok' && step.result?.status !== 'unknown') continue;
-    if (typeof step.params.tabId === 'number') bound = step.params.tabId;
-  }
-  return bound;
-}
 
 async function failStep(
   task: Task,
