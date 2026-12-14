@@ -30,6 +30,13 @@ const MAX_PENDING = 200;
 const outbox = new Map();
 /** Keys acked in this worker: reconcile must not resend them on reconnect. */
 const acked = new Set();
+/**
+ * TakeoverIds whose frames belong to a previous daemon instance: queueing
+ * and reconcile are suppressed for them, so a Done press (or a reconnect
+ * resend) during daemon-instance clearing cannot announce the old daemon's
+ * takeover to the new one. Ids are unique per takeover; bounded like acked.
+ */
+const suppressed = new Set();
 let sender = null;
 
 /** The router injects sendJson; it returns false only when the frame did not leave. */
@@ -66,13 +73,19 @@ function trySend(frame) {
  */
 export function queueUserControlEvent(phase, record) {
   if (!record || typeof record.takeoverId !== 'string' || !record.takeoverId) return null;
+  if (suppressed.has(record.takeoverId)) return null;
   if (phase !== 'started' && phase !== 'finished') return null;
   const frame = userControlFrame(phase, record);
   const key = keyOf(frame);
   if (acked.has(key)) return frame;
   if (outbox.has(key)) return { ...outbox.get(key) };
   outbox.set(key, frame);
-  while (outbox.size > MAX_PENDING) outbox.delete(outbox.keys().next().value);
+  while (outbox.size > MAX_PENDING) {
+    // Bounded is right, silent is not: a dropped finished frame can strand
+    // a paused task, so the drop leaves a trace in the worker console.
+    console.warn('[BrowserController] userControl outbox full; dropping oldest frame', outbox.keys().next().value);
+    outbox.delete(outbox.keys().next().value);
+  }
   persistSessionState();
   trySend(frame);
   return { ...frame };
@@ -112,6 +125,7 @@ export function handleUserControlAck(msg) {
  */
 export function resendUserControlEvents() {
   for (const record of serializeUserControlState().records) {
+    if (suppressed.has(record.takeoverId)) continue;
     if (record.phase === 'user' || record.phase === 'resuming') {
       const frame = userControlFrame('started', record);
       if (!outbox.has(keyOf(frame)) && !acked.has(keyOf(frame))) {
@@ -121,12 +135,22 @@ export function resendUserControlEvents() {
     }
   }
   for (const frame of outbox.values()) {
+    if (suppressed.has(frame.takeoverId)) continue;
     if (!trySend(frame)) break;
   }
 }
 
-/** A new daemon instance adopted: its predecessor's frames must not reach it. */
+/**
+ * A new daemon instance adopted: its predecessor's frames must not reach
+ * it. Unacked frames are dropped and every live takeover (plus any frame
+ * already queued) is suppressed, so neither the reconnect resend nor a
+ * Done/finish during the clearing window can re-queue one. Runs
+ * synchronously at adoption, before the hello ack and any resend.
+ */
 export function dropUserControlEvents() {
+  for (const record of serializeUserControlState().records) suppressed.add(record.takeoverId);
+  for (const frame of outbox.values()) suppressed.add(frame.takeoverId);
+  while (suppressed.size > MAX_PENDING) suppressed.delete(suppressed.values().next().value);
   acked.clear();
   if (!outbox.size) return;
   outbox.clear();

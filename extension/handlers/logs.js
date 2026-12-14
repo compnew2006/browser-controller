@@ -3,6 +3,13 @@
  *   console  the page's console calls and uncaught errors (Runtime replay, lib/browser-log.js)
  *   network  the tab's requests (webRequest buffer, lib/network-capture.js), no debugger needed
  *   requestId  one request in full; bodies (CDP Network, opt-in) add the response body
+ *
+ * User control suspends observation (design 2026-12-14): body capture
+ * neither fetches nor stores bodies from the human window and resumes after
+ * Done (suspend, not teardown — starting/stopping it mid-window is refused),
+ * the network buffer stores nothing from the window (events.js), and the
+ * console replay withholds entries timestamped inside it, so the first
+ * browser_logs after Done cannot read the human step back.
  */
 import { resolveTab } from '../lib/page-exec.js';
 import { networkByTab, bodyCaptureByTab, getTabBuffer, PER_TAB_CAP, BODY_CAPTURE_PIN } from '../lib/state.js';
@@ -10,6 +17,8 @@ import { withCdp, subscribeCdpEvents, pinCdp, unpinCdp, isCdpPinned } from '../l
 import { collectPageConsole } from '../lib/browser-log.js';
 import { listView } from '../lib/network-capture.js';
 import { createBodyCapture, MAX_BODIES } from '../lib/response-bodies.js';
+import { userControlFor, wasUserControlledAt } from '../lib/user-control.js';
+import { assertNotUserControlled } from '../lib/user-control-gate.js';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -52,7 +61,7 @@ async function withDebugger(tabId, fn) {
   try {
     return await withCdp(tabId, (send) => { attached = true; return fn(send); });
   } catch (err) {
-    if (attached) throw err;
+    if (attached || err?.code === 'USER_IN_CONTROL') throw err;
     throw new Error(`DEBUGGER_UNAVAILABLE: cannot attach the debugger to tab ${tabId} (${err?.message || err}).`, { cause: err });
   }
 }
@@ -77,7 +86,13 @@ async function startBodyCapture(tabId) {
   await withDebugger(tabId, async (send) => {
     let cap = bodyCaptureByTab.get(tabId);
     if (!cap) {
-      cap = { bodies: createBodyCapture({ getBody: (requestId) => send('Network.getResponseBody', { requestId }) }), unsubscribe: null };
+      cap = {
+        bodies: createBodyCapture({
+          getBody: (requestId) => send('Network.getResponseBody', { requestId }),
+          suspended: () => !!userControlFor(tabId),
+        }),
+        unsubscribe: null,
+      };
       bodyCaptureByTab.set(tabId, cap);
     }
     cap.unsubscribe = subscribeCdpEvents(tabId, (method, p) => {
@@ -85,6 +100,9 @@ async function startBodyCapture(tabId) {
     });
     try {
       await send('Network.enable', {});
+      // A zombie setup gated on Network.enable while the user took control
+      // must not leave a live (unclaimed) capture behind the freeze.
+      assertNotUserControlled(tabId);
     } catch (err) {
       cap.unsubscribe();
       cap.unsubscribe = null;
@@ -252,6 +270,9 @@ export async function handleLogs(params = {}) {
   const limit = params.limit ?? DEFAULT_LIMIT;
   checkParams({ kind, filter, limit, clear, bodies, requestId, since, all });
   await resolveTab(tabId);
+  // Reading, starting, and stopping capture are agent acts on the tab; the
+  // router gate refuses new calls, this stops a zombie's later steps.
+  assertNotUserControlled(tabId);
   if (requestId != null) return requestDetail(tabId, requestId, bodies);
 
   if (bodies === true) await startBodyCapture(tabId);
@@ -268,7 +289,9 @@ export async function handleLogs(params = {}) {
       (fn) => subscribeCdpEvents(tabId, fn),
       { clear, levels: errors ? ERROR_LEVELS : null, max: CONSOLE_SCAN },
     ));
-    const matched = all.filter((m) => !needle || m.text.toLowerCase().includes(needle));
+    const matched = all
+      .filter((m) => !wasUserControlledAt(tabId, m.timestamp))
+      .filter((m) => !needle || m.text.toLowerCase().includes(needle));
     const picked = matched.slice(-limit);
     sections.push(section('console', picked.map((m) => consoleLines(m)), matched.length - picked.length, limit));
     out.messages = picked;

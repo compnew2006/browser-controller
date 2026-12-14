@@ -26,6 +26,18 @@ let attachFails = false;
 
 const { handleMock, MAX_MOCK_RULES, MAX_MOCK_BODY, fulfillParams, urlMatches } = await import('../extension/handlers/mock.js');
 const { detachCdp } = await import('../extension/lib/cdp-session.js');
+const { beginTakeover, markUserControl, beginResume, finishTakeover, forgetUserControl } =
+  await import('../extension/lib/user-control.js');
+
+function takeControl(tabId: number) {
+  const begun = beginTakeover(tabId, { sessionId: 's1' })!;
+  return markUserControl(tabId, begun.takeoverId)!;
+}
+function finishControl(tabId: number) {
+  const record = beginTakeover(tabId, { sessionId: 's1' })!;
+  beginResume(tabId, record.takeoverId);
+  return finishTakeover(tabId, record.takeoverId)!;
+}
 
 const APP = 'https://app.test/';
 const b64 = (s: string) => Buffer.from(s).toString('base64');
@@ -95,6 +107,8 @@ describe('fulfillParams (the answer to a paused request)', () => {
 describe('browser_mock rules (Fetch domain, one tab)', () => {
   beforeEach(async () => {
     vi.useFakeTimers();
+    forgetUserControl(15);
+    forgetUserControl(16);
     await handleMock({ tabId: 15, rules: [] });
     await handleMock({ tabId: 16, rules: [] });
     await detachCdp(15);
@@ -221,6 +235,68 @@ describe('browser_mock rules (Fetch domain, one tab)', () => {
       await expect(handleMock({ tabId: 15, rules: rules as any })).rejects.toThrow(error);
     }
     expect(await listed(15)).toMatch(/^1 rule active on tab 15:\n1\. \/keep → 200 \(0 hits\)$/);
+  });
+
+  it('suspends pre-existing rules during user control (requests continue untouched) and resumes after Done', async () => {
+    await handleMock({
+      tabId: 15,
+      rules: [{ match: '/api/login', body: '{"mocked":true}' }, { match: 'ads.test', block: true }],
+    });
+    await pause(15, 'before', `${APP}api/login`);
+    expect(commands(15, 'Fetch.fulfillRequest').map((p) => p.requestId)).toEqual(['before']);
+    sent.length = 0;
+    takeControl(15);
+    await pause(15, 'user-login', `${APP}api/login`);
+    await pause(15, 'user-ads', 'https://ads.test/pixel');
+    // The human's own traffic is neither fulfilled nor blocked, and hits do not move.
+    expect(commands(15, 'Fetch.fulfillRequest')).toEqual([]);
+    expect(commands(15, 'Fetch.failRequest')).toEqual([]);
+    expect(commands(15, 'Fetch.continueRequest').map((p) => p.requestId)).toEqual(['user-login', 'user-ads']);
+    finishControl(15);
+    expect(await listed(15)).toContain('1. /api/login → 200 (1 hit)');
+    await pause(15, 'after', `${APP}api/login`);
+    expect(commands(15, 'Fetch.fulfillRequest').map((p) => p.requestId)).toEqual(['after']);
+    expect(await listed(15)).toContain('1. /api/login → 200 (2 hits)');
+  });
+
+  it('refuses to replace or clear rules during user control, so a zombie setup cannot install unclaimed rules', async () => {
+    await handleMock({ tabId: 15, rules: [{ match: '/keep', body: 'kept' }] });
+    takeControl(15);
+    await expect(handleMock({ tabId: 15, rules: [{ match: '/new', body: 'new' }] }))
+      .rejects.toThrow(/^USER_IN_CONTROL: The user is controlling tab 15\./);
+    await expect(handleMock({ tabId: 15, rules: [] }))
+      .rejects.toThrow(/^USER_IN_CONTROL: The user is controlling tab 15\./);
+    await expect(handleMock({ tabId: 15 }))
+      .rejects.toThrow(/^USER_IN_CONTROL: The user is controlling tab 15\./);
+    finishControl(15);
+    expect(await listed(15)).toContain('/keep');
+    await pause(15, 'kept', `${APP}keep`);
+    expect(commands(15, 'Fetch.fulfillRequest').map((p) => p.requestId)).toEqual(['kept']);
+  });
+
+  it('rolls back a zombie attach that finishes enabling Fetch after the takeover began', async () => {
+    let releaseEnable!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseEnable = resolve; });
+    const original = (globalThis as any).chrome.debugger.sendCommand;
+    (globalThis as any).chrome.debugger.sendCommand = async (target: any, method: string, params: any) => {
+      if (target.tabId === 16 && method === 'Fetch.enable') await gate;
+      return original(target, method, params);
+    };
+    try {
+      const zombie = handleMock({ tabId: 16, rules: [{ match: '/api/', body: '{}' }] });
+      const settled = zombie.then(() => 'resolved', (err: Error) => err.message);
+      await vi.advanceTimersByTimeAsync(0);
+      takeControl(16);
+      releaseEnable();
+      expect(await settled).toMatch(/^USER_IN_CONTROL: The user is controlling tab 16\./);
+      // The interception the zombie switched on is switched back off; nothing is stored.
+      expect(commands(16, 'Fetch.disable')).toHaveLength(1);
+      finishControl(16);
+      expect(await listed(16)).toBe('no rules on tab 16');
+    } finally {
+      (globalThis as any).chrome.debugger.sendCommand = original;
+      forgetUserControl(16);
+    }
   });
 
   it('exactly the limits are accepted: 50 rules, a 20000-char body', async () => {

@@ -14,6 +14,9 @@ const listeners = vi.hoisted(() => ({
   removed: [] as Array<(...args: any[]) => any>,
   replaced: [] as Array<(...args: any[]) => any>,
   committed: [] as Array<(...args: any[]) => any>,
+  webRequest: {} as Record<string, (...args: any[]) => any>,
+  createdTarget: null as null | ((...args: any[]) => any),
+  debuggerEvent: null as null | ((...args: any[]) => any),
 }));
 
 vi.mock('../extension/lib/connection.js', () => ({
@@ -59,7 +62,7 @@ let debuggerImpl: (target: any, method: string, params: any) => Promise<any> = a
     getFrame: async () => ({ frameId: 0, documentId: 'doc-0', url: 'https://example.com/page' }),
     getAllFrames: async () => [{ frameId: 0, documentId: 'doc-0', url: 'https://example.com/page' }],
     onCommitted: { addListener: (fn: any) => { listeners.committed.push(fn); } },
-    onCreatedNavigationTarget: { addListener: () => {} },
+    onCreatedNavigationTarget: { addListener: (fn: any) => { listeners.createdTarget = fn; } },
   },
   scripting: {
     executeScript: async (opts: any) => {
@@ -80,10 +83,10 @@ let debuggerImpl: (target: any, method: string, params: any) => Promise<any> = a
   },
   alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
   webRequest: {
-    onBeforeRequest: { addListener: () => {} },
-    onSendHeaders: { addListener: () => {} },
-    onCompleted: { addListener: () => {} },
-    onErrorOccurred: { addListener: () => {} },
+    onBeforeRequest: { addListener: (fn: any) => { listeners.webRequest.before = fn; } },
+    onSendHeaders: { addListener: (fn: any) => { listeners.webRequest.send = fn; } },
+    onCompleted: { addListener: (fn: any) => { listeners.webRequest.completed = fn; } },
+    onErrorOccurred: { addListener: (fn: any) => { listeners.webRequest.error = fn; } },
   },
   debugger: {
     attach: async () => {},
@@ -92,13 +95,14 @@ let debuggerImpl: (target: any, method: string, params: any) => Promise<any> = a
       debuggerCalls.push({ tabId: target.tabId, method, params });
       return debuggerImpl(target, method, params);
     },
-    onEvent: { addListener: () => {} },
+    onEvent: { addListener: (fn: any) => { listeners.debuggerEvent = fn; } },
     onDetach: { addListener: () => {} },
   },
 };
 
 const { handleMessage } = await import('../extension/dispatch/router.js');
-const { tabLocks, tabControl, taskLockShields, wedgedTabs } = await import('../extension/lib/state.js');
+const { tabLocks, tabControl, taskLockShields, wedgedTabs, networkByTab, bodyCaptureByTab, tabSettingOwner } =
+  await import('../extension/lib/state.js');
 const {
   beginTakeover, markUserControl, beginResume, finishTakeover, userControlFor, forgetUserControl,
 } = await import('../extension/lib/user-control.js');
@@ -106,7 +110,9 @@ const { handleUserControlMessage, forgetUserControlUi, userControlUiFor, registe
   await import('../extension/lib/user-control-ui.js');
 const overlay = await import('../extension/lib/overlay.js');
 const { registerEventListeners } = await import('../extension/events.js');
-const { ensureCdp, sendAttached } = await import('../extension/lib/cdp-session.js');
+const { ensureCdp, sendAttached, getOpenDialog, takeFileChooser } = await import('../extension/lib/cdp-session.js');
+const { handleNavigate } = await import('../extension/handlers/navigation.js');
+const { handleTabs } = await import('../extension/handlers/tabs.js');
 const { pendingUserControlEvents, resendUserControlEvents } = await import('../extension/lib/user-control-events.js');
 
 const flush = (ms = 60) => new Promise((r) => setTimeout(r, ms));
@@ -151,7 +157,8 @@ beforeEach(async () => {
   tabControl.clear();
   taskLockShields.clear();
   wedgedTabs.clear();
-  for (const tabId of [3, 4, 5]) { forgetUserControl(tabId); forgetUserControlUi(tabId); }
+  for (const tabId of [3, 4, 5, 7]) { forgetUserControl(tabId); forgetUserControlUi(tabId); }
+  listeners.debuggerEvent?.({ tabId: 3 }, 'Page.javascriptDialogClosed', {});
   for (const pending of pendingUserControlEvents()) {
     await handleMessage({ type: 'userControlAck', takeoverId: pending.takeoverId, phase: pending.phase, ok: true });
   }
@@ -484,6 +491,220 @@ describe('CDP input gate', () => {
       .rejects.toThrow(exactError(3));
     finishTakeover(3, begun.takeoverId);
     await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 1, y: 1, button: 'left' });
+  });
+
+  it('refuses mutating/observing non-input CDP during user control, cleanup allowlist still passes', async () => {
+    const send = await ensureCdp(3);
+    takeControl(3, 's1');
+    const blocked: Array<[string, any]> = [
+      ['Fetch.enable', { patterns: [{ urlPattern: '*' }] }],
+      ['Fetch.fulfillRequest', { requestId: 'x', responseCode: 200 }],
+      ['Fetch.failRequest', { requestId: 'x', errorReason: 'BlockedByClient' }],
+      ['Network.enable', {}],
+      ['Network.getResponseBody', { requestId: 'x' }],
+      ['Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 }],
+      ['Runtime.enable', {}],
+      ['Runtime.evaluate', { expression: 'document.title' }],
+      ['Runtime.callFunctionOn', { objectId: '1', functionDeclaration: '() => 1' }],
+      ['Runtime.discardConsoleEntries', {}],
+      ['Page.enable', {}],
+      ['Page.handleJavaScriptDialog', { accept: true }],
+      ['Page.captureScreenshot', {}],
+      ['Page.getLayoutMetrics', {}],
+      ['Page.startScreencast', {}],
+      ['Page.setInterceptFileChooserDialog', { enabled: true, cancel: true }],
+      ['Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false }],
+      ['Emulation.setFocusEmulationEnabled', { enabled: true }],
+      ['Emulation.setCPUThrottlingRate', { rate: 4 }],
+      ['Emulation.setGeolocationOverride', { latitude: 1, longitude: 2, accuracy: 1 }],
+      ['Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] }],
+      ['Emulation.setUserAgentOverride', { userAgent: 'Zombie' }],
+      ['DOM.getDocument', {}],
+      ['DOM.setFileInputFiles', { files: ['/tmp/x'], objectId: '1' }],
+      ['CSS.enable', {}],
+      ['Debugger.enable', {}],
+      ['Debugger.setSkipAllPauses', { skip: true }],
+    ];
+    debuggerCalls.length = 0;
+    for (const [method, params] of blocked) {
+      await expect(send(method, params), method).rejects.toThrow(exactError(3));
+      await expect(sendAttached(3, method, params), `attached ${method}`).rejects.toThrow(exactError(3));
+    }
+    expect(debuggerCalls).toEqual([]);
+    const cleanup: Array<[string, any]> = [
+      ['Fetch.continueRequest', { requestId: 'x' }],
+      ['Fetch.disable', {}],
+      ['Network.disable', {}],
+      ['Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }],
+      ['Runtime.disable', {}],
+      ['Runtime.releaseObjectGroup', { objectGroup: 'g' }],
+      ['Page.setInterceptFileChooserDialog', { enabled: false }],
+      ['Page.stopScreencast', {}],
+      ['Emulation.clearDeviceMetricsOverride', {}],
+      ['Emulation.clearGeolocationOverride', {}],
+      ['Emulation.setCPUThrottlingRate', { rate: 1 }],
+      ['Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: '' }, { name: 'prefers-reduced-motion', value: '' }] }],
+      ['Emulation.setUserAgentOverride', { userAgent: '' }],
+      ['Emulation.setFocusEmulationEnabled', { enabled: false }],
+      ['CSS.disable', {}],
+      ['DOM.disable', {}],
+      ['Debugger.disable', {}],
+      ['Debugger.setSkipAllPauses', { skip: false }],
+    ];
+    for (const [method, params] of cleanup) await send(method, params);
+    expect(debuggerCalls.map((c) => c.method)).toEqual(cleanup.map(([m]) => m));
+    finishControl(3);
+  });
+
+  it('ensureCdp refuses a first attach (banner, Page.enable, focus/viewport setup) during user control', async () => {
+    tabStore.set(7, { id: 7, windowId: 1, url: 'https://example.com/seven', title: 'Seven', active: false });
+    takeControl(7, 's1');
+    debuggerCalls.length = 0;
+    await expect(ensureCdp(7)).rejects.toThrow(exactError(7));
+    expect(debuggerCalls.filter((c) => c.tabId === 7)).toEqual([]);
+    finishControl(7);
+    const send = await ensureCdp(7); // attaches cleanly once the user is done
+    await send('Runtime.evaluate', { expression: '1' });
+    expect(debuggerCalls.some((c) => c.tabId === 7 && c.method === 'Runtime.evaluate')).toBe(true);
+  });
+
+  it('does not record dialogs or file choosers that open during user control', async () => {
+    takeControl(3, 's1');
+    listeners.debuggerEvent!({ tabId: 3 }, 'Page.javascriptDialogOpening',
+      { type: 'alert', message: 'USER-WINDOW-DIALOG', url: 'https://example.com/page' });
+    listeners.debuggerEvent!({ tabId: 3 }, 'Page.fileChooserOpened', { frameId: 'f1', mode: 'selectSingle' });
+    finishControl(3);
+    expect(getOpenDialog(3)).toBeNull();
+    expect(takeFileChooser(3)).toBeNull();
+    listeners.debuggerEvent!({ tabId: 3 }, 'Page.javascriptDialogOpening',
+      { type: 'alert', message: 'after', url: 'https://example.com/page' });
+    expect(getOpenDialog(3)?.message).toBe('after');
+    listeners.debuggerEvent!({ tabId: 3 }, 'Page.javascriptDialogClosed', {});
+  });
+});
+
+describe('observation suspension and zombie steps (Task 3 fix I1/I2)', () => {
+  it('network buffer stores nothing from the user-control window, even a request completing after Done', async () => {
+    networkByTab.delete(3);
+    tabLocks.lock(3, 's1');
+    const drive = (requestId: string, url: string, phase: 'start' | 'finish') => {
+      const base = { requestId, tabId: 3, method: 'POST', url, type: 'xmlhttprequest', timeStamp: Date.now() };
+      if (phase === 'start') {
+        listeners.webRequest.before({ ...base, requestBody: { formData: { password: ['hunter2'] } } });
+        listeners.webRequest.send({ ...base, requestHeaders: [{ name: 'Cookie', value: 'session=x' }] });
+      } else {
+        listeners.webRequest.completed({ ...base, statusCode: 200, responseHeaders: [] });
+      }
+    };
+    drive('a1', 'https://example.com/before-window', 'start');
+    drive('a1', 'https://example.com/before-window', 'finish');
+    takeControl(3, 's1');
+    drive('u1', 'https://example.com/user-window-login', 'start');
+    drive('u1', 'https://example.com/user-window-login', 'finish');
+    drive('u2', 'https://example.com/user-window-slow', 'start');
+    finishControl(3);
+    drive('u2', 'https://example.com/user-window-slow', 'finish');
+    await handleMessage({
+      id: 'net1', tool: 'browser_logs', params: { tabId: 3, kind: 'network', all: true }, sessionId: 's1',
+    });
+    await flush(120);
+    const reply = frame('net1')!;
+    expect(reply.success).toBe(true);
+    expect(reply.result.text).toContain('before-window');
+    expect(reply.result.text).not.toContain('user-window');
+    expect(JSON.stringify(reply.result)).not.toContain('user-window');
+    networkByTab.delete(3);
+  });
+
+  it('a zombie navigate gated before its tabs.update step never navigates the tab after takeover', async () => {
+    const chromeAny = (globalThis as any).chrome;
+    const originalGet = chromeAny.tabs.get;
+    const originalUpdate = chromeAny.tabs.update;
+    const updates: any[] = [];
+    let getCalls = 0;
+    let releaseGet!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseGet = resolve; });
+    chromeAny.tabs.get = async (id: number) => {
+      getCalls += 1;
+      if (getCalls === 2) await gate; // the currentTab read just before the hash update
+      return tabStore.get(id);
+    };
+    chromeAny.tabs.update = async (id: number, props: any) => { updates.push([id, props]); return {}; };
+    try {
+      const controller = new AbortController();
+      const zombie = handleNavigate(
+        { tabId: 3, url: 'https://example.com/page#next' }, 's1', 'Vitest', controller.signal,
+      );
+      const settled = zombie.then(() => 'resolved', (err: Error) => err.message);
+      await flush(30);
+      takeControl(3, 's1');
+      controller.abort(new Error(exactError(3)));
+      releaseGet();
+      expect(await settled).toMatch(/^USER_IN_CONTROL: The user is controlling tab 3\./);
+      expect(updates).toEqual([]);
+    } finally {
+      chromeAny.tabs.get = originalGet;
+      chromeAny.tabs.update = originalUpdate;
+      finishControl(3);
+    }
+  });
+
+  it('a zombie tabs-close gated on resolveTab never removes the tab after takeover', async () => {
+    const chromeAny = (globalThis as any).chrome;
+    const originalGet = chromeAny.tabs.get;
+    const originalRemove = chromeAny.tabs.remove;
+    const removed: number[] = [];
+    let releaseGet!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseGet = resolve; });
+    chromeAny.tabs.get = async (id: number) => { await gate; return tabStore.get(id); };
+    chromeAny.tabs.remove = async (id: number) => { removed.push(id); };
+    try {
+      const zombie = handleTabs({ action: 'close', tabId: 3 }, 's1', 'Vitest');
+      const settled = zombie.then(() => 'resolved', (err: Error) => err.message);
+      await flush(20);
+      takeControl(3, 's1');
+      releaseGet();
+      expect(await settled).toMatch(/^USER_IN_CONTROL: The user is controlling tab 3\./);
+      expect(removed).toEqual([]);
+    } finally {
+      chromeAny.tabs.get = originalGet;
+      chromeAny.tabs.remove = originalRemove;
+      finishControl(3);
+    }
+  });
+
+  it('a tab the user opens from the controlled tab is not locked to the agent or focus-stolen', async () => {
+    tabLocks.lock(3, 's1');
+    takeControl(3, 's1');
+    await listeners.createdTarget!({ sourceTabId: 3, tabId: 9 });
+    await flush(20);
+    expect(tabLocks.owner(9)).toBeUndefined();
+    finishControl(3);
+  });
+
+  it('a setting a zombie installed before the freeze is claimed, so session release clears it', async () => {
+    let releaseRuntime!: () => void;
+    debuggerImpl = async (_target, method) => {
+      if (method === 'Runtime.enable') await new Promise<void>((resolve) => { releaseRuntime = resolve; });
+      return {};
+    };
+    const call = handleMessage({
+      id: 'z1', tool: 'browser_logs', params: { tabId: 3, bodies: true }, sessionId: 's1',
+    });
+    await flush(80); // body capture installed; console collect gated on Runtime.enable
+    takeControl(3, 's1');
+    await flush(20);
+    expect(frame('z1')).toMatchObject({ success: false, error: exactError(3) });
+    releaseRuntime();
+    await call;
+    await flush(250); // zombie settles (console settle), mutex releases
+    expect(bodyCaptureByTab.get(3)?.unsubscribe).toBeTruthy();
+    expect(tabSettingOwner(3, 'bodies')).toBe('s1');
+    finishControl(3);
+    await handleMessage({ type: 'releaseSession', sessionId: 's1' });
+    await flush(20);
+    expect(bodyCaptureByTab.has(3)).toBe(false);
+    expect(tabSettingOwner(3, 'bodies')).toBeUndefined();
   });
 });
 

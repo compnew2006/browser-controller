@@ -30,6 +30,17 @@ const byTab = new Map();
  * @type {Map<number, object>}
  */
 const lastFinishedByTab = new Map();
+/**
+ * Finished user-control windows per tab, in memory only (bounded): deferred
+ * observation must not reach back into them. The console replay Chrome keeps
+ * for the current document is filtered against these after Done
+ * (handlers/logs.js); live records are the open window. A worker recycle
+ * loses finished windows — the network/body buffers are in-memory too, and a
+ * restored live record still covers its own window from its startedAt.
+ * @type {Map<number, Array<{startedAt: number, finishedAt: number}>>}
+ */
+const windowsByTab = new Map();
+const MAX_WINDOWS_PER_TAB = 20;
 /** @type {Map<string, Set<Function>>} takeoverId -> waiter resolvers */
 const waitersByTakeover = new Map();
 /** Highest epoch ever issued or restored; the next takeover gets epoch + 1. */
@@ -73,6 +84,10 @@ function settleWaiters(record, reason) {
 function endRecord(record, reason) {
   byTab.delete(record.tabId);
   record.finishedAt = Date.now();
+  const windows = windowsByTab.get(record.tabId) ?? [];
+  windows.push({ startedAt: record.startedAt, finishedAt: record.finishedAt });
+  while (windows.length > MAX_WINDOWS_PER_TAB) windows.shift();
+  windowsByTab.set(record.tabId, windows);
   settleWaiters(record, reason);
   persistSessionState();
   return copy(record);
@@ -120,6 +135,21 @@ export function userControlFor(tabId) {
 /** True while the user holds (or is taking/returning) input control of the tab. */
 export function isUserControlled(tabId) {
   return byTab.has(tabId);
+}
+
+/**
+ * Was the tab user-controlled at `timestamp` (ms epoch)? The live record is
+ * the open window; finished windows are remembered above. Callers filtering
+ * deferred reads (console replay) drop entries inside a window: the agent
+ * must not observe the human step after the fact either.
+ */
+export function wasUserControlledAt(tabId, timestamp) {
+  if (!Number.isFinite(timestamp)) return false;
+  const live = byTab.get(tabId);
+  if (live && timestamp >= live.startedAt) return true;
+  return (windowsByTab.get(tabId) ?? []).some(
+    (window) => timestamp >= window.startedAt && timestamp <= window.finishedAt,
+  );
 }
 
 /** Guarded phase change; null when the takeover is gone, stale, or not in `from`. */
@@ -251,6 +281,11 @@ export function moveUserControl(fromTabId, toTabId) {
   byTab.delete(fromTabId);
   record.tabId = toTabId;
   byTab.set(toTabId, record);
+  const windows = windowsByTab.get(fromTabId);
+  if (windows) {
+    windowsByTab.delete(fromTabId);
+    windowsByTab.set(toTabId, [...(windowsByTab.get(toTabId) ?? []), ...windows].slice(-MAX_WINDOWS_PER_TAB));
+  }
   lastFinishedByTab.delete(toTabId);
   persistSessionState();
   return copy(record);

@@ -268,6 +268,9 @@ export function registerEventListeners() {
   // blocked, aborted, CORS…) arrive through onErrorOccurred.
   const capture = createNetworkCapture({
     store: (tabId, entry) => pushNetworkEntry(getTabBuffer(networkByTab, tabId), entry),
+    // User control: the buffer stores nothing from the human window, so a
+    // post-Done browser_logs cannot read the login/verification traffic.
+    suspended: (tabId) => !!userControlFor(tabId),
   });
   const allUrls = { urls: ["<all_urls>"] };
   // requestBody: POST/PUT payloads reach onBeforeRequest (a bounded, redacted preview is kept).
@@ -368,6 +371,9 @@ function watchOpenedTabs() {
     active.set(windowId, { current: tabId, previous: was?.current ?? null });
   });
   chrome.webNavigation.onCreatedNavigationTarget.addListener(async ({ sourceTabId, tabId }) => {
+    // The user opened this tab from the tab they control: it is theirs, not
+    // the agent's — do not lock it to the agent or steal focus back.
+    if (userControlFor(sourceTabId)) return;
     const owner = tabLocks.owner(sourceTabId);
     if (owner === undefined) return;
     try {

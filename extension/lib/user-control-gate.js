@@ -1,7 +1,7 @@
 /**
  * The agent freeze during user control (design 2026-12-14, Task 3): the
  * refusal every tab-targeted call gets while the user holds the tab, the
- * active-call registry a takeover interrupts, and the CDP input gate.
+ * active-call registry a takeover interrupts, and the CDP gate.
  *
  * The router consults gateRefusal() before the mutex/dispatch and again
  * inside the mutex, so a queued call is refused when it reaches the front.
@@ -25,7 +25,7 @@
  * by the owning session, and the takeoverId is not theirs to learn.
  */
 import { ERROR_CODES } from './generated-contract.js';
-import { registerCdpInputGate } from './cdp-session.js';
+import { registerCdpGate } from './cdp-session.js';
 import { tabLockedMessage } from './tab-concurrency.js';
 import {
   registerUserControlFreezeHook, userControlFor, userControlGate,
@@ -208,16 +208,72 @@ function isInputRelease(method, params) {
 }
 
 /**
- * The CDP input gate (registered into lib/cdp-session.js below):
- * while a takeover is pending, active, or resuming, agent Input.* dispatch
- * is refused except releases — the agent cannot click, type, or press Done.
- * Non-input CDP (cleanup, detach-adjacent commands) is not this gate's
- * business; the router gate + abort + result suppression cover observation.
+ * CDP that only undoes agent machinery, allowed while the user controls the
+ * tab so cleanup (session release, a zombie's finally, mock/body teardown)
+ * can still run: input releases, letting a paused request through untouched,
+ * switching a domain/interception/screencast off, and clearing an override
+ * back to the page's own values. Everything else — observing (evaluate,
+ * screenshot, getResponseBody, console replay), mutating (dialog answer,
+ * file-input files, emulation overrides), or installing machinery that
+ * would act/observe later (Fetch/Network/Runtime/Page enable, file-chooser
+ * interception on) — is refused. The list is default-deny on purpose: a
+ * method nobody classified must not reach the user's tab.
  */
-export function userControlInputGate(tabId, method, params) {
-  if (typeof method !== 'string' || !method.startsWith('Input.') || isInputRelease(method, params)) return null;
+function isCleanupCdp(method, params) {
+  if (isInputRelease(method, params)) return true;
+  if (method.endsWith('.disable')) return true; // Fetch/Network/Runtime/CSS/DOM/Debugger/…
+  switch (method) {
+    case 'Fetch.continueRequest': // the paused request goes on exactly as sent
+    case 'Runtime.releaseObjectGroup':
+    case 'Page.stopScreencast':
+      return true;
+    case 'Page.setInterceptFileChooserDialog':
+    case 'Emulation.setFocusEmulationEnabled':
+      return params?.enabled === false;
+    case 'Emulation.clearDeviceMetricsOverride':
+    case 'Emulation.clearGeolocationOverride':
+      return true;
+    case 'Emulation.setCPUThrottlingRate':
+      return Number.isFinite(params?.rate) && params.rate <= 1;
+    case 'Emulation.setUserAgentOverride':
+      return params?.userAgent === '';
+    case 'Emulation.setEmulatedMedia':
+      return Array.isArray(params?.features)
+        && params.features.every((feature) => feature?.value === '');
+    case 'Network.emulateNetworkConditions': // the "none" preset: throttling off
+      return params?.offline === false && params?.latency === 0
+        && params?.downloadThroughput === -1 && params?.uploadThroughput === -1;
+    case 'Debugger.setSkipAllPauses':
+      return params?.skip === false;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The CDP gate (registered into lib/cdp-session.js below): while a takeover
+ * is pending, active, or resuming, agent CDP is refused except the cleanup
+ * allowlist above — a handler that ignores its abort signal (a zombie) can
+ * neither click/type, press Done, answer the user's dialog, install
+ * mock/body/emulation machinery, nor observe the tab with its later steps.
+ * New calls are already refused by the router gate; this is the backstop
+ * for steps not yet sent when the freeze landed.
+ */
+export function userControlCdpGate(tabId, method, params) {
+  if (typeof method !== 'string' || isCleanupCdp(method, params)) return null;
   const record = userControlFor(tabId);
   return record ? userInControlError(record, { started: true }) : null;
+}
+
+/**
+ * Commit guard for handlers that store tab settings (mock rules, body
+ * capture, navigate steps): a zombie that was gated mid-handler must not
+ * commit its change after the freeze, or the setting would be live after
+ * Done and owned by nobody. Throws the exact USER_IN_CONTROL error.
+ */
+export function assertNotUserControlled(tabId) {
+  const record = userControlFor(tabId);
+  if (record) throw userInControlError(record, { started: true });
 }
 
 export { isInputRelease };
@@ -225,4 +281,4 @@ export { isInputRelease };
 // Registered on import (overlay/router/tabs all import this module, so the
 // gate is live before any handler can dispatch): cdp-session cannot import
 // this module back without cycling through state.js.
-registerCdpInputGate(userControlInputGate);
+registerCdpGate(userControlCdpGate);

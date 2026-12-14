@@ -10,7 +10,7 @@ import { tabLockedMessage } from '../lib/tab-concurrency.js';
 import { ensureTaskLockShield } from '../lib/overlay.js';
 import { isPrivateVaultTab, isPrivateVaultUrl } from '../lib/vault-actions.js';
 import { userControlFor } from '../lib/user-control.js';
-import { gateRefusal } from '../lib/user-control-gate.js';
+import { assertNotUserControlled, gateRefusal } from '../lib/user-control-gate.js';
 
 /**
  * A locked tab belongs to its owner session: closing or focusing it from another session
@@ -133,6 +133,7 @@ export async function handleTabs(params, sessionId, agentName, _signal, _inputAc
       if (refused) throw refused;
       refuseLocked(id, sessionId);
       await resolveTab(id);
+      assertNotUserControlled(id); // a zombie close must not remove the user's tab
       await chrome.tabs.remove(id);
       releaseTabUi(id); // release + persist + shield removal
       return { success: true, text: `closed tab ${id}`, closed: id };
@@ -143,6 +144,7 @@ export async function handleTabs(params, sessionId, agentName, _signal, _inputAc
       if (refused) throw refused;
       refuseLocked(id, sessionId);
       const tab = await resolveTab(id);
+      assertNotUserControlled(id); // a zombie focus must not steal the user's tab
       await chrome.tabs.update(id, { active: true });
       // Its window comes to the front too (OS focus).
       if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});

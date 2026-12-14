@@ -157,15 +157,23 @@ export function summarizeRequestBody(body) {
 
 /**
  * Listener bodies for chrome.webRequest. `store(tabId, entry)` receives each
- * finished request (completed or failed) of a real tab.
+ * finished request (completed or failed) of a real tab. `suspended(tabId)`
+ * (user control) stores nothing from the human window: a request that starts
+ * while suspended is dropped whole — body preview never even summarized —
+ * even if it completes after Done, and one that completes while suspended
+ * is dropped at finish. Requests from before the window that complete after
+ * Done are the agent era's own and are kept.
  */
-export function createNetworkCapture({ store }) {
+export function createNetworkCapture({ store, suspended = null }) {
   const pending = new Map(); // requestId → { start, requestHeaders, requestBody }
+  const dropped = new Set(); // requestIds that started while suspended
 
   function finish(d, outcome) {
     const started = pending.get(d.requestId);
     pending.delete(d.requestId);
+    if (dropped.delete(d.requestId)) return;
     if (d.tabId == null || d.tabId < 0) return; // service workers, extension pages
+    if (suspended?.(d.tabId)) return;
     const entry = { id: String(d.requestId), method: d.method, url: redactUrl(d.url), ...outcome, type: d.type, timestamp: d.timeStamp };
     if (started && typeof started.start === 'number') entry.durationMs = Math.max(0, Math.round(d.timeStamp - started.start));
     if (started && started.requestHeaders) entry.requestHeaders = started.requestHeaders;
@@ -176,11 +184,17 @@ export function createNetworkCapture({ store }) {
   return {
     onBeforeRequest(d) {
       if (d.tabId == null || d.tabId < 0) return;
+      if (suspended?.(d.tabId)) {
+        dropped.add(d.requestId);
+        if (dropped.size > PENDING_CAP) dropped.delete(dropped.values().next().value);
+        return;
+      }
       const requestBody = summarizeRequestBody(d.requestBody); // only present when the listener asks for requestBody
       pending.set(d.requestId, { start: d.timeStamp, ...(requestBody ? { requestBody } : {}) });
       if (pending.size > PENDING_CAP) pending.delete(pending.keys().next().value);
     },
     onSendHeaders(d) {
+      if (dropped.has(d.requestId) || suspended?.(d.tabId)) return;
       const started = pending.get(d.requestId);
       if (started) started.requestHeaders = redactHeaders(d.requestHeaders);
     },

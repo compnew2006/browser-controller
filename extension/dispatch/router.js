@@ -31,7 +31,7 @@ import { handleMock } from '../handlers/mock.js';
 import { handleInspectElement } from '../handlers/inspect.js';
 import { handleClassifyAction } from '../handlers/action-safety.js';
 import { isPrivateVaultTab } from '../lib/vault-actions.js';
-import { releaseUserControlForSession, serializeUserControlState } from '../lib/user-control.js';
+import { releaseUserControlForSession, serializeUserControlState, userControlFor } from '../lib/user-control.js';
 import { hideUserControlUi, registerUserControlEventHooks } from '../lib/user-control-ui.js';
 import {
   finishActiveCall, gateRefusal, markCallStarted, raceInterruption, trackActiveCall,
@@ -66,7 +66,7 @@ const activeControllers = new Map();
 
 // User-control wiring (Task 3): the daemon frame sender and the
 // started/finished hooks the notch transitions emit through. The freeze and
-// the CDP input gate are registered by lib/user-control-gate.js on import;
+// the CDP gate are registered by lib/user-control-gate.js on import;
 // the freeze fires from beginTakeover, before human input is released.
 setUserControlEventSender(sendJson);
 registerUserControlEventHooks({
@@ -143,6 +143,9 @@ const OBSERVED_TOOLS = new Set(['browser_navigate', 'browser_snapshot', 'browser
  */
 async function withSiteContext(tool, params, urlBefore, result) {
   if (!result || result.success === false) return result;
+  // A zombie settling during user control must not probe the page for
+  // siteContext; its result is suppressed anyway.
+  if (typeof params?.tabId === 'number' && userControlFor(params.tabId)) return result;
   const tabId = typeof result.tabId === 'number' ? result.tabId : params?.tabId;
   if (typeof tabId !== 'number') return result;
   // A URL taken from another tab (the one a navigate replaced) says nothing about this one.
@@ -156,6 +159,7 @@ async function withSiteContext(tool, params, urlBefore, result) {
  * give (a navigate whose page calls alert on load, say), unless its text already names the dialog.
  */
 function withDialogLine(tabId, result) {
+  if (tabId != null && userControlFor(tabId)) return result;
   const open = tabId == null ? null : getOpenDialog(tabId);
   const text = typeof result?.text === 'string' ? result.text : '';
   if (!open || !result || result.success === false || /^dialog: /m.test(text)) return result;
@@ -169,6 +173,7 @@ function withDialogLine(tabId, result) {
  */
 function withFileChooserLine(tabId, result) {
   if (tabId == null || !result || result.success === false) return result;
+  if (userControlFor(tabId)) return result; // do not consume the record mid-window
   const chooser = takeFileChooser(tabId);
   if (!chooser) return result;
   const files = chooser.mode === 'selectMultiple' ? 'several files' : 'one file';
@@ -403,6 +408,10 @@ export async function handleMessage(msg) {
   const exemptCall = (tool === 'browser_tabs' && (p.action === undefined || p.action === 'list'))
     || (tool === 'browser_wait' && p.until === 'user-done');
 
+  // Bypass-path calls hold no mutex: one interrupted in flight by a takeover
+  // can still settle after Done, beside the resumed agent's next call. That
+  // is the spec's in-flight unknown-outcome case; reconciliation (Task 5)
+  // must not assume the mutex-held guarantee for these paths.
   // ESCAPE HATCH (field report: frozen-tab deadlock): tabs close/focus must
   // NEVER queue behind the per-tab mutex. A page frozen by a native dialog
   // (GWT-style) pins its mutex forever — an in-flight executeScript can't be
@@ -537,7 +546,14 @@ export async function handleMessage(msg) {
             sendErrorResponse(id, outcome.error);
             // Answered, result suppressed; the mutex stays held until the
             // zombie handler settles so nothing runs beside it.
-            if (outcome.kind === 'interrupted') await outcome.settled;
+            if (outcome.kind === 'interrupted') {
+              const settled = await outcome.settled;
+              // A setting the zombie installed before the freeze (mock,
+              // emulation, body capture) is still this session's: claim it
+              // so session release clears it instead of leaving it live and
+              // unowned after Done. A refused/failed zombie claims nothing.
+              if (settled.kind === 'result') noteTabSetting(tool, p, sessionId, settled.value);
+            }
           }
         } catch (err) {
           sendErrorResponse(id, err);

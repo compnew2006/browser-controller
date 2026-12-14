@@ -94,7 +94,9 @@ export async function installAgentInputPermit(tabId, permit) {
     if (!Array.isArray(results) || results.length === 0) throw new Error('No frame accepted the input permit.');
     return results.map((result) => result.frameId).filter(Number.isInteger);
   } catch (error) {
-    try { await clearAgentInputPermit(tabId, permit.id, { restoreMouseTarget: permit.allowMouseTarget, frameIds: [] }); } catch { /* a partial frame injection may already be gone */ }
+    // Same rule as the timer/clear paths: a user-control release permit
+    // (restoreMouseTarget:false) must not re-block the frame over the owner.
+    try { await clearAgentInputPermit(tabId, permit.id, { restoreMouseTarget: permit.allowMouseTarget && permit.restoreMouseTarget !== false, frameIds: [] }); } catch { /* a partial frame injection may already be gone */ }
     throw new Error(`AGENT_INPUT_PERMIT_FAILED: ${String(error?.message || error)}`, { cause: error });
   }
 }

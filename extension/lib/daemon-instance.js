@@ -20,11 +20,15 @@ import { dropUserControlEvents } from './user-control-events.js';
  * Takeovers belong to the old daemon's sessions too: every one is cleared
  * (page UI removed first, then the record, so no dead agent regains control
  * and no tab stays frozen behind a notch whose Done would resume nobody),
- * and unacked userControl frames for the old daemon are dropped rather than
- * delivered to the new one. The clearing is async (UI removal) but starts
- * synchronously; the gate holds until each record is actually cleared.
+ * and unacked userControl frames for the old daemon are dropped and
+ * suppressed rather than delivered to the new one. Adoption is awaited by
+ * the connection before the hello ack and the frame resend, so the new
+ * daemon never sees a started/finished frame for a takeover it never knew
+ * and its first calls never meet a not-yet-cleared record; suppression
+ * covers a Done press during the clearing window itself. The gate holds
+ * until each record is actually cleared.
  */
-export function adoptDaemonInstance(instanceId, reportStatus) {
+export async function adoptDaemonInstance(instanceId, reportStatus) {
   if (typeof instanceId !== 'string' || !instanceId) return 0;
   if (getAdoptedDaemonInstance() === instanceId) return 0;
   setAdoptedDaemonInstance(instanceId);
@@ -36,18 +40,18 @@ export function adoptDaemonInstance(instanceId, reportStatus) {
   tabLocks.unlockAll();
   tabControl.clear();
   persistSessionState();
-  void (async () => {
-    for (const record of takeovers) {
-      // Bounded: a frozen page must not strand the clearing (and the gate).
-      await Promise.race([
-        hideUserControlUi(record.tabId).catch(() => {}),
-        new Promise((resolve) => { setTimeout(resolve, 1_500); }),
-      ]);
-      releaseUserControlForSession(record.sessionId);
-      hideLockShield(record.tabId);
-      clearAgentCursor(record.tabId);
-    }
-  })();
+  // Parallel, each bounded: a frozen page must not strand the clearing
+  // (and the gate), and several takeovers must not stack their bounds
+  // against the handshake.
+  await Promise.all(takeovers.map(async (record) => {
+    await Promise.race([
+      hideUserControlUi(record.tabId).catch(() => {}),
+      new Promise((resolve) => { setTimeout(resolve, 1_500); }),
+    ]);
+    releaseUserControlForSession(record.sessionId);
+    hideLockShield(record.tabId);
+    clearAgentCursor(record.tabId);
+  }));
   const takeoverTabs = new Set(takeovers.map((record) => record.tabId));
   for (const tabId of new Set([...stale.map((entry) => entry.tabId), ...controlled, ...taskShieldTabs])) {
     if (takeoverTabs.has(tabId)) continue; // cleared above, UI first

@@ -11,6 +11,7 @@ import { ensureTaskLockShield } from '../lib/overlay.js';
 import { isHashOnlyChange, normalizeNavigationUrl } from '../utils/navigation.js';
 import { watchMainFrame } from '../lib/main-frame.js';
 import { handleSnapshot } from './inspection.js';
+import { assertNotUserControlled } from '../lib/user-control-gate.js';
 
 /** How long a load may take before the call reports the page as it is then. */
 const NAVIGATE_TIMEOUT_MS = 15_000;
@@ -96,6 +97,22 @@ async function openSessionTab(sessionId, incognito = false) {
  * cancelled call releases the tab mutex at once. Create it only where it is raced: a
  * rejection nothing subscribes to is an unhandled one.
  */
+/**
+ * A navigate step that has not been sent yet must not be sent after the
+ * freeze: the abort race only interrupts waits, so every mutating step
+ * (tabs.update/reload, history.go, frozen-tab replacement) and the
+ * observation settles re-check the signal and the takeover record first.
+ * The USER_IN_CONTROL error wins over a generic abort reason.
+ */
+function throwIfInterrupted(signal, tabId) {
+  if (tabId != null) assertNotUserControlled(tabId);
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new Error('TIMEOUT: navigate cancelled by the caller');
+  }
+}
+
 function cancellationOf(signal) {
   if (!signal) return null;
   const cancelled = () => Object.assign(new Error('TIMEOUT: navigate cancelled by the caller'), { code: 'TIMEOUT' });
@@ -297,7 +314,8 @@ async function settleFrames(tabId) {
  * which made back fail with "Cannot find a next page" after plain navigations
  * (audit #12). Returns { url, timedOut } or { error } when there is nowhere to go.
  */
-async function stepHistory(tab, step, cancelRace) {
+async function stepHistory(tab, step, cancelRace, signal) {
+  throwIfInterrupted(signal, tab.id);
   const delta = step === 'back' ? -1 : 1;
   const before = tab.url;
   // navigation.canGoBack / canGoForward (Navigation API, Chrome 102+) is exact.
@@ -326,6 +344,14 @@ async function stepHistory(tab, step, cancelRace) {
     chrome.tabs.onUpdated.addListener(listener);
     idle = setTimeout(() => { if (!sawLoad) done(false); }, HISTORY_IDLE_MS);
     cap = setTimeout(() => done(true), NAVIGATE_TIMEOUT_MS);
+    // The history step itself is the mutation: never send it after the freeze.
+    try { throwIfInterrupted(signal, tab.id); } catch (err) {
+      clearTimeout(idle);
+      clearTimeout(cap);
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(err);
+      return;
+    }
     safeExec(tab.id, (d) => { history.go(d); }, [delta], { world: 'MAIN' }).catch((err) => {
       clearTimeout(idle);
       clearTimeout(cap);
@@ -407,6 +433,7 @@ async function navigateTab(params, sessionId, signal, state, activityContext, ag
   const opened = tabId == null;
   if (params.incognito && !opened) throw new Error('INVALID_ARGUMENT: incognito applies to a new tab only: leave out tabId.');
   let tab = opened ? await openSessionTab(sessionId, params.incognito === true) : await resolveTab(tabId);
+  throwIfInterrupted(signal, tab.id);
   const taskId = typeof activityContext?.taskId === 'string' ? activityContext.taskId : null;
   if (opened && taskId && sessionId) {
     const label = agentName ? `agent ${agentName} controlling the tab` : 'agent controlling the tab';
@@ -421,12 +448,13 @@ async function navigateTab(params, sessionId, signal, state, activityContext, ag
   // A frozen page (TAB_WEDGED) would hold the navigation hostage: replace the tab.
   // History steps leave a frozen page alone: its replacement would have no history.
   let replacedTabId = null;
-  const fresh = step ? null : await replaceFrozenTab(tab, null, sessionId);
+  const fresh = step ? null : await replaceFrozenTab(tab, null, sessionId, () => throwIfInterrupted(signal, tab.id));
   if (fresh) {
     replacedTabId = tab.id;
     state.replaced = { from: tab.id, to: fresh.id };
     tab = fresh;
     await settleNewTab(tab.id);
+    throwIfInterrupted(signal, tab.id);
   }
   const replacedData = replacedTabId != null ? { replacedTabId } : {};
   // The address a load goes to: the typed one, or for a reload the page the tab showed.
@@ -439,7 +467,7 @@ async function navigateTab(params, sessionId, signal, state, activityContext, ag
   let facts = null;
   let timedOut = false;
   if (step) {
-    const walked = await stepHistory(tab, step, cancellationOf(signal));
+    const walked = await stepHistory(tab, step, cancellationOf(signal), signal);
     if (walked.error) return { success: false, error: walked.error, tabId: tab.id };
     timedOut = walked.timedOut;
   } else if (hashOnly) {
@@ -447,13 +475,15 @@ async function navigateTab(params, sessionId, signal, state, activityContext, ag
     // so `chrome.tabs.onUpdated` never fires `status === 'complete'`. Apply the
     // URL (updates location.hash, no reload) and skip the wait: SPA routers
     // update synchronously on hashchange.
+    throwIfInterrupted(signal, tab.id);
     await chrome.tabs.update(tab.id, { url: target });
   } else {
     // Fix #1 (SPA-ready): Chrome fires `complete` as soon as the HTML loads, but
     // SPAs render content via JS AFTER that; the SPA-settle delay below covers it.
-    const startLoad = reloadInPlace
-      ? () => chrome.tabs.reload(tab.id)
-      : () => chrome.tabs.update(tab.id, { url: target });
+    const startLoad = () => {
+      throwIfInterrupted(signal, tab.id);
+      return reloadInPlace ? chrome.tabs.reload(tab.id) : chrome.tabs.update(tab.id, { url: target });
+    };
     const nav = await navigateAndWait(tab, startLoad, { cancelRace: cancellationOf(signal) });
     facts = nav.facts;
     timedOut = nav.timedOut;
@@ -479,6 +509,7 @@ async function navigateTab(params, sessionId, signal, state, activityContext, ag
     }
   }
 
+  throwIfInterrupted(signal, tab.id);
   if (!hashOnly) await settleFrames(tab.id);
   await settleDom(tab.id);
 
@@ -500,6 +531,7 @@ async function navigateTab(params, sessionId, signal, state, activityContext, ag
   // The snapshot comes inline ONLY when the caller asked for it: it costs tokens,
   // and the agent often wants the tree later, after its own checks.
   if (wantSnapshot) {
+    throwIfInterrupted(signal, tab.id);
     try {
       const snap = await handleSnapshot({ tabId: tab.id, maxChars: SNAPSHOT_MAX_CHARS });
       if (snap?.success === false) lines.push(`snapshot: unavailable (${snap.error})`);

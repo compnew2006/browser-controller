@@ -4,10 +4,19 @@
  * with its status, body and headers; every other request continues unchanged. The rules
  * stay in the worker, but they are enforced only while the tab's debugger session lives:
  * when the user closes the debugger banner the rules are kept and listed as inactive.
+ *
+ * User control suspends the rules (design 2026-12-14): while the user holds
+ * the tab every paused request continues untouched and hits do not move, so
+ * the human's login/verification traffic is never fulfilled or blocked by
+ * the agent's rules. The rules and the Fetch subscription stay in place and
+ * resume as-is after Done — suspend, not teardown, so nothing has to be
+ * re-enabled (or can be lost) across the handoff.
  */
 import { resolveTab } from '../lib/page-exec.js';
 import { withCdp, subscribeCdpEvents, pinCdp, unpinCdp, isCdpPinned } from '../lib/cdp-session.js';
 import { mockByTab } from '../lib/state.js';
+import { userControlFor } from '../lib/user-control.js';
+import { assertNotUserControlled } from '../lib/user-control-gate.js';
 
 export const MAX_MOCK_RULES = 50;
 export const MAX_MOCK_BODY = 20_000;
@@ -117,7 +126,12 @@ function mockActive(tabId) {
 
 /** Answer one paused request: the first matching rule decides; a request nothing matches goes on. */
 async function answer(tabId, send, paused) {
-  const rule = mockByTab.get(tabId)?.rules.find((r) => urlMatches(r.match, paused.request?.url ?? ''));
+  // Suspended during user control: the request continues exactly as the
+  // user sent it (see the module header). The CDP gate refusing
+  // fulfill/fail is the backstop; not matching at all keeps hits honest.
+  const rule = userControlFor(tabId)
+    ? null
+    : mockByTab.get(tabId)?.rules.find((r) => urlMatches(r.match, paused.request?.url ?? ''));
   if (rule) {
     try {
       if (rule.block) await send('Fetch.failRequest', { requestId: paused.requestId, errorReason: 'BlockedByClient' });
@@ -147,14 +161,24 @@ async function attachMock(tabId) {
       });
       try {
         await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+        // A zombie setup gated on Fetch.enable while the user took control:
+        // roll the interception back instead of installing machinery (and
+        // an unclaimed pin) behind the freeze.
+        assertNotUserControlled(tabId);
       } catch (err) {
         off();
+        if (err?.code === 'USER_IN_CONTROL') {
+          await send('Fetch.disable').catch(() => {});
+          if (prior) mockByTab.set(tabId, prior);
+          throw err;
+        }
         throw err;
       }
       pinCdp(tabId, PIN);
       mockByTab.set(tabId, { rules: prior?.rules ?? [], off, send });
     });
   } catch (err) {
+    if (err?.code === 'USER_IN_CONTROL') throw err;
     throw new Error(`DEBUGGER_UNAVAILABLE: cannot intercept requests on tab ${tabId} (${err?.message || err}); no rules were stored.`, { cause: err });
   }
 }
@@ -190,6 +214,9 @@ function listRules(tabId) {
 export async function handleMock(params = {}) {
   const { tabId, rules } = params;
   await resolveTab(tabId);
+  // Listing, replacing, and clearing are all agent acts on the tab; the
+  // router gate refuses new calls, this stops a zombie's later steps.
+  assertNotUserControlled(tabId);
   if (rules === undefined) return listRules(tabId);
   const next = parseRules(rules);
   if (next.length === 0) {
@@ -197,6 +224,7 @@ export async function handleMock(params = {}) {
     return { success: true, text: `cleared: no rules on tab ${tabId}`, tabId, active: false, rules: [] };
   }
   await attachMock(tabId);
+  assertNotUserControlled(tabId); // commit guard: no unclaimed rules after Done
   mockByTab.get(tabId).rules = next;
   return { success: true, text: `${countOf(next.length, 'rule')} active on tab ${tabId}`, tabId, active: true, rules: summaryOf(next) };
 }

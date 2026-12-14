@@ -247,9 +247,10 @@ export async function initConnection() {
  * agent session of the old one is gone and its locks are stale: release them,
  * forget the control entries and take the shields down. The adopted instance is
  * persisted with the locks. A hello with no instance id changes nothing.
- * Returns how many locks were released.
+ * Returns how many locks were released (awaited: takeover clearing
+ * completes before the hello ack and resend).
  * @param {string|undefined} instanceId
- * @returns {number}
+ * @returns {Promise<number>}
  */
 export function adoptDaemonInstance(instanceId) {
   return resetDaemonInstanceState(instanceId, broadcastStatus);
@@ -373,6 +374,12 @@ export async function connect() {
             refuseDaemon(socket, 'Daemon authentication failed. Check the local pairing and restart the daemon.');
             return;
           }
+          // Only a proven daemon may cause adoption, completed BEFORE the
+          // ack: no old-daemon frames, no uncleared takeover record.
+          clearTimeout(handshakeTimeout);
+          handshakeTimeout = null;
+          await adoptDaemonInstance(msg.instanceId);
+          if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
           const acknowledgement = buildExtensionHelloAck(chrome.runtime.getManifest().version, browserIdentity, {
             clientNonce,
             instanceId: msg.instanceId,
@@ -385,11 +392,7 @@ export async function connect() {
           socket.send(JSON.stringify(acknowledgement));
           acknowledged = true;
           daemonAuthenticated = true;
-          // Only a proven daemon may cause state adoption or vault negotiation.
-          adoptDaemonInstance(msg.instanceId);
           vaultChannel.setSupported(msg.capabilities.includes('credential-vault-v1'));
-          clearTimeout(handshakeTimeout);
-          handshakeTimeout = null;
           connected = true;
           reconnectAttempts = 0;
           connectedSince = Date.now();
@@ -397,8 +400,7 @@ export async function connect() {
           updateBadge('connected');
           broadcastStatus('Connected');
           vaultChannel.sendProtectionState();
-          // Unacked userControl started/finished frames go out again (the
-          // daemon dedupes by takeoverId+phase); live takeovers reconcile.
+          // Unacked userControl frames resend; live takeovers reconcile.
           resendUserControlEvents();
           return;
         }

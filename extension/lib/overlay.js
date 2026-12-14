@@ -9,7 +9,7 @@
  */
 import { persistSessionState, tabControl, taskLockShields } from './state.js';
 import { serializeUserControlState, userControlFor } from './user-control.js';
-import { isInputRelease, userControlInputGate } from './user-control-gate.js';
+import { isInputRelease, userControlCdpGate } from './user-control-gate.js';
 import {
   deriveShieldContext, forgetUserControlUi, hideUserControlUi, injectUserControlFrame,
   installUserControlUi, moveUserControlUi, refreshUserControlUi, registerUserControlShieldHooks,
@@ -143,7 +143,7 @@ export async function dispatchAgentInput(tabId, send, method, params) {
   // phase the shield listeners are suspended and the frame lets input through,
   // so a release needs no permit; in pending/resuming it does, but clearing
   // that permit must not restore the frame's hit-testing over the owner.
-  const refused = userControlInputGate(targetTabId, method, params);
+  const refused = userControlCdpGate(targetTabId, method, params);
   if (refused) throw refused;
   const phase = userControlPhaseFor(targetTabId);
   const userHeld = phase && phase !== 'agent';
