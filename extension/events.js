@@ -11,6 +11,7 @@ import {
   getTabBuffer,
   persistSessionState,
   whenSessionStateLoaded,
+  isSessionStateLoaded,
   dropTabState,
   dropDocumentState,
   followReplacedTab,
@@ -329,10 +330,12 @@ export function registerEventListeners() {
     // User control: the buffer stores nothing from the human window, so a
     // post-Done browser_logs cannot read the login/verification traffic.
     // The persisted windows keep that true after a worker recycle, when
-    // the in-memory dropped markers are gone.
+    // the in-memory dropped markers are gone; until that state is loaded
+    // back, capture fails closed instead of trusting the empty guards.
     suspended: (tabId) => !!userControlFor(tabId),
     excludedAt: wasUserControlledAt,
     hasExclusion: hasObservationExclusion,
+    loaded: isSessionStateLoaded,
   });
   const allUrls = { urls: ["<all_urls>"] };
   // requestBody: POST/PUT payloads reach onBeforeRequest (a bounded, redacted preview is kept).
@@ -350,6 +353,7 @@ export function registerEventListeners() {
     // it (waiters resolve), and notify the daemon with a finished frame.
     const takeover = userControlFor(tabId);
     forgetLockShield(tabId);
+    capture.forgetTab(tabId);
     dropTabState(tabId);
     if (takeover) {
       const ended = forgetUserControl(tabId) ?? { ...takeover, finishedAt: Date.now() };

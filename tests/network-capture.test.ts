@@ -199,3 +199,59 @@ describe('user-control exclusion survives eviction and recycle (Fix 2)', () => {
     expect(cap.size).toBe(0);
   });
 });
+
+describe('pre-load fail-closed and tab prune (Fix 2 round 1)', () => {
+  it('stores nothing before exclusions are loaded; a request started pre-load stays dropped after load', () => {
+    const stored: any[] = [];
+    let loaded = false;
+    const c = createNetworkCapture({ store: (_t: number, e: any) => stored.push(e), loaded: () => loaded });
+    // The completion that wakes the recycled worker, before restore lands.
+    c.onCompleted({ requestId: 'wake', tabId: 5, url: 'https://human.test/secret', method: 'GET', type: 'xmlhttprequest', statusCode: 200, timeStamp: 1000 });
+    c.onBeforeRequest({ requestId: 'started-preload', tabId: 5, url: 'https://human.test/login', method: 'POST', type: 'xmlhttprequest', timeStamp: 1001, requestBody: { formData: { password: ['hunter2'] } } });
+    c.onSendHeaders({ requestId: 'started-preload', tabId: 5, requestHeaders: [{ name: 'Cookie', value: 'sid=1' }] });
+    loaded = true;
+    c.onCompleted({ requestId: 'started-preload', tabId: 5, url: 'https://human.test/login', method: 'POST', type: 'xmlhttprequest', statusCode: 200, timeStamp: 2000 });
+    expect(stored).toEqual([]);
+    // Capture resumes once loaded.
+    c.onBeforeRequest({ requestId: 'after', tabId: 5, url: 'https://agent.test/', method: 'GET', type: 'xmlhttprequest', timeStamp: 3000 });
+    c.onCompleted({ requestId: 'after', tabId: 5, url: 'https://agent.test/', method: 'GET', type: 'xmlhttprequest', statusCode: 200, timeStamp: 3010 });
+    expect(stored.map((e) => e.id)).toEqual(['after']);
+  });
+
+  it('forgetTab prunes the dropped-overflow mark (and pending/dropped markers) for a closed tab', () => {
+    const stored: any[] = [];
+    let suspended = true;
+    const c = createNetworkCapture({ store: (_t: number, e: any) => stored.push(e), suspended: () => suspended });
+    for (let i = 0; i <= 2000; i++) {
+      c.onBeforeRequest({ requestId: `h${i}`, tabId: 5, url: 'https://human.test/', method: 'GET', type: 'xmlhttprequest', timeStamp: 1000 + i });
+    }
+    suspended = false;
+    c.forgetTab(5);
+    // Tab id closed and (in this unit stand-in) reused: no stale fail-closed mark.
+    c.onCompleted({ requestId: 'never-seen', tabId: 5, url: 'https://agent.test/', method: 'GET', type: 'xmlhttprequest', statusCode: 200, timeStamp: 9999 });
+    expect(stored.map((e) => e.id)).toEqual(['never-seen']);
+  });
+});
+
+describe('body capture pre-load fail-closed (Fix 2 round 1)', () => {
+  it('fetches nothing before exclusions are loaded', async () => {
+    const { createBodyCapture } = await import('../extension/lib/response-bodies.js');
+    let fetched = 0;
+    let loaded = false;
+    const cap = createBodyCapture({
+      getBody: async () => { fetched++; return { body: '{"secret":1}', base64Encoded: false }; },
+      suspended: () => false,
+      loaded: () => loaded,
+    });
+    cap.onEvent('Network.requestWillBeSent', { requestId: 'b1', request: { url: 'https://x.test/login', method: 'POST' }, wallTime: 150, type: 'XHR' });
+    cap.onEvent('Network.responseReceived', { requestId: 'b1', response: { status: 200, mimeType: 'application/json' } });
+    await cap.onEvent('Network.loadingFinished', { requestId: 'b1', encodedDataLength: 12 });
+    expect(fetched).toBe(0);
+    expect(cap.size).toBe(0);
+    loaded = true;
+    cap.onEvent('Network.requestWillBeSent', { requestId: 'b2', request: { url: 'https://x.test/ok', method: 'GET' }, wallTime: 300, type: 'XHR' });
+    cap.onEvent('Network.responseReceived', { requestId: 'b2', response: { status: 200, mimeType: 'application/json' } });
+    await cap.onEvent('Network.loadingFinished', { requestId: 'b2', encodedDataLength: 12 });
+    expect(cap.size).toBe(1);
+  });
+});

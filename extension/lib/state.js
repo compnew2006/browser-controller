@@ -406,6 +406,17 @@ export function isSessionStateUnavailable() {
   return sessionStateLoadFailed;
 }
 
+/**
+ * True once the stored session state (locks and every registered section,
+ * user-control exclusions included) has been read and applied. Listeners
+ * registered before the load finishes — webRequest capture above all — must
+ * fail closed until this is true: their in-memory guards are empty, not
+ * permissive, in that gap.
+ */
+export function isSessionStateLoaded() {
+  return sessionStateLoaded;
+}
+
 let sessionStateLoadInFlight = null; // the one load concurrent callers join
 
 /**

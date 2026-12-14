@@ -207,6 +207,23 @@ export function hasObservationExclusion(tabId) {
   return byTab.has(tabId) || exclusionsByTab.has(tabId);
 }
 
+/**
+ * A moment at or before which a user-control window on this tab had begun
+ * (the floor, the oldest window's start, or the live record), or null.
+ * Read-time filters use it for entries whose start cannot be established:
+ * one completing at
+ * or after this moment may have started inside a window.
+ */
+export function observationExclusionSince(tabId) {
+  const starts = [];
+  const live = byTab.get(tabId);
+  if (live) starts.push(live.startedAt);
+  const entry = exclusionsByTab.get(tabId);
+  if (entry?.floor !== null && entry?.floor !== undefined) starts.push(entry.floor);
+  if (entry?.windows.length) starts.push(entry.windows[0].startedAt);
+  return starts.length ? Math.min(...starts) : null;
+}
+
 /** Guarded phase change; null when the takeover is gone, stale, or not in `from`. */
 function transition(tabId, takeoverId, from, to) {
   const record = byTab.get(tabId);
@@ -470,7 +487,10 @@ function validStoredRecord(raw) {
  * newer than storage). `context` comes from state.js on load (kept current
  * until a late registration claims the blob): tabs closed or unlocked,
  * sessions released, and stale (previous-daemon) state do not come back —
- * but the epoch floor always advances, so an epoch is never reused.
+ * but the epoch floor always advances, so an epoch is never reused. A stored
+ * live record discarded for any of those reasons (or superseded by a newer
+ * live takeover) still leaves its [startedAt, now] window as an exclusion:
+ * only a closed tab, whose replay is gone with it, leaves none.
  * Returns the records actually restored.
  */
 export function restoreUserControlState(raw, context) {
@@ -478,8 +498,9 @@ export function restoreUserControlState(raw, context) {
   if (Number.isInteger(raw.epoch) && raw.epoch > lastEpoch) lastEpoch = raw.epoch;
   // Exclusions restore independently of the records: a stale daemon, an
   // unlocked tab, or a released session ends the takeover, but the human
-  // window stays unobservable to whoever reads the tab next. Only a closed
-  // tab prunes one; a replaced tab's exclusion follows the replacement.
+  // window — finished, or live-at-recycle and discarded below — stays
+  // unobservable to whoever reads the tab next. Only a closed tab prunes
+  // one; a replaced tab's exclusion follows the replacement.
   if (Array.isArray(raw.exclusions)) {
     for (const entry of raw.exclusions) {
       const exclusion = validStoredExclusion(entry);
@@ -498,18 +519,31 @@ export function restoreUserControlState(raw, context) {
     const record = validStoredRecord(entry);
     if (!record) continue;
     if (record.epoch > lastEpoch) lastEpoch = record.epoch;
-    if (context?.stale) continue;
     // The tab was replaced before the load finished: the record belongs to
     // the replacement, following the chain like state.js replacementOf.
     for (let hops = 0; context?.replacedTabs?.has(record.tabId) && hops < 200; hops++) {
       record.tabId = context.replacedTabs.get(record.tabId);
     }
     if (!isTabId(record.tabId) || context?.closedTabIds?.has(record.tabId)) continue;
-    // The tab's lock was released: the session no longer owns it, so its
-    // takeover must not come back either.
-    if (context?.unlockedTabIds?.has(record.tabId)) continue;
-    if (context?.releasedSessionIds?.has(record.sessionId)) continue;
-    if (byTab.has(record.tabId) || seenTakeovers.has(record.takeoverId)) continue;
+    // The same takeover already live (begun before the load, or a duplicate
+    // blob entry): nothing was discarded, so no finished window is recorded.
+    if ([...byTab.values()].some((live) => live.takeoverId === record.takeoverId)) continue;
+    // Discarded live-at-recycle record: stale daemon, the tab's lock
+    // released, its session gone, or superseded by a newer live takeover.
+    // The takeover does not come back, but the human was mid-window when
+    // the worker died and nobody recorded Done — exclude [startedAt, now]
+    // rather than making that window observable.
+    if (context?.stale
+      || context?.unlockedTabIds?.has(record.tabId)
+      || context?.releasedSessionIds?.has(record.sessionId)
+      || byTab.has(record.tabId)
+      || seenTakeovers.has(record.takeoverId)) {
+      mergeExclusion(record.tabId, {
+        floor: null,
+        windows: [{ startedAt: record.startedAt, finishedAt: Date.now() }],
+      });
+      continue;
+    }
     byTab.set(record.tabId, record);
     seenTakeovers.add(record.takeoverId);
     restored.push(copy(record));

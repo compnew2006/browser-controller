@@ -607,3 +607,57 @@ describe('observation exclusion persistence (Fix 2)', () => {
     expect(uc.serializeUserControlState().exclusions.some((e: any) => e.tabId === to)).toBe(false);
   });
 });
+
+describe('discarded live-at-recycle records become exclusions (Fix 2 round 1)', () => {
+  const storedLive = (tabId: number, startedAt: number, takeoverId = `uc-${tabId}`) => ({
+    version: 1, epoch: 1, exclusions: [],
+    records: [{
+      takeoverId, epoch: 1, tabId, sessionId: 'sess-old', agentName: null, taskId: null,
+      phase: 'user', startedAt, finishedAt: null,
+    }],
+  });
+
+  it.each([
+    ['stale daemon', () => ({ stale: true })],
+    ['unlocked tab', (t: number) => ({ unlockedTabIds: new Set([t]) })],
+    ['released session', () => ({ releasedSessionIds: new Set(['sess-old']) })],
+  ])('a live record discarded as %s still excludes [startedAt, now]', (_name, contextOf) => {
+    const t = tab();
+    const startedAt = Date.now() - 60_000;
+    const restored = uc.restoreUserControlState(storedLive(t, startedAt), (contextOf as any)(t));
+    expect(restored).toEqual([]);
+    expect(uc.userControlFor(t)).toBeNull();
+    expect(uc.wasUserControlledAt(t, startedAt - 1)).toBe(false);
+    expect(uc.wasUserControlledAt(t, startedAt + 1)).toBe(true);
+    expect(uc.wasUserControlledAt(t, Date.now() + 60_000)).toBe(false);
+    expect(uc.hasObservationExclusion(t)).toBe(true);
+    // And it persists from here on.
+    expect(uc.serializeUserControlState().exclusions.some((e: any) => e.tabId === t)).toBe(true);
+  });
+
+  it('a stored record superseded by a newer live takeover still excludes its window', () => {
+    const t = tab();
+    const live = inUserControl(t);
+    const startedAt = live.startedAt - 120_000;
+    const restored = uc.restoreUserControlState(storedLive(t, startedAt, 'uc-superseded'));
+    expect(restored).toEqual([]);
+    expect(uc.userControlFor(t)?.takeoverId).toBe(live.takeoverId);
+    expect(uc.wasUserControlledAt(t, startedAt + 1)).toBe(true);
+    uc.forgetUserControl(t);
+  });
+
+  it('a closed tab gets no exclusion, and re-restoring the same live takeover adds none', () => {
+    const closed = tab();
+    const startedAt = Date.now() - 60_000;
+    uc.restoreUserControlState(storedLive(closed, startedAt), { closedTabIds: new Set([closed]) });
+    expect(uc.wasUserControlledAt(closed, startedAt + 1)).toBe(false);
+    expect(uc.hasObservationExclusion(closed)).toBe(false);
+
+    const t = tab();
+    const live = inUserControl(t);
+    const restored = uc.restoreUserControlState(storedLive(t, live.startedAt, live.takeoverId));
+    expect(restored).toEqual([]);
+    expect(uc.serializeUserControlState().exclusions.some((e: any) => e.tabId === t)).toBe(false);
+    uc.forgetUserControl(t);
+  });
+});

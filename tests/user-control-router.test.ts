@@ -101,7 +101,7 @@ let debuggerImpl: (target: any, method: string, params: any) => Promise<any> = a
 };
 
 const { handleMessage } = await import('../extension/dispatch/router.js');
-const { tabLocks, tabControl, taskLockShields, wedgedTabs, networkByTab, bodyCaptureByTab, tabSettingOwner } =
+const { tabLocks, tabControl, taskLockShields, wedgedTabs, networkByTab, bodyCaptureByTab, tabSettingOwner, loadSessionState } =
   await import('../extension/lib/state.js');
 const {
   beginTakeover, markUserControl, beginResume, finishTakeover, userControlFor, forgetUserControl,
@@ -146,7 +146,11 @@ async function installPill(tabId = 3, sessionId = 's1', taskId: string | null = 
   return uiConfigs().at(-1)!.token as string;
 }
 
-beforeAll(() => { registerEventListeners(); });
+beforeAll(async () => {
+  registerEventListeners();
+  // Boot order: listeners first, then the session load capture waits for.
+  await loadSessionState();
+});
 
 beforeEach(async () => {
   sent.length = 0;

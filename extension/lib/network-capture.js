@@ -172,13 +172,20 @@ export function summarizeRequestBody(body) {
  * marker-cap eviction) is dropped on a tab where `hasExclusion(tabId)` or a
  * dropped-marker overflow says a human window may have contained the start.
  * Unknown starts on tabs with no exclusion keep the old behaviour.
+ *
+ * `loaded()` gates the pre-restore gap: listeners register before the
+ * session state (exclusions included) is read back, and the completion that
+ * wakes a recycled worker can be a human-window request. Until loaded,
+ * capture stores nothing and summarizes no body — a request that starts in
+ * the gap stays dropped after load, like one that started while suspended.
  */
-export function createNetworkCapture({ store, suspended = null, excludedAt = null, hasExclusion = null }) {
+export function createNetworkCapture({ store, suspended = null, excludedAt = null, hasExclusion = null, loaded = null }) {
+  const ready = () => !loaded || loaded();
   const pending = new Map(); // requestId → { start, requestHeaders, requestBody }
   const dropped = new Map(); // requestId → tabId, for requests that started while suspended
   // Tabs whose dropped markers overflowed the cap: an evicted marker must
   // not become permission to store, so unknown starts there fail closed
-  // for the rest of this worker's life (bounded by tab count).
+  // until the tab closes (forgetTab prunes the mark with the tab buffers).
   const droppedOverflowTabs = new Set();
 
   function finish(d, outcome) {
@@ -186,7 +193,7 @@ export function createNetworkCapture({ store, suspended = null, excludedAt = nul
     pending.delete(d.requestId);
     if (dropped.delete(d.requestId)) return;
     if (d.tabId == null || d.tabId < 0) return; // service workers, extension pages
-    if (suspended?.(d.tabId)) return;
+    if (!ready() || suspended?.(d.tabId)) return;
     if (excludedAt?.(d.tabId, d.timeStamp)) return;
     if (started && excludedAt?.(d.tabId, started.start)) return;
     if (!started && (droppedOverflowTabs.has(d.tabId) || hasExclusion?.(d.tabId))) return;
@@ -200,7 +207,7 @@ export function createNetworkCapture({ store, suspended = null, excludedAt = nul
   return {
     onBeforeRequest(d) {
       if (d.tabId == null || d.tabId < 0) return;
-      if (suspended?.(d.tabId) || excludedAt?.(d.tabId, d.timeStamp)) {
+      if (!ready() || suspended?.(d.tabId) || excludedAt?.(d.tabId, d.timeStamp)) {
         dropped.set(d.requestId, d.tabId);
         if (dropped.size > PENDING_CAP) {
           const [evictedId, evictedTabId] = dropped.entries().next().value;
@@ -212,11 +219,11 @@ export function createNetworkCapture({ store, suspended = null, excludedAt = nul
         return;
       }
       const requestBody = summarizeRequestBody(d.requestBody); // only present when the listener asks for requestBody
-      pending.set(d.requestId, { start: d.timeStamp, ...(requestBody ? { requestBody } : {}) });
+      pending.set(d.requestId, { tabId: d.tabId, start: d.timeStamp, ...(requestBody ? { requestBody } : {}) });
       if (pending.size > PENDING_CAP) pending.delete(pending.keys().next().value);
     },
     onSendHeaders(d) {
-      if (dropped.has(d.requestId) || suspended?.(d.tabId)) return;
+      if (!ready() || dropped.has(d.requestId) || suspended?.(d.tabId)) return;
       const started = pending.get(d.requestId);
       if (!started || excludedAt?.(d.tabId, started.start)) return;
       started.requestHeaders = redactHeaders(d.requestHeaders);
@@ -227,6 +234,12 @@ export function createNetworkCapture({ store, suspended = null, excludedAt = nul
     },
     onErrorOccurred(d) {
       finish(d, { error: d.error });
+    },
+    /** Tab closed: prune its markers and overflow mark with its buffers. */
+    forgetTab(tabId) {
+      droppedOverflowTabs.delete(tabId);
+      for (const [requestId, owner] of dropped) if (owner === tabId) dropped.delete(requestId);
+      for (const [requestId, started] of pending) if (started.tabId === tabId) pending.delete(requestId);
     },
   };
 }

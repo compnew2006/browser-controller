@@ -11,15 +11,17 @@
  * console replay withholds entries timestamped inside it, so the first
  * browser_logs after Done cannot read the human step back. The finished
  * windows persist in chrome.storage.session (lib/user-control.js), so the
- * exclusion also holds after a worker recycle.
+ * exclusion also holds after a worker recycle; network entries are also
+ * filtered at read time, so one stored by a pre-load capture race in an
+ * older worker stays withheld.
  */
 import { resolveTab } from '../lib/page-exec.js';
-import { networkByTab, bodyCaptureByTab, getTabBuffer, PER_TAB_CAP, BODY_CAPTURE_PIN } from '../lib/state.js';
+import { networkByTab, bodyCaptureByTab, getTabBuffer, isSessionStateLoaded, whenSessionStateLoaded, PER_TAB_CAP, BODY_CAPTURE_PIN } from '../lib/state.js';
 import { withCdp, subscribeCdpEvents, pinCdp, unpinCdp, isCdpPinned } from '../lib/cdp-session.js';
 import { collectPageConsole } from '../lib/browser-log.js';
 import { listView } from '../lib/network-capture.js';
 import { createBodyCapture, MAX_BODIES } from '../lib/response-bodies.js';
-import { userControlFor, wasUserControlledAt } from '../lib/user-control.js';
+import { observationExclusionSince, userControlFor, wasUserControlledAt } from '../lib/user-control.js';
 import { assertNotUserControlled } from '../lib/user-control-gate.js';
 
 const DEFAULT_LIMIT = 50;
@@ -93,6 +95,7 @@ async function startBodyCapture(tabId) {
           getBody: (requestId) => send('Network.getResponseBody', { requestId }),
           suspended: () => !!userControlFor(tabId),
           excludedAt: (timestamp) => wasUserControlledAt(tabId, timestamp),
+          loaded: isSessionStateLoaded,
         }),
         unsubscribe: null,
       };
@@ -235,9 +238,22 @@ function responseBodyOf(capture, entry) {
   return { unavailable: `not captured: only document, xhr and fetch responses that start while capture is on are kept (the newest ${MAX_BODIES})` };
 }
 
+/**
+ * May this buffered entry be shown? Read-time backstop for the capture
+ * guards: an entry that started or completed inside a user-control window,
+ * or whose start cannot be established (no duration) and which completed
+ * after a window had begun, is withheld — however it reached the buffer.
+ */
+function entryExcluded(tabId, r) {
+  if (wasUserControlledAt(tabId, startOf(r)) || wasUserControlledAt(tabId, r.timestamp)) return true;
+  if (typeof r.durationMs === 'number' || !Number.isFinite(r.timestamp)) return false;
+  const since = observationExclusionSince(tabId);
+  return since !== null && r.timestamp >= since;
+}
+
 async function requestDetail(tabId, requestId, bodies) {
   const id = String(requestId).replace(/^r/, '');
-  const hit = [...getTabBuffer(networkByTab, tabId)].reverse().find((r) => r.id === id);
+  const hit = [...getTabBuffer(networkByTab, tabId)].reverse().find((r) => r.id === id && !entryExcluded(tabId, r));
   if (!hit) throw new Error(`NOT_FOUND: request ${requestId} (only the latest ${PER_TAB_CAP} requests of a tab are kept; list them first)`);
   if (bodies === true) await startBodyCapture(tabId);
   const capture = bodyCaptureByTab.get(tabId);
@@ -272,6 +288,12 @@ export async function handleLogs(params = {}) {
   const { tabId, kind, filter = '', errors = false, clear = false, requestId, bodies, since, all } = params;
   const limit = params.limit ?? DEFAULT_LIMIT;
   checkParams({ kind, filter, limit, clear, bodies, requestId, since, all });
+  // Exclusions must be restored before anything is read or captured: in the
+  // pre-load gap the guards are empty, not permissive. A failed read refuses
+  // like the router does, rather than serving unfiltered observation.
+  if (!await whenSessionStateLoaded()) {
+    throw new Error('STATE_UNAVAILABLE: the saved tab-lock state could not be read yet, so tab ownership is unknown. Retry in a few seconds.');
+  }
   await resolveTab(tabId);
   // Reading, starting, and stopping capture are agent acts on the tab; the
   // router gate refuses new calls, this stops a zombie's later steps.
@@ -306,7 +328,9 @@ export async function handleLogs(params = {}) {
     const buf = getTabBuffer(networkByTab, tabId);
     const pageStart = all === true ? -Infinity : pageStartOf(buf);
     const fits = (r) => (!needle || String(r.url).toLowerCase().includes(needle)) && (!errors || isFailed(r));
-    const candidates = (since === undefined ? [...buf] : afterRequest(buf, since)).filter(fits);
+    const candidates = (since === undefined ? [...buf] : afterRequest(buf, since))
+      .filter((r) => !entryExcluded(tabId, r))
+      .filter(fits);
     const matched = candidates.filter((r) => startOf(r) >= pageStart);
     const picked = matched.slice(-limit);
     sections.push(section('network', picked.map((r) => [networkLine(r)]), matched.length - picked.length, limit, candidates.length - matched.length));

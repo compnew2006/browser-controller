@@ -320,7 +320,8 @@ describe('browser_logs during user control (Task 3 fix I1)', () => {
     expect(during.text).not.toContain('USER-WINDOW-SECRET');
     expect(during.request.responseBody?.text).toBeUndefined();
     // Capture resumes cleanly after Done: a fresh request's body is kept again.
-    const later = Date.now();
+    // Its start (timestamp - duration) must fall after Done, not inside the window.
+    const later = Date.now() + 100;
     push({ id: '51', method: 'POST', url: 'https://api.test/after', status: 200, type: 'xmlhttprequest', durationMs: 10, timestamp: later });
     bodies.cAfter = '{"ok":true}';
     emit({ tabId: TAB }, 'Network.requestWillBeSent', { requestId: 'cAfter', request: { url: 'https://api.test/after', method: 'POST' }, wallTime: later / 1000, type: 'XHR' });
@@ -361,5 +362,24 @@ describe('browser_logs during user control (Task 3 fix I1)', () => {
     const res = await handleLogs({ tabId: TAB, kind: 'console' }) as any;
     expect(res.messages.map((m: any) => m.text)).toEqual(['before', 'after']);
     expect(res.text).not.toContain('during');
+  });
+});
+
+describe('browser_logs network read-time exclusion (Fix 2 round 1)', () => {
+  it('withholds buffered entries that started/completed in a window or have no established start after it', async () => {
+    const record = takeControl();
+    await sleep(5);
+    const finished = finishControl();
+    // Entries as a pre-load capture race could have stored them.
+    push({ id: '60', method: 'GET', url: 'https://app.test/before', status: 200, type: 'xmlhttprequest', timestamp: record.startedAt - 4_000, durationMs: 10 });
+    push({ id: '61', method: 'POST', url: 'https://app.test/login-secret', status: 200, type: 'xmlhttprequest', timestamp: finished.finishedAt! + 4_000, durationMs: finished.finishedAt! + 4_000 - (record.startedAt + 1) });
+    push({ id: '62', method: 'GET', url: 'https://app.test/unknown-start-secret', status: 200, type: 'xmlhttprequest', timestamp: finished.finishedAt! + 5_000 });
+    push({ id: '63', method: 'GET', url: 'https://app.test/after', status: 200, type: 'xmlhttprequest', timestamp: finished.finishedAt! + 6_000, durationMs: 10 });
+    const res = await handleLogs({ tabId: TAB, kind: 'network', all: true }) as any;
+    expect(res.requests.map((r: any) => r.id)).toEqual(['60', '63']);
+    expect(res.text).not.toContain('secret');
+    await expect(handleLogs({ tabId: TAB, requestId: 'r61' })).rejects.toThrow(/^NOT_FOUND: request r61/);
+    await expect(handleLogs({ tabId: TAB, requestId: 'r62' })).rejects.toThrow(/^NOT_FOUND: request r62/);
+    expect((await handleLogs({ tabId: TAB, requestId: 'r63' }) as any).request.url).toContain('/after');
   });
 });
