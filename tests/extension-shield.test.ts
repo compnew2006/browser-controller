@@ -333,6 +333,14 @@ describe('agent-control shield (blue frame instead of corner badge)', () => {
     expect(permits[0]!.args[0]).toMatchObject({ durationMs: 500, eventTypes: ['pointermove', 'mousemove', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave'] });
     expect(permits[0]!.func).toContain("shield.style.pointerEvents = 'none'");
     expect(permits[1]!.func).toContain("shield.style.pointerEvents = 'auto'");
+    // Fix 3: the user-control pill/notch is a child of the shield with
+    // pointer-events:auto, so making only the shield click-through leaves it
+    // as the native hit target over a page button. The permit must take the
+    // pill out of hit-testing for a pointer dispatch (allowMouseTarget) and
+    // restore it when the permit is cleared or expires (the timer path).
+    expect(permits[0]!.func).toContain('setPointerPermit?.(incomingPermit.allowMouseTarget === true)');
+    expect(permits[0]!.func).toContain('setPointerPermit?.(false)');
+    expect(permits[1]!.func).toContain('setPointerPermit?.(false)');
     expect(permits[0]!.func).toContain('window.__bcAgentInputPermit = activePermit');
     expect(permits[1]!.func).toContain('window.__bcAgentInputPermit?.id !== id');
     await hideLockShield(3);

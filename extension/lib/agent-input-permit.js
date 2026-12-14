@@ -4,7 +4,12 @@
  * every frame's isolated world. The shield's capture listeners admit only
  * the permitted event types at the permitted point and mark the event with
  * the permit id, which is also how the vault card and the user-control
- * notch tell agent input from the owner's.
+ * notch tell agent input from the owner's. A pointer permit also takes the
+ * user-control pill/notch out of native hit-testing (setPointerPermit): it
+ * is a pointer-events:auto child of the shield, so the shield going
+ * click-through alone would leave it swallowing agent clicks aimed at a
+ * page control behind it. Ending the permit restores owner access to it,
+ * even when the shield itself must stay click-through (user control).
  */
 const AGENT_INPUT_PERMIT_MS = 500;
 let nextAgentInputPermitId = 0;
@@ -46,6 +51,7 @@ export async function clearAgentInputPermit(tabId, permitId, { restoreMouseTarge
       clearTimeout(window.__bcAgentPermitTimer);
       const shield = document.getElementById('__bc-lock-shield');
       if (restoreMouse && shield?.__bcBlockMouseMovement) shield.style.pointerEvents = 'auto';
+      globalThis.__bcUserControl?.setPointerPermit?.(false);
     },
     args: [permitId, restoreMouseTarget],
   });
@@ -85,9 +91,11 @@ export async function installAgentInputPermit(tabId, permit) {
           // must stay click-through for the owner, never re-blocked by a permit.
           if (incomingPermit.allowMouseTarget && incomingPermit.restoreMouseTarget !== false
             && shield?.__bcBlockMouseMovement) shield.style.pointerEvents = 'auto';
+          globalThis.__bcUserControl?.setPointerPermit?.(false);
         }, incomingPermit.durationMs);
         const shield = document.getElementById('__bc-lock-shield');
         if (incomingPermit.allowMouseTarget && shield?.__bcBlockMouseMovement) shield.style.pointerEvents = 'none';
+        globalThis.__bcUserControl?.setPointerPermit?.(incomingPermit.allowMouseTarget === true);
       },
       args: [permit],
     });

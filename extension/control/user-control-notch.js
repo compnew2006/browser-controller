@@ -9,8 +9,11 @@
  * text exclude it with the shield (lib/page-dom.js also marks it wherever it
  * lives). The token lives only in this closure, never in the DOM or text;
  * synthetic events are ignored and agent CDP input (the shield's permit) can
- * neither take over nor press Done. The background re-validates sender, tab,
- * frame, document, token and phase before any transition.
+ * neither take over nor press Done; while a pointer permit is live the host
+ * is click-through (setPointerPermit), so an agent click reaches the page
+ * control behind the pill instead of landing on the pill itself. The
+ * background re-validates sender, tab, frame, document, token and phase
+ * before any transition.
  */
 (() => {
   if (globalThis.__bcUserControl) return;
@@ -308,6 +311,42 @@
     return true;
   }
 
+  /**
+   * Agent pointer permit (lib/agent-input-permit.js): the shield goes
+   * click-through for one CDP dispatch, but this host is its child with
+   * pointer-events:auto, so it would stay the native hit target and swallow
+   * an agent click aimed at a page control behind the pill. Exclude the host
+   * from hit-testing for the permit's duration and restore owner access when
+   * it ends. Our own style write must not trip the anti-restyle observer
+   * (it would undo the toggle, re-arm the control and burn its budget), so
+   * the observer is paused around the synchronous write; page script cannot
+   * interleave inside it. state.hostStyle tracks the intended style, so a
+   * page restyle during a permit is still undone to the permit state.
+   */
+  function setPointerPermit(active) {
+    if (!state) return false;
+    state.pointerPermit = active === true;
+    const host = state.host;
+    if (!host) return true; // child frame / not rendered yet: ensureHost applies it
+    const value = state.pointerPermit ? 'none' : 'auto';
+    const base = state.hostStyle ?? host.style.cssText;
+    const next = /pointer-events:\s*(?:auto|none)\s*!important/.test(base)
+      ? base.replace(/pointer-events:\s*(?:auto|none)\s*!important/, `pointer-events: ${value} !important`)
+      : `${base};pointer-events: ${value} !important`;
+    if (next === state.hostStyle && next === host.style.cssText) return true;
+    state.hostStyle = next;
+    state.attributes?.disconnect();
+    try {
+      host.style.cssText = next;
+    } finally {
+      state.attributes?.takeRecords();
+      if (state.attributes) {
+        try { state.attributes.observe(host, { attributes: true }); } catch { /* best-effort, as in watchHost */ }
+      }
+    }
+    return true;
+  }
+
   function ensureHost() {
     if (state.host?.isConnected) return state.host;
     const host = document.createElement('bc-user-control');
@@ -334,6 +373,8 @@
     state.bar = bar;
     (shieldElement() || document.documentElement || document.body).appendChild(host);
     watchHost(host);
+    // A host (re)created mid-permit must not re-enter the agent's click path.
+    if (state.pointerPermit) setPointerPermit(true);
     return host;
   }
 
@@ -477,9 +518,15 @@
       visible: previous?.visible ?? false, tracksVisibility: previous?.tracksVisibility ?? false,
       removal: previous?.removal ?? null, visibility: previous?.visibility ?? null,
       attributes: previous?.attributes ?? null, hostStyle: previous?.hostStyle ?? null,
+      // A permit may already be live (installed before this configure, or
+      // carried over from the previous state): stay out of its click path.
+      pointerPermit: previous?.pointerPermit === true
+        || (window.__bcAgentInputPermit?.allowMouseTarget === true
+          && window.__bcAgentInputPermit.until > Date.now()),
       down: null, handledUpAt: 0,
     };
     render(config.phase);
+    if (state.pointerPermit) setPointerPermit(true);
     // A same-token, same-phase reconfigure (the next agent call, a linger
     // renewal) must not re-arm a pill the owner can already use.
     if (previous && previous.token === config.token && previous.phase === config.phase
@@ -590,6 +637,7 @@
 
   globalThis.__bcUserControl = Object.freeze({
     configure,
+    setPointerPermit,
     showAgentPill: () => showPhase('agent'),
     showPending: () => showPhase(state?.phase === 'resuming' ? 'resuming' : 'takeover-pending'),
     showUserNotch: () => showPhase('user'),

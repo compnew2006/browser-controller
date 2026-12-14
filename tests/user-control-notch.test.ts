@@ -294,7 +294,7 @@ function loadPage({ topFrame = true }: { topFrame?: boolean } = {}): Page {
       observations: Array<{ target: FakeElement; opts: Record<string, boolean> }> = [];
       scheduled = false;
       constructor(cb: (records: unknown[]) => void) { this.cb = cb; doc.mutationObservers.add(this); }
-      observe(target: FakeElement, opts: Record<string, boolean> = {}) { this.observations.push({ target, opts }); }
+      observe(target: FakeElement, opts: Record<string, boolean> = {}) { doc.mutationObservers.add(this); this.observations.push({ target, opts }); }
       disconnect() { this.observations = []; this.records = []; doc.mutationObservers.delete(this); }
       takeRecords() { const records = this.records; this.records = []; return records; }
       enqueue(record: { type: string; target: FakeElement }) {
@@ -428,7 +428,7 @@ describe('user-control page script: empty-area detection', () => {
 
   it('exposes the configure/show/hide interface in a closed shadow root with no id and no page-visible token', () => {
     const page = loadPage();
-    expect(Object.keys(page.api).sort()).toEqual(['configure', 'hide', 'showAgentPill', 'showPending', 'showUserNotch']);
+    expect(Object.keys(page.api).sort()).toEqual(['configure', 'hide', 'setPointerPermit', 'showAgentPill', 'showPending', 'showUserNotch']);
     expect(page.api.configure({ ...AGENT_CONFIG })).toBe(true);
     const host = hostOf(page);
     expect(host.id).toBe('');
@@ -634,6 +634,46 @@ describe('user-control page script: empty-area detection', () => {
     expect(page2.sent).toEqual([{ type: 'userControlTakeover', token: AGENT_CONFIG.token }]);
   });
 
+  it('Fix 3: an agent pointer permit takes the pill out of native hit-testing, then restores owner access without re-arming', async () => {
+    const flushMutations = () => vi.advanceTimersByTimeAsync(0);
+    const page = loadPage();
+    page.api.configure({ ...AGENT_CONFIG });
+    vi.advanceTimersByTime(600); // armed
+    const host = hostOf(page);
+    expect(host.style.cssText).toContain('pointer-events: auto !important');
+
+    // While the permit is live the pill must not be the native hit target:
+    // a page button centred behind it is the agent's click target.
+    for (let i = 0; i < 4; i++) {
+      expect(page.api.setPointerPermit(true)).toBe(true);
+      expect(host.style.cssText).toContain('pointer-events: none !important');
+      expect(host.style.cssText).not.toContain('pointer-events: auto');
+      await flushMutations();
+      expect(page.api.setPointerPermit(false)).toBe(true);
+      expect(host.style.cssText).toContain('pointer-events: auto !important');
+      await flushMutations();
+    }
+    // Permit toggles are our own writes: no re-arm, so the pill works at once.
+    clickShadow(page, shadowButton(page, 'bc-uc-pill'));
+    expect(page.sent).toEqual([{ type: 'userControlTakeover', token: AGENT_CONFIG.token }]);
+
+    // Nor do they burn the anti-restyle budget: a page restyle is still undone.
+    const page2 = loadPage();
+    page2.api.configure({ ...AGENT_CONFIG });
+    vi.advanceTimersByTime(600);
+    for (let i = 0; i < 4; i++) {
+      page2.api.setPointerPermit(true);
+      await flushMutations();
+      page2.api.setPointerPermit(false);
+      await flushMutations();
+    }
+    const host2 = hostOf(page2);
+    host2.style.cssText = 'position: fixed !important; top: 0 !important';
+    await flushMutations();
+    expect(host2.style.cssText).toContain('pointer-events: auto !important');
+    expect(host2.style.cssText).toContain('top: 12px !important');
+  });
+
   it('I2: a cold drag trailing click does not take over, even after the dedupe window', () => {
     const page = loadPage();
     page.api.configure({ ...AGENT_CONFIG });
@@ -694,6 +734,21 @@ describe('user-control page script: Done notch', () => {
     expect(page.sent).toHaveLength(2);
     page.respond({ success: true, phase: 'agent' });
     expect(shadowText(page)).toMatch(/empty area/i);
+  });
+
+  it('Fix 3: a pointer permit makes the Done notch click-through only until the permit ends', async () => {
+    const page = userPage();
+    vi.advanceTimersByTime(600); // armed
+    const host = hostOf(page);
+    expect(page.api.setPointerPermit(true)).toBe(true);
+    expect(host.style.cssText).toContain('pointer-events: none !important');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.api.setPointerPermit(false)).toBe(true);
+    expect(host.style.cssText).toContain('pointer-events: auto !important');
+    await vi.advanceTimersByTimeAsync(0);
+    // Owner access is back immediately: no re-arm delay after a permit.
+    clickShadow(page, shadowButton(page, 'bc-uc-done'));
+    expect(page.sent).toEqual([{ type: 'userControlDone', token: 'tok-user-1' }]);
   });
 
   it('synthetic, agent-permit, covered, moved, unarmed and unfocused Done clicks fail', () => {
