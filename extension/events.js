@@ -43,6 +43,7 @@ import {
   removeProtectedTab,
 } from "./lib/vault-actions.js";
 import { dropCard, takeCardDecision } from "./lib/vault-card.js";
+import { handleUserControlMessage } from "./lib/user-control-ui.js";
 import { getActivityLog } from "./lib/activity-log.js";
 import { peekTaskQuestion, recordTaskQuestion, takeTaskQuestion, waitForTaskAnswerAck } from "./lib/task-questions.js";
 
@@ -206,6 +207,11 @@ export function registerEventListeners() {
       return true;
     }
     if (msg.type === "vaultCardDecision") return relayCardDecision(msg, sender, respond);
+    // User-control takeover/Done from the pill/notch page script: the UI
+    // module validates extension id, tab, frame, document, token and phase.
+    if (msg.type === "userControlTakeover" || msg.type === "userControlDone") {
+      return handleUserControlMessage(msg, sender, respond);
+    }
     if (msg.type === "openVault") {
       if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup/popup.html")) return false;
       openPrivateVault().then(() => respond({ success: true })).catch(() => respond({ success: false }));

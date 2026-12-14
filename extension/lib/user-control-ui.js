@@ -1,0 +1,455 @@
+/**
+ * Background side of the user-control pill/notch (design 2026-12-14, Task 2):
+ * which tab shows the protected UI, for which shield context, and the
+ * validation that turns its runtime messages into Task 1 state transitions.
+ *
+ * The page script (control/user-control-notch.js) runs in every frame's
+ * isolated world. A takeover/Done message is accepted only from this
+ * extension, the recorded tab, a frame the UI was installed into (Done:
+ * the top frame), the recorded document where the sender carries one, with
+ * the per-installation token, in the phase that message belongs to. The
+ * token is never exported from this module and never enters the page DOM.
+ *
+ * Shield mechanics stay in lib/overlay.js, which registers suspend/restore
+ * hooks here (overlay imports this module, never the reverse). Suspending
+ * removes the shield's input listeners so the owner can type; restoring
+ * reinstalls them BEFORE finishTakeover resolves any waiter. The router/CDP
+ * gate that freezes the agent during user control is Task 3: it registers
+ * started/finished event hooks below and must not be read as done here.
+ */
+import {
+  beginResume, beginTakeover, finishTakeover, markUserControl, userControlFor,
+} from './user-control.js';
+
+const NOTCH_SCRIPT = 'control/user-control-notch.js';
+
+/**
+ * tabId -> { token, context: {sessionId, agentName, taskId}, phase,
+ *            expiresAt, frames: Map<frameId, documentId|null> }
+ */
+const uiByTab = new Map();
+
+let shieldHooks = { suspend: null, restore: null };
+let eventHooks = { started: null, finished: null };
+
+/** Overlay registers how to suspend/restore the input shield around user control. */
+export function registerUserControlShieldHooks(hooks) {
+  shieldHooks = { suspend: hooks?.suspend ?? null, restore: hooks?.restore ?? null };
+}
+
+/**
+ * Task 3 seam: daemon started/finished frames hang off these hooks.
+ * `started(record)` runs after markUserControl; `finished(record)` after
+ * finishTakeover (shield already restored, waiters already resolved).
+ * A throwing hook never strands the tab.
+ */
+export function registerUserControlEventHooks(hooks) {
+  eventHooks = { started: hooks?.started ?? null, finished: hooks?.finished ?? null };
+}
+
+function emit(hook, record) {
+  try { hook?.(record); } catch { /* notification is best-effort; state is durable */ }
+}
+
+const cleanContext = (context) => (context && typeof context.sessionId === 'string' && context.sessionId
+  ? {
+    sessionId: context.sessionId,
+    agentName: typeof context.agentName === 'string' && context.agentName ? context.agentName : null,
+    taskId: typeof context.taskId === 'string' && context.taskId ? context.taskId : null,
+  }
+  : null);
+
+function newToken() {
+  return globalThis.crypto?.randomUUID?.() ?? `uc-ui-${Date.now()}-${Math.random()}`;
+}
+
+function configFor(entry) {
+  return {
+    token: entry.token,
+    phase: entry.phase,
+    agentName: entry.context.agentName,
+    lang: chrome.i18n?.getUILanguage?.() || 'en',
+    expiresAt: entry.phase === 'agent' ? entry.expiresAt : null,
+  };
+}
+
+/** Runs in the frame's isolated world, where control/user-control-notch.js defined the UI. */
+function configureUi(config) {
+  return globalThis.__bcUserControl?.configure(config) === true;
+}
+function hideUi() {
+  return globalThis.__bcUserControl?.hide() === true;
+}
+
+/**
+ * Inject the page script (idempotent there) and configure it, in all frames
+ * or one frame. Records which frame/document accepted it: that set is the
+ * trusted UI state message validation checks senders against.
+ */
+async function pushUi(tabId, entry, frameId = null, { install = true } = {}) {
+  const target = frameId == null ? { tabId, allFrames: true } : { tabId, frameIds: [frameId] };
+  try {
+    const installed = install
+      ? await chrome.scripting.executeScript({ target, world: 'ISOLATED', files: [NOTCH_SCRIPT] })
+      : [];
+    const configured = await chrome.scripting.executeScript({
+      target, world: 'ISOLATED', func: configureUi, args: [configFor(entry)],
+    });
+    let accepted = false;
+    const byFrame = new Map();
+    for (const result of Array.isArray(configured) ? configured : []) {
+      if (Number.isInteger(result?.frameId)) byFrame.set(result.frameId, result);
+    }
+    for (const result of Array.isArray(installed) ? installed : []) {
+      if (!Number.isInteger(result?.frameId)) continue;
+      const configResult = byFrame.get(result.frameId);
+      if (configResult && configResult.result === false) continue;
+      entry.frames.set(result.frameId,
+        typeof result.documentId === 'string' ? result.documentId
+          : typeof configResult?.documentId === 'string' ? configResult.documentId : null);
+      accepted = true;
+    }
+    // A configure result without an install result still proves the frame.
+    for (const [id, result] of byFrame) {
+      if (result.result === false) continue;
+      entry.frames.set(id, typeof result.documentId === 'string' ? result.documentId : entry.frames.get(id) ?? null);
+      accepted = true;
+    }
+    // Configure-only push to a document that lost the script: install once.
+    if (!accepted && !install) return pushUi(tabId, entry, frameId);
+    return accepted;
+  } catch {
+    return false; // protected page / closed tab: the shield decides how to report
+  }
+}
+
+/**
+ * Install or refresh the pill for a movement shield. Only a shield with a
+ * recorded owning session gets a pill: without one there is nobody to freeze
+ * or resume, and a pill that cannot work is worse than none. A live takeover
+ * record wins over the requested phase, so reinstalling a shield can never
+ * relabel user control as agent control.
+ */
+export async function installUserControlUi(tabId, context, { expiresAt = null, frameId = null } = {}) {
+  const clean = cleanContext(context);
+  const record = userControlFor(tabId);
+  const existing = uiByTab.get(tabId);
+  if (!clean && !record && !existing) return false;
+  const entry = existing ?? {
+    token: newToken(),
+    context: clean ?? { sessionId: record.sessionId, agentName: record.agentName, taskId: record.taskId },
+    phase: 'agent',
+    expiresAt: null,
+    frames: new Map(),
+  };
+  if (clean && !record) entry.context = clean;
+  if (clean && record && clean.sessionId === record.sessionId) entry.context = clean;
+  entry.phase = record ? record.phase : 'agent';
+  entry.expiresAt = expiresAt;
+  uiByTab.set(tabId, entry);
+  // Per-call shield renewals reconfigure only; navigation refresh installs.
+  return pushUi(tabId, entry, frameId, { install: !existing || existing.frames.size === 0 });
+}
+
+/**
+ * Refresh the UI after navigation (one frame) or worker recycle. With no
+ * registry entry but a restored takeover record, the entry is rebuilt from
+ * the record so the notch returns in the correct phase. A pending takeover
+ * whose suspend was interrupted by navigation completes here; a resuming
+ * one retries the restore. Returns false when this tab has no UI at all.
+ */
+export async function refreshUserControlUi(tabId, frameId = null) {
+  const record = userControlFor(tabId);
+  let entry = uiByTab.get(tabId);
+  if (!entry) {
+    if (!record) return false;
+    entry = {
+      token: newToken(),
+      context: { sessionId: record.sessionId, agentName: record.agentName, taskId: record.taskId },
+      phase: record.phase,
+      expiresAt: null,
+      frames: new Map(),
+    };
+    uiByTab.set(tabId, entry);
+  }
+  entry.phase = record ? record.phase : 'agent';
+  const pushed = await pushUi(tabId, entry, frameId);
+  if (record?.phase === 'takeover-pending') await completeTakeover(tabId, entry, record);
+  else if (record?.phase === 'resuming') await completeResume(tabId, entry, record);
+  return pushed;
+}
+
+/** Record refreshed shield context (e.g. a task lease retained after install). */
+export async function updateUserControlContext(tabId, context) {
+  const entry = uiByTab.get(tabId);
+  const clean = cleanContext(context);
+  if (!entry || !clean) return false;
+  if (entry.context.sessionId !== clean.sessionId) return false;
+  entry.context = { ...entry.context, ...clean, agentName: clean.agentName ?? entry.context.agentName };
+  return pushUi(tabId, entry, null, { install: false });
+}
+
+/** The shield linger moved: the pill must expire with the shield it belongs to. */
+export async function updateUserControlExpiry(tabId, expiresAt) {
+  const entry = uiByTab.get(tabId);
+  if (!entry) return false;
+  entry.expiresAt = expiresAt;
+  return pushUi(tabId, entry, null, { install: false });
+}
+
+/** Take the UI down with its shield (agent phase) and forget the token. */
+export async function hideUserControlUi(tabId) {
+  const entry = uiByTab.get(tabId);
+  uiByTab.delete(tabId);
+  if (!entry) return false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true }, world: 'ISOLATED', func: hideUi,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Forget the UI without touching the page (tab closed/replaced away). */
+export function forgetUserControlUi(tabId) {
+  return uiByTab.delete(tabId);
+}
+
+/** Tab replacement: the UI identity follows the tab, like the shield does. */
+export function moveUserControlUi(fromTabId, toTabId) {
+  const entry = uiByTab.get(fromTabId);
+  if (!entry || fromTabId === toTabId) return false;
+  uiByTab.delete(fromTabId);
+  uiByTab.set(toTabId, entry);
+  entry.frames.clear(); // documents did not survive the replacement
+  return true;
+}
+
+/** Public view for overlay/tests: phase + context, never the token. */
+export function userControlUiFor(tabId) {
+  const entry = uiByTab.get(tabId);
+  if (!entry) return null;
+  return { phase: entry.phase, context: { ...entry.context }, expiresAt: entry.expiresAt };
+}
+
+/** The phase the UI must show for a tab, or null when it has no UI/record. */
+export function userControlPhaseFor(tabId) {
+  return userControlFor(tabId)?.phase ?? uiByTab.get(tabId)?.phase ?? null;
+}
+
+async function configureAll(tabId, entry) {
+  return pushUi(tabId, entry, null, { install: false });
+}
+
+/** takeover-pending -> user: suspend the shield first, then release the owner. */
+async function completeTakeover(tabId, entry, record) {
+  entry.phase = 'takeover-pending';
+  await configureAll(tabId, entry);
+  const suspended = shieldHooks.suspend ? await shieldHooks.suspend(tabId, entry.context).catch(() => false) : true;
+  if (!suspended) return null;
+  const marked = markUserControl(tabId, record.takeoverId);
+  if (!marked) return null;
+  entry.phase = 'user';
+  entry.expiresAt = null;
+  await configureAll(tabId, entry);
+  emit(eventHooks.started, marked);
+  return marked;
+}
+
+/**
+ * resuming -> agent: reinstall the shield BEFORE finishTakeover, so waiters
+ * and (Task 3) tasks are told to continue only once input is protected
+ * again. On failure the owner stays in control and can press Done again.
+ */
+async function completeResume(tabId, entry, record) {
+  entry.phase = 'resuming';
+  await configureAll(tabId, entry);
+  const restored = shieldHooks.restore
+    ? await shieldHooks.restore(tabId, entry.context).catch(() => false)
+    : true;
+  const ok = restored === true || restored?.ok === true;
+  if (!ok) {
+    const back = markUserControl(tabId, record.takeoverId);
+    entry.phase = 'user';
+    await configureAll(tabId, entry);
+    return back ? { failed: true, record: back } : null;
+  }
+  const finished = finishTakeover(tabId, record.takeoverId);
+  if (!finished) return null;
+  entry.phase = 'agent';
+  entry.token = newToken(); // the Done token dies with the takeover
+  entry.expiresAt = typeof restored?.expiresAt === 'number' ? restored.expiresAt : null;
+  await configureAll(tabId, entry);
+  emit(eventHooks.finished, finished);
+  return { failed: false, record: finished };
+}
+
+/** The recorded UI a message claims to come from, or null when it is not trusted. */
+function trustedEntry(msg, sender) {
+  if (!msg || typeof msg !== 'object' || typeof msg.token !== 'string') return null;
+  if (Object.keys(msg).some((key) => key !== 'type' && key !== 'token')) return null;
+  const tabId = sender?.tab?.id;
+  if (!sender || sender.id !== chrome.runtime.id || !Number.isInteger(tabId)) return null;
+  if (!Number.isInteger(sender.frameId)) return null;
+  const entry = uiByTab.get(tabId);
+  if (!entry || entry.token !== msg.token) return null;
+  if (!entry.frames.has(sender.frameId)) return null;
+  const documentId = entry.frames.get(sender.frameId);
+  if (documentId && typeof sender.documentId === 'string' && sender.documentId !== documentId) return null;
+  return { tabId, entry };
+}
+
+/**
+ * Runtime messages from the page script: {type:"userControlTakeover",token}
+ * and {type:"userControlDone",token}. Returns true when handled (the reply
+ * is async); anything else returns false for the next listener branch.
+ * Duplicates in the phase they already reached answer idempotently; a
+ * message in the wrong phase is refused and changes nothing.
+ */
+export function handleUserControlMessage(msg, sender, respond) {
+  if (msg?.type !== 'userControlTakeover' && msg?.type !== 'userControlDone') return false;
+  const trusted = trustedEntry(msg, sender);
+  if (!trusted) {
+    respond({ success: false, code: 'USER_CONTROL_UNTRUSTED' });
+    return true;
+  }
+  const { tabId, entry } = trusted;
+  const record = userControlFor(tabId);
+  entry.phase = record ? record.phase : 'agent';
+
+  if (msg.type === 'userControlTakeover') {
+    if (record?.phase === 'user') {
+      respond({ success: true, phase: 'user' });
+      return true;
+    }
+    if (record && record.phase !== 'takeover-pending') {
+      respond({ success: false, code: 'USER_CONTROL_PHASE' });
+      return true;
+    }
+    const begun = record ?? beginTakeover(tabId, entry.context);
+    if (!begun) {
+      respond({ success: false, code: 'USER_CONTROL_CONTEXT' });
+      return true;
+    }
+    completeTakeover(tabId, entry, begun).then((marked) => {
+      respond(marked
+        ? { success: true, phase: 'user' }
+        : { success: false, code: 'USER_CONTROL_SUSPEND_FAILED', phase: 'takeover-pending' });
+    }).catch(() => respond({ success: false, code: 'USER_CONTROL_SUSPEND_FAILED' }));
+    return true;
+  }
+
+  // Done: the notch is top-frame only, so a child frame can never return control.
+  if (sender.frameId !== 0) {
+    respond({ success: false, code: 'USER_CONTROL_FRAME' });
+    return true;
+  }
+  if (record?.phase === 'resuming') {
+    respond({ success: true, phase: 'resuming' });
+    return true;
+  }
+  if (!record || record.phase !== 'user') {
+    respond({ success: false, code: 'USER_CONTROL_PHASE' });
+    return true;
+  }
+  const resuming = beginResume(tabId, record.takeoverId);
+  if (!resuming) {
+    respond({ success: false, code: 'USER_CONTROL_PHASE' });
+    return true;
+  }
+  completeResume(tabId, entry, resuming).then((result) => {
+    respond(result && !result.failed
+      ? { success: true, phase: 'agent' }
+      : { success: false, code: 'USER_CONTROL_SHIELD_RESTORE_FAILED', phase: 'user' });
+  }).catch(() => respond({ success: false, code: 'USER_CONTROL_SHIELD_RESTORE_FAILED', phase: 'user' }));
+  return true;
+}
+
+/**
+ * Shield context for a tab: the caller's explicit context wins, then the
+ * live controller (router ordinary calls), then a task lease (between task
+ * steps / after recycle). Null when no owning session is known.
+ */
+export function deriveShieldContext(explicit, controller, leases) {
+  const lease = Array.isArray(leases) ? leases[0] : undefined;
+  const sessionId = explicit?.sessionId ?? controller?.sessionId ?? lease?.sessionId ?? null;
+  if (!sessionId) return null;
+  return {
+    sessionId,
+    agentName: explicit?.agentName ?? controller?.agentName ?? null,
+    taskId: explicit?.taskId ?? (lease?.sessionId === sessionId ? lease.taskId : null),
+  };
+}
+
+/**
+ * Suspend the shield's input blocking in every frame so the owner can type.
+ * The frame element stays (the notch lives inside it, snapshot-excluded with
+ * it); only the capture listeners and hit-testing go. False when no frame
+ * accepted, so the takeover stays pending instead of stranding the owner
+ * behind a shield that still blocks them.
+ */
+export async function suspendShieldPage(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => {
+        window.__bcMouseMovementLockActive = false;
+        window.__bcAgentInputPermit = null;
+        window.__bcAgentInputUntil = 0;
+        clearTimeout(window.__bcAgentPermitTimer);
+        const root = document.documentElement;
+        const bound = root?.__bcShieldDocListeners;
+        if (bound && typeof bound.fn === 'function' && Array.isArray(bound.types)) {
+          clearTimeout(bound.timer);
+          for (const type of bound.types) document.removeEventListener(type, bound.fn, { capture: true });
+          root.__bcShieldDocListeners = null;
+        }
+        if (window === window.top) {
+          const frame = document.getElementById('__bc-lock-shield');
+          if (frame) frame.style.pointerEvents = 'none';
+        }
+        return true;
+      },
+    });
+    return Array.isArray(results) && results.some(({ result }) => result === true);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Draw the visual frame alone on a fresh document while the user controls
+ * the tab (navigation): green, pointer-events none, no input listeners, so
+ * the notch re-installs inside it and the owner is never re-blocked.
+ */
+export async function injectUserControlFrame(tabId, frameId = null) {
+  try {
+    await chrome.scripting.executeScript({
+      target: frameId == null ? { tabId } : { tabId, frameIds: [frameId] },
+      func: () => {
+        if (window !== window.top) return true;
+        const root = document.documentElement;
+        let frame = document.getElementById('__bc-lock-shield');
+        if (!frame) {
+          frame = document.createElement('div');
+          frame.id = '__bc-lock-shield';
+          root.appendChild(frame);
+        }
+        frame.style.cssText =
+          'position:fixed;inset:0;z-index:2147483647;pointer-events:none;'
+          + 'background:'
+          + 'linear-gradient(to right, rgba(22,163,74,.48) 0%, transparent 4%),'
+          + 'linear-gradient(to left, rgba(22,163,74,.48) 0%, transparent 4%),'
+          + 'linear-gradient(to bottom, rgba(22,163,74,.48) 0%, transparent 5%),'
+          + 'linear-gradient(to top, rgba(22,163,74,.48) 0%, transparent 5%);'
+          + 'box-shadow:inset 0 0 35px 7.5px rgba(22,163,74,.25);';
+        return true;
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
