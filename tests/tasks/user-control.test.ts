@@ -1,0 +1,631 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { z } from 'zod';
+import { loadTask, saveTask, validateTask } from '../../mcp-server/src/tasks/store.js';
+import { buildEvidenceReport } from '../../mcp-server/src/tasks/evidence.js';
+import { runTask } from '../../mcp-server/src/tasks/runner.js';
+import { handleUserControlEvent, resumeAfterUserControl } from '../../mcp-server/src/tasks/user-control.js';
+import { configureTaskRunner, runTaskWithReport } from '../../mcp-server/src/tasks/wiring.js';
+import { composeUserControlHandler } from '../../mcp-server/src/daemon-bridge.js';
+import type { UserControlEvent } from '../../mcp-server/src/bridge-user-control.js';
+import type { Task } from '../../mcp-server/src/tasks/types.js';
+import type { ToolDefinition, ToolHost, ToolResult } from '../../mcp-server/src/tools/types.js';
+import { outcomeOf, textResult } from '../../mcp-server/src/tools/types.js';
+
+let dir: string;
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bc-tasks-user-control-'));
+});
+afterEach(() => {
+  configureTaskRunner();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+const UC_LINE =
+  'USER_IN_CONTROL: The user is controlling tab 7. Wait with browser_wait {tabId:7, until:"user-done"}; then take a fresh snapshot before acting.';
+
+function event(over: Partial<UserControlEvent> = {}): UserControlEvent {
+  return {
+    phase: 'started',
+    takeoverId: 'take-1',
+    epoch: 1,
+    tabId: 7,
+    sessionId: 'sess-1',
+    taskId: 'task-1',
+    startedAt: 1_000,
+    finishedAt: null,
+    ...over,
+  };
+}
+
+function baseTask(over: Partial<Task> = {}): Task {
+  return {
+    id: 'task-1',
+    goal: 'Confirm the page',
+    constraints: ['read-only'],
+    steps: [
+      { tool: 'fake-read', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'ready' }] },
+    ],
+    state: 'running',
+    evidence: [],
+    sessionId: 'sess-1',
+    ...over,
+  };
+}
+
+const tabSchema = z.object({ tabId: z.number().optional() }).strict();
+const dummyHost: ToolHost = {
+  sessionId: 'sess-1',
+  callTool: async () => {
+    throw new Error('no extension in test');
+  },
+};
+
+function tool(
+  name: string,
+  handler: ToolDefinition['handler'],
+  idempotent = true,
+): ToolDefinition {
+  return {
+    name,
+    summary: `Fake ${name} for user-control tests`,
+    description: `Test-only stand-in for ${name}.`,
+    inputSchema: tabSchema,
+    ...(idempotent ? { idempotent: true as const } : {}),
+    handler,
+  };
+}
+
+function ucResult(dispatchState: 'not-started' | 'in-flight'): ToolResult {
+  return outcomeOf({
+    success: false,
+    error: UC_LINE,
+    code: 'USER_IN_CONTROL',
+    userControl: {
+      code: 'USER_IN_CONTROL',
+      tabId: 7,
+      takeoverId: 'take-1',
+      epoch: 1,
+      sessionId: 'sess-1',
+      taskId: 'task-1',
+      phase: 'user',
+      dispatchState,
+      started: dispatchState === 'in-flight',
+    },
+  });
+}
+
+function ucError(dispatchState: 'not-started' | 'in-flight'): Error {
+  const err = new Error(UC_LINE) as Error & { result?: unknown };
+  err.result = {
+    success: false,
+    error: UC_LINE,
+    code: 'USER_IN_CONTROL',
+    userControl: {
+      code: 'USER_IN_CONTROL',
+      tabId: 7,
+      takeoverId: 'take-1',
+      epoch: 1,
+      sessionId: 'sess-1',
+      taskId: 'task-1',
+      phase: 'user',
+      dispatchState,
+      started: dispatchState === 'in-flight',
+    },
+  };
+  return err;
+}
+
+const fakeBridge = {
+  callTool: async () => ({ success: true, tabId: 7, text: 'ready', url: 'https://example.com' }),
+  sendControl: () => undefined,
+};
+
+describe('task store user-control state', () => {
+  it('round-trips paused-user-control with its takeover record', async () => {
+    const task = baseTask({
+      state: 'paused-user-control',
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'user', startedAt: 1_000,
+      },
+    });
+    await saveTask(task, dir);
+    expect(await loadTask('task-1', dir)).toEqual(task);
+  });
+
+  it('rejects corrupt user-control records', () => {
+    const good = baseTask({
+      state: 'paused-user-control',
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'finished',
+        startedAt: 1_000, finishedAt: 2_000,
+      },
+    });
+    expect(validateTask(good).userControl?.phase).toBe('finished');
+    const corrupt: unknown[] = [
+      { ...good, state: 'paused-user' },
+      { ...good, userControl: { ...good.userControl, phase: 'pending' } },
+      { ...good, userControl: { ...good.userControl, tabId: -1 } },
+      { ...good, userControl: { ...good.userControl, tabId: 1.5 } },
+      { ...good, userControl: { ...good.userControl, takeoverId: '' } },
+      { ...good, userControl: { ...good.userControl, sessionId: 42 } },
+      { ...good, userControl: { ...good.userControl, startedAt: Number.NaN } },
+      { ...good, userControl: { ...good.userControl, finishedAt: undefined } },
+      {
+        ...good,
+        userControl: {
+          takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'user',
+          startedAt: 1_000, finishedAt: 2_000,
+        },
+      },
+      { ...good, userControl: { ...good.userControl, surprise: true } },
+    ];
+    for (const raw of corrupt) expect(() => validateTask(raw)).toThrowError();
+  });
+
+  it('report text names the paused state and takeover', () => {
+    const task = baseTask({
+      state: 'paused-user-control',
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'user', startedAt: 1_000,
+      },
+    });
+    const report = buildEvidenceReport(task);
+    expect(report.json.state).toBe('paused-user-control');
+    expect(report.text).toContain('paused-user-control');
+    expect(report.text).toContain('take-1');
+    expect(report.text).toContain('tabId=7');
+    expect(report.json.unconfirmed.some((item) => item.reason.includes('take-1'))).toBe(true);
+  });
+});
+
+describe('handleUserControlEvent', () => {
+  it('pauses a planned or running task on started, idempotently', async () => {
+    for (const state of ['planned', 'running'] as const) {
+      await saveTask(baseTask({ state }), dir);
+      await handleUserControlEvent(event(), fakeBridge, { tasksDir: dir });
+      await handleUserControlEvent(event(), fakeBridge, { tasksDir: dir });
+      const stored = await loadTask('task-1', dir);
+      expect(stored?.state).toBe('paused-user-control');
+      expect(stored?.userControl).toEqual({
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'user', startedAt: 1_000,
+      });
+      expect(stored?.evidence.filter((line) => line.includes('paused-user-control'))).toHaveLength(1);
+      expect(stored?.report?.json.state).toBe('paused-user-control');
+      expect(stored?.report?.text).toContain('take-1');
+    }
+  });
+
+  it('ignores no-task, wrong-session, unknown-task and settled tasks without failing', async () => {
+    await saveTask(baseTask(), dir);
+    await handleUserControlEvent(event({ taskId: null }), fakeBridge, { tasksDir: dir });
+    await handleUserControlEvent(event({ sessionId: 'sess-other' }), fakeBridge, { tasksDir: dir });
+    await handleUserControlEvent(event({ taskId: 'task-missing' }), fakeBridge, { tasksDir: dir });
+    expect((await loadTask('task-1', dir))?.state).toBe('running');
+
+    for (const over of [
+      { state: 'done' as const },
+      { state: 'failed' as const },
+      { state: 'failed' as const, cancelled: true },
+      { state: 'paused-question' as const },
+      { state: 'paused-login' as const },
+    ]) {
+      await saveTask(baseTask(over), dir);
+      await handleUserControlEvent(event(), fakeBridge, { tasksDir: dir });
+      const stored = await loadTask('task-1', dir);
+      expect(stored?.state).toBe(over.state);
+      expect(stored?.userControl).toBeUndefined();
+      // A finished event must not resurrect any of them either.
+      const resumed: string[] = [];
+      await handleUserControlEvent(event({ phase: 'finished', finishedAt: 2_000 }), fakeBridge, {
+        tasksDir: dir,
+        resume: (task) => { resumed.push(task.id); },
+      });
+      expect(resumed).toEqual([]);
+      expect((await loadTask('task-1', dir))?.state).toBe(over.state);
+    }
+  });
+
+  it('resumes a paused task once on finished; duplicates and stale takeovers do not re-resume', async () => {
+    await saveTask(baseTask(), dir);
+    await handleUserControlEvent(event(), fakeBridge, { tasksDir: dir });
+    const resumed: string[] = [];
+    const resume = (task: Task) => { resumed.push(task.id); };
+    // A finished frame for a different takeover must not resume this pause.
+    await handleUserControlEvent(
+      event({ phase: 'finished', takeoverId: 'take-old', finishedAt: 1_500 }),
+      fakeBridge,
+      { tasksDir: dir, resume },
+    );
+    expect(resumed).toEqual([]);
+    expect((await loadTask('task-1', dir))?.userControl?.phase).toBe('user');
+
+    await handleUserControlEvent(event({ phase: 'finished', finishedAt: 2_000 }), fakeBridge, {
+      tasksDir: dir, resume,
+    });
+    await handleUserControlEvent(event({ phase: 'finished', finishedAt: 2_000 }), fakeBridge, {
+      tasksDir: dir, resume,
+    });
+    await vi.waitFor(() => expect(resumed).toEqual(['task-1']));
+    const stored = await loadTask('task-1', dir);
+    expect(stored?.state).toBe('paused-user-control');
+    expect(stored?.userControl?.phase).toBe('finished');
+    expect(stored?.userControl?.finishedAt).toBe(2_000);
+  });
+
+  it('finished before the pause is recorded on a running task without a second resume', async () => {
+    await saveTask(baseTask(), dir);
+    const resumed: string[] = [];
+    await handleUserControlEvent(event({ phase: 'finished', finishedAt: 2_000 }), fakeBridge, {
+      tasksDir: dir,
+      resume: (task) => { resumed.push(task.id); },
+    });
+    const stored = await loadTask('task-1', dir);
+    expect(stored?.state).toBe('running');
+    expect(stored?.userControl?.phase).toBe('finished');
+    expect(resumed).toEqual([]);
+  });
+
+  it('a started resend after finished never resurrects the pause', async () => {
+    await saveTask(baseTask(), dir);
+    await handleUserControlEvent(event({ phase: 'finished', finishedAt: 2_000 }), fakeBridge, { tasksDir: dir });
+    await handleUserControlEvent(event(), fakeBridge, { tasksDir: dir });
+    const stored = await loadTask('task-1', dir);
+    expect(stored?.state).toBe('running');
+    expect(stored?.userControl?.phase).toBe('finished');
+  });
+
+  it('a duplicate background run in this process does not execute the task twice', async () => {
+    await saveTask(baseTask({ state: 'planned' }), dir);
+    let runs = 0;
+    let release!: (task: Task) => void;
+    const held = new Promise<Task>((resolve) => { release = resolve; });
+    configureTaskRunner(async (id) => {
+      runs += 1;
+      const task = await loadTask(id, dir);
+      await held;
+      return { ...task!, state: 'done' as const };
+    });
+    const first = runTaskWithReport('task-1', { tasksDir: dir });
+    const second = await runTaskWithReport('task-1', { tasksDir: dir });
+    expect(second.state).toBe('planned');
+    release(second);
+    expect((await first).state).toBe('done');
+    expect(runs).toBe(1);
+  });
+
+  it('the composed daemon handler pauses the task beside the IPC forward, once', async () => {
+    await saveTask(baseTask(), dir);
+    const forwarded: string[] = [];
+    const handler = composeUserControlHandler(
+      (e) => { forwarded.push(e.phase); },
+      fakeBridge,
+      { tasksDir: dir },
+    );
+    await handler(event());
+    await handler(event());
+    expect(forwarded).toEqual(['started']);
+    expect((await loadTask('task-1', dir))?.state).toBe('paused-user-control');
+  });
+
+  it('default finished resume re-reads the page on the bridge before running the task', async () => {
+    await saveTask(baseTask(), dir);
+    await handleUserControlEvent(event(), fakeBridge, { tasksDir: dir });
+    const order: string[] = [];
+    const bridge = {
+      callTool: async (name: string, params: Record<string, unknown>, sessionId?: string) => {
+        order.push(`${name}:${String(params.tabId)}:${String(sessionId)}`);
+        return { success: true, tabId: 7, text: 'ready', url: 'https://example.com' };
+      },
+      sendControl: (type: string, payload?: Record<string, unknown>) => {
+        order.push(`${type}:${String(payload?.taskId)}:${String(payload?.sessionId)}`);
+      },
+    };
+    configureTaskRunner(async (id) => {
+      order.push(`run:${id}`);
+      const task = await loadTask(id, dir);
+      return { ...task!, state: 'done' as const };
+    });
+    // Through the production composition: it injects the bridge resume.
+    const handler = composeUserControlHandler(() => undefined, bridge, { tasksDir: dir });
+    await handler(event({ phase: 'finished', finishedAt: 2_000 }));
+    await vi.waitFor(() => expect(order).toEqual(['browser_snapshot:7:sess-1', 'run:task-1', 'taskLockRelease:task-1:sess-1']));
+  });
+});
+
+describe('runner user-control pauses', () => {
+  it('a not-started refusal pauses between steps and leaves the step not-run', async () => {
+    const calls: string[] = [];
+    const task = baseTask({
+      state: 'planned',
+      steps: [
+        { tool: 'fake-read', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'ready' }] },
+        { tool: 'fake-next', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'ready' }] },
+      ],
+    });
+    await saveTask(task, dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-read', tool('fake-read', async () => { calls.push('fake-read'); return textResult('ready'); })],
+      ['fake-next', tool('fake-next', async () => { calls.push('fake-next'); return ucResult('not-started'); })],
+      ['browser_snapshot', tool('browser_snapshot', async () => textResult('ready'))],
+    ]);
+    const paused = await runTask('task-1', { tasksDir: dir, tools, host: dummyHost });
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('ok');
+    expect(paused.steps[1]?.result).toBeUndefined();
+    expect(paused.userControl?.takeoverId).toBe('take-1');
+    expect((await loadTask('task-1', dir))?.state).toBe('paused-user-control');
+  });
+
+  it('an in-flight mutating refusal pauses with the step unknown, then resume reconciles it', async () => {
+    let clicks = 0;
+    let page = 'before';
+    const task = baseTask({
+      state: 'planned',
+      constraints: ['allow-mutations'],
+      steps: [
+        { tool: 'fake-click', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'saved' }] },
+      ],
+    });
+    await saveTask(task, dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-click', tool('fake-click', async () => {
+        clicks += 1;
+        page = 'saved';
+        throw ucError('in-flight');
+      }, false)],
+      ['browser_snapshot', tool('browser_snapshot', async () => textResult(page))],
+    ]);
+    const paused = await runTask('task-1', { tasksDir: dir, tools, host: dummyHost });
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('unknown');
+    expect(clicks).toBe(1);
+
+    // Done: the resume re-reads, reconciliation confirms the click landed,
+    // and the mutating step is never executed a second time.
+    await handleUserControlEvent(event({ phase: 'finished', finishedAt: 2_000 }), fakeBridge, {
+      tasksDir: dir,
+      resume: async (toResume) => {
+        await resumeAfterUserControl(toResume.id, {
+          tasksDir: dir,
+          readPage: async () => ({ url: 'https://example.com', text: page, ref: 'browser_snapshot tab 7' }),
+          continueWith: () => runTask(toResume.id, { tasksDir: dir, tools, host: dummyHost }),
+        });
+      },
+    });
+    await vi.waitFor(async () => {
+      expect((await loadTask('task-1', dir))?.state).toBe('done');
+    });
+    expect(clicks).toBe(1);
+    expect((await loadTask('task-1', dir))?.steps[0]?.result?.status).toBe('ok');
+  });
+
+  it('resume re-runs an unknown mutating step only when reconciliation says it did not happen', async () => {
+    let clicks = 0;
+    const task = baseTask({
+      state: 'paused-user-control',
+      constraints: ['allow-mutations'],
+      steps: [
+        {
+          tool: 'fake-click', params: { tabId: 7 },
+          verify: [{ kind: 'text-present', value: 'saved' }],
+          result: { status: 'unknown', detail: 'interrupted in flight' },
+        },
+      ],
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'finished',
+        startedAt: 1_000, finishedAt: 2_000,
+      },
+    });
+    await saveTask(task, dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-click', tool('fake-click', async () => { clicks += 1; return textResult('clicked'); }, false)],
+      ['browser_snapshot', tool('browser_snapshot', async () => textResult(clicks > 0 ? 'saved' : 'before'))],
+    ]);
+    const done = await resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      readPage: async () => ({ url: 'https://example.com', text: 'before', ref: 'browser_snapshot tab 7' }),
+      continueWith: () => runTask('task-1', { tasksDir: dir, tools, host: dummyHost }),
+    });
+    expect(done.state).toBe('done');
+    expect(clicks).toBe(1);
+  });
+
+  it('resume never bypasses mutation approval for a reconciled step', async () => {
+    let clicks = 0;
+    const task = baseTask({
+      state: 'paused-user-control',
+      constraints: [],
+      steps: [
+        {
+          tool: 'fake-click', params: { tabId: 7 },
+          verify: [{ kind: 'text-present', value: 'saved' }],
+          result: { status: 'unknown', detail: 'interrupted in flight' },
+        },
+      ],
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'finished',
+        startedAt: 1_000, finishedAt: 2_000,
+      },
+    });
+    await saveTask(task, dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-click', tool('fake-click', async () => { clicks += 1; return textResult('clicked'); }, false)],
+      ['browser_snapshot', tool('browser_snapshot', async () => textResult('before'))],
+    ]);
+    const asked: string[] = [];
+    const result = await resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      readPage: async () => ({ url: 'https://example.com', text: 'before', ref: 'browser_snapshot tab 7' }),
+      continueWith: () => runTask('task-1', {
+        tasksDir: dir,
+        tools,
+        host: dummyHost,
+        questions: {
+          ask: async (input) => {
+            asked.push(input.text);
+            const stored = await loadTask('task-1', dir);
+            stored!.state = 'paused-question';
+            await saveTask(stored!, dir);
+            return { id: 'q-1', taskId: 'task-1', text: input.text, kind: 'confirm' as const, options: ['yes', 'no'] };
+          },
+        },
+      }),
+    });
+    expect(clicks).toBe(0);
+    expect(asked).toHaveLength(1);
+    expect(result.state).toBe('paused-question');
+  });
+
+  it('a takeover during the verification snapshot pauses with the step unknown', async () => {
+    const task = baseTask({ state: 'planned' });
+    await saveTask(task, dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-read', tool('fake-read', async () => textResult('ready'))],
+      ['browser_snapshot', tool('browser_snapshot', async () => ucResult('in-flight'))],
+    ]);
+    const paused = await runTask('task-1', { tasksDir: dir, tools, host: dummyHost });
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('unknown');
+    expect(paused.userControl?.tabId).toBe(7);
+  });
+
+  it('fast Done before the runner pauses: an in-flight step reconciles and the run finishes once', async () => {
+    let clicks = 0;
+    const task = baseTask({
+      state: 'planned',
+      constraints: ['allow-mutations'],
+      steps: [
+        { tool: 'fake-click', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'saved' }] },
+      ],
+    });
+    await saveTask(task, dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-click', tool('fake-click', async () => {
+        clicks += 1;
+        // Done lands (and is recorded) before the runner sees the refusal.
+        const stored = await loadTask('task-1', dir);
+        stored!.userControl = {
+          takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'finished',
+          startedAt: 1_000, finishedAt: 2_000,
+        };
+        await saveTask(stored!, dir);
+        throw ucError('in-flight');
+      }, false)],
+      ['browser_snapshot', tool('browser_snapshot', async () => textResult('saved'))],
+    ]);
+    const done = await runTask('task-1', { tasksDir: dir, tools, host: dummyHost });
+    expect(done.state).toBe('done');
+    expect(clicks).toBe(1);
+    expect(done.steps[0]?.result?.status).toBe('ok');
+  });
+
+  it('fast Done before the runner pauses: a not-started step re-reads the page, then runs once', async () => {
+    const order: string[] = [];
+    let attempts = 0;
+    const task = baseTask({ state: 'planned' });
+    await saveTask(task, dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-read', tool('fake-read', async () => {
+        attempts += 1;
+        order.push(`read-${attempts}`);
+        if (attempts === 1) {
+          const stored = await loadTask('task-1', dir);
+          stored!.userControl = {
+            takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'finished',
+            startedAt: 1_000, finishedAt: 2_000,
+          };
+          await saveTask(stored!, dir);
+          return ucResult('not-started');
+        }
+        return textResult('ready');
+      })],
+      ['browser_snapshot', tool('browser_snapshot', async () => {
+        order.push('snapshot');
+        return textResult('ready');
+      })],
+    ]);
+    const done = await runTask('task-1', { tasksDir: dir, tools, host: dummyHost });
+    expect(done.state).toBe('done');
+    expect(attempts).toBe(2);
+    // The page is re-read after Done before the step runs again.
+    expect(order).toEqual(['read-1', 'snapshot', 'read-2', 'snapshot']);
+  });
+
+  it('a stored pause from another process wins over the runner save and keeps verified progress', async () => {
+    const calls: string[] = [];
+    const task = baseTask({
+      state: 'planned',
+      steps: [
+        { tool: 'fake-read', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'ready' }] },
+        { tool: 'fake-next', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'ready' }] },
+      ],
+    });
+    await saveTask(task, dir);
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-read', tool('fake-read', async () => {
+        calls.push('fake-read');
+        // The daemon records the pause while this run is mid-step.
+        const stored = await loadTask('task-1', dir);
+        stored!.state = 'paused-user-control';
+        stored!.userControl = {
+          takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'user', startedAt: 1_000,
+        };
+        await saveTask(stored!, dir);
+        return textResult('ready');
+      })],
+      ['fake-next', tool('fake-next', async () => { calls.push('fake-next'); return textResult('ready'); })],
+      ['browser_snapshot', tool('browser_snapshot', async () => textResult('ready'))],
+    ]);
+    const paused = await runTask('task-1', { tasksDir: dir, tools, host: dummyHost });
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('ok');
+    expect(paused.steps[1]?.result).toBeUndefined();
+    expect(calls).toEqual(['fake-read']);
+    const stored = await loadTask('task-1', dir);
+    expect(stored?.state).toBe('paused-user-control');
+    expect(stored?.steps[0]?.result?.status).toBe('ok');
+  });
+
+  it('runTask refuses a paused-user-control task directly', async () => {
+    await saveTask(baseTask({
+      state: 'paused-user-control',
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'finished',
+        startedAt: 1_000, finishedAt: 2_000,
+      },
+    }), dir);
+    await expect(runTask('task-1', { tasksDir: dir, tools: new Map(), host: dummyHost }))
+      .rejects.toThrowError(/paused-user-control/);
+  });
+
+  it('resumeAfterUserControl refuses while the user still controls and stays paused when the re-read fails', async () => {
+    await saveTask(baseTask({
+      state: 'paused-user-control',
+      userControl: {
+        takeoverId: 'take-1', tabId: 7, sessionId: 'sess-1', phase: 'user', startedAt: 1_000,
+      },
+    }), dir);
+    await expect(resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      readPage: async () => ({ url: 'https://example.com', text: 'ready' }),
+    })).rejects.toThrowError(/USER_IN_CONTROL|still controls/);
+    expect((await loadTask('task-1', dir))?.state).toBe('paused-user-control');
+
+    const stored = await loadTask('task-1', dir);
+    stored!.userControl = { ...stored!.userControl!, phase: 'finished', finishedAt: 2_000 };
+    await saveTask(stored!, dir);
+    let continued = false;
+    const stayed = await resumeAfterUserControl('task-1', {
+      tasksDir: dir,
+      readPage: async () => { throw new Error('TAB_NOT_FOUND: tab 7 is gone'); },
+      continueWith: async (task) => { continued = true; return task; },
+    });
+    expect(continued).toBe(false);
+    expect(stayed.state).toBe('paused-user-control');
+    expect(stayed.userControl?.phase).toBe('finished');
+    expect(stayed.evidence.join('\n')).toContain('re-read');
+  });
+});

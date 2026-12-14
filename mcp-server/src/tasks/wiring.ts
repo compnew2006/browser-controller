@@ -28,7 +28,10 @@
  * must not block on a whole task).
  *
  * In-flight tracking: `runTaskWithReport` marks a task running while it
- * executes, in this process's module state. `browser_task_cancel` refuses
+ * executes, in this process's module state, and a second background
+ * resume of a task already running here is dropped — a duplicate
+ * user-control finished frame or manual resume must not run it twice.
+ * `browser_task_cancel` refuses
  * a task that is running here — wait for it to pause or finish, then
  * cancel; a task that merely says `running` in its file but is not
  * running here (a stale record after a restart) can still be cancelled.
@@ -50,11 +53,13 @@ import { createLogger } from '../core/logger.js';
 import { TASK_LOCK_RELEASE_WIRE_ACTION, TASK_QUESTION_WIRE_ACTION } from '../protocol/wire-tools.js';
 import type { ActivityContextFrame } from '../protocol/frames.js';
 import type { TaskAnswerHandler } from '../bridge-task-answers.js';
-import { createActivityContext, type ToolActivity, type ToolHost } from '../tools/types.js';
+import { createActivityContext, outcomeOf, rawResultOf, type ToolActivity, type ToolHost } from '../tools/types.js';
 import { answerQuestion, askQuestion, type QuestionSendFn } from './questions.js';
 import { runTask, type RunTaskOptions } from './runner.js';
 import { loadTask } from './store.js';
 import { saveTaskWithReport } from './reporting.js';
+import { resumeAfterUserControl } from './user-control.js';
+import { pageSnapshotFromResult, resultText } from './verify.js';
 import type { Task } from './types.js';
 
 const log = createLogger('TaskWiring');
@@ -159,6 +164,13 @@ export function configureTaskRunner(fn?: TaskRunnerFn): void {
  * the cancel marker (`tasks/cancel-guard.ts`) instead of overwriting it.
  */
 export async function runTaskWithReport(id: string, options: RunTaskOptions = {}): Promise<Task> {
+  if (runningTasks.has(id)) {
+    // Already running in this process: a duplicate resume (finished
+    // frame resend, manual + automatic) must not execute it twice.
+    const stored = await loadTask(id, options.tasksDir).catch(() => null);
+    if (stored) return stored;
+    throw new Error(`task ${id} is already running in this process`);
+  }
   runningTasks.add(id);
   try {
     const task = await runTaskImpl(id, options);
@@ -179,6 +191,20 @@ export async function runTaskWithReport(id: string, options: RunTaskOptions = {}
     if (stored && (stored.cancelled === true || (stored.state === 'failed' && task.state !== 'failed'))) {
       delete stored.cancelled;
       return saveTaskWithReport(stored, options.tasksDir);
+    }
+    // User control (Task 5): a stored pause another process recorded, or
+    // a stored record that already moved past this run's paused outcome
+    // (Done resumed it), wins over the wrapper's report save — saving
+    // here would resurrect a stale pause or erase a finished takeover.
+    if (
+      stored &&
+      ((stored.state === 'paused-user-control' &&
+        (task.state !== 'paused-user-control' ||
+          stored.userControl?.takeoverId !== task.userControl?.takeoverId ||
+          stored.userControl?.phase !== task.userControl?.phase)) ||
+        (task.state === 'paused-user-control' && stored.state !== 'paused-user-control'))
+    ) {
+      return stored;
     }
     delete task.cancelled;
     return saveTaskWithReport(task, options.tasksDir);
@@ -222,4 +248,54 @@ export function createTaskAnswerContinuation(bridge: TaskBridge): TaskAnswerHand
         return Promise.resolve(task);
       },
     });
+}
+
+/**
+ * The daemon's background resume for a task whose user-control takeover
+ * just finished (Task 5): re-read the page on the bridge as the task's
+ * session (`resumeAfterUserControl`), then continue the run in the
+ * background through `taskRunOptions`, so mutation approvals apply as on
+ * any run. Built here and injected into `handleUserControlEvent` by the
+ * daemon composition, so `user-control.ts` imports neither this module
+ * nor the runner. The task lock releases over the control channel
+ * directly — the MCP wire action is only routed by the daemon, and this
+ * already is the daemon.
+ */
+export function createUserControlTaskResume(
+  bridge: TaskBridge,
+  tasksDir?: string,
+): (task: Task) => Promise<void> {
+  return async (task) => {
+    const host = daemonToolHost(bridge, task.sessionId);
+    const tabId = task.userControl?.tabId;
+    await resumeAfterUserControl(task.id, {
+      tasksDir,
+      readPage: async () => {
+        const params: Record<string, unknown> = {};
+        if (tabId !== undefined) params.tabId = tabId;
+        const result = outcomeOf(await host.callTool('browser_snapshot', params));
+        if (result.isError) {
+          const error = new Error(resultText(result)) as Error & { result?: unknown };
+          error.result = rawResultOf(result);
+          throw error;
+        }
+        return pageSnapshotFromResult(result, `browser_snapshot${tabId !== undefined ? ` tab ${tabId}` : ''}`);
+      },
+      continueWith: (toContinue) => {
+        const runOptions = taskRunOptions(
+          host,
+          (message) => {
+            bridge.sendControl(message.type, { question: message.question });
+          },
+          tasksDir,
+          toContinue.id,
+        );
+        runOptions.releaseTaskLock = async (settledTaskId: string) => {
+          bridge.sendControl('taskLockRelease', { sessionId: task.sessionId, taskId: settledTaskId });
+        };
+        resumeTaskInBackground(toContinue.id, runOptions);
+        return Promise.resolve(toContinue);
+      },
+    });
+  };
 }

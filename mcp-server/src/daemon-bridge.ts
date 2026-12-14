@@ -19,14 +19,19 @@
  *   ready (the bridge's provider hook), so the popup card returns.
  * - the extension's `userControl` started/finished frames are recorded by
  *   one composed handler (`composeUserControlHandler`): the mirror dedupes
- *   them and the daemon forwards an IPC event to the owning session. Task 5
- *   adds task pause/resume inside that same composition, so there is never
- *   a second ack path.
+ *   them, task pause/resume (`tasks/user-control.ts`) records the
+ *   transition, and the daemon forwards an IPC event to the owning
+ *   session — one composition, never a second ack path.
  */
 import { ExtensionBridge } from './bridge.js';
 import { DEFAULT_WS_HOST, DEFAULT_WS_PORT } from './daemon-config.js';
 import { pendingQuestions, restorePendingQuestions } from './tasks/questions.js';
-import { createTaskAnswerContinuation } from './tasks/wiring.js';
+import { createTaskAnswerContinuation, createUserControlTaskResume } from './tasks/wiring.js';
+import {
+  handleUserControlEvent,
+  type HandleUserControlOptions,
+  type UserControlBridge,
+} from './tasks/user-control.js';
 import {
   createUserControlMirror,
   type UserControlEvent,
@@ -49,17 +54,28 @@ export interface DaemonBridgeOptions {
 
 /**
  * The single composition point for user-control events: mirror (dedupe +
- * record) around the downstream work. Task 5 plugs task pause/resume in
- * here, beside the IPC forward, so every transition is recorded once and
- * acked once. A downstream throw leaves the event unrecorded, so the
- * extension's resend retries it.
+ * record) around the downstream work — task pause/resume beside the IPC
+ * forward, so every transition is recorded once and acked once. The task
+ * handler runs first: if the forward then throws, the resend retries it
+ * against an idempotent task transition; if the task handler throws, the
+ * frame stays unacked and neither side records a half-transition.
  */
-export function composeUserControlHandler(forward: (event: UserControlEvent) => void): UserControlHandler {
-  const mirror = createUserControlMirror((event) => {
+export function composeUserControlHandler(
+  forward: (event: UserControlEvent) => void,
+  bridge?: UserControlBridge,
+  taskOptions?: HandleUserControlOptions,
+): UserControlHandler {
+  const mirror = createUserControlMirror(async (event) => {
     log.info(
       `user control ${event.phase} on tab ${event.tabId} (takeover ${event.takeoverId}, session ${event.sessionId}` +
       `${event.taskId ? `, task ${event.taskId}` : ''})`,
     );
+    await handleUserControlEvent(event, bridge, {
+      ...taskOptions,
+      resume:
+        taskOptions?.resume ??
+        (bridge ? createUserControlTaskResume(bridge, taskOptions?.tasksDir) : undefined),
+    });
     forward(event);
   });
   return mirror.handle;
@@ -77,7 +93,7 @@ export async function createDaemonBridge(options: DaemonBridgeOptions): Promise<
   });
   bridge.setSessionRoster(options.sessionRoster);
   bridge.setTaskAnswerHandler(createTaskAnswerContinuation(bridge));
-  bridge.setUserControlHandler(composeUserControlHandler(options.onUserControl));
+  bridge.setUserControlHandler(composeUserControlHandler(options.onUserControl, bridge));
   bridge.setPendingTaskQuestionsProvider(() => pendingQuestions());
   try {
     await restorePendingQuestions();

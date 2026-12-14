@@ -12,10 +12,37 @@ import type { EvidenceReport } from './evidence.js';
 
 /**
  * The lifecycle of a task. `paused-question` waits for the user's answer,
- * `paused-login` waits for the user to complete login by takeover; both
- * resume from the step they stopped at.
+ * `paused-login` waits for the user to complete login by takeover, and
+ * `paused-user-control` waits for the user to press Done after taking
+ * input control of the task's tab; all resume from the step they stopped at.
  */
-export type TaskState = 'planned' | 'running' | 'paused-question' | 'paused-login' | 'done' | 'failed';
+export type TaskState =
+  | 'planned'
+  | 'running'
+  | 'paused-question'
+  | 'paused-login'
+  | 'paused-user-control'
+  | 'done'
+  | 'failed';
+
+/**
+ * The user-control takeover a task is paused for (design 2026-12-14,
+ * Task 5), recorded by the daemon's event handler (`tasks/user-control.ts`)
+ * or by the runner when a step call is refused `USER_IN_CONTROL`.
+ * `phase: 'user'` means the user still holds the tab — the task must not
+ * run and a manual resume refuses; `phase: 'finished'` means Done was
+ * pressed and the shield restored, so the task may resume (re-reading the
+ * page first). The record stays after the resume so status and the
+ * evidence report can name the takeover; a later takeover replaces it.
+ */
+export interface TaskUserControl {
+  takeoverId: string;
+  tabId: number;
+  sessionId: string;
+  phase: 'user' | 'finished';
+  startedAt: number;
+  finishedAt?: number;
+}
 
 /** One rule that verifies a step, applied to the page snapshot and text after the step. */
 export type VerifyRule =
@@ -68,6 +95,9 @@ export interface TaskStep {
  *   refused TAB_LOCKED; a task with no session resumes with no session and
  *   can only act on unowned tabs. The store accepts it as an opaque string
  *   and never invents one.
+ * - `userControl` is the takeover record above, present once a takeover
+ *   has paused (or fast-finished against) this task. The store validates
+ *   its shape like every other field, so a hand-edited record fails closed.
  * - `cancelled` is the cross-process cancel marker (Task 8, fix round 1):
  *   set only by `browser_task_cancel`, alongside the `failed` state and
  *   the cancellation evidence, so a run in flight in another process
@@ -90,4 +120,5 @@ export interface Task {
   report?: { text: string; json: EvidenceReport };
   sessionId?: string;
   cancelled?: boolean;
+  userControl?: TaskUserControl;
 }

@@ -1,105 +1,72 @@
 /**
  * The sequential task runner (specs/011-professional-browsing-layer, FR-002/FR-003/FR-020).
  *
- * `runTask` loads a task, runs its steps in order through the MCP tools
- * registered in `tools/registry.ts`, and stops at the first failure: a tool
- * error, a failed verification, an unknown tool, a refused mutating step, or
- * a step whose params fail the tool's schema all end the task as `failed`
- * with the evidence recorded, and the next step never runs. Progress is saved
- * after every step, so a paused task resumes from its first unfinished step
- * instead of starting over.
+ * `runTask` loads a task, runs its steps in order through the registry
+ * tools, and stops at the first failure (tool error, failed verification,
+ * unknown tool, refused mutating step, invalid params) with the evidence
+ * recorded. Progress saves after every step, so a paused task resumes
+ * from its first unfinished step, never from the start.
  *
- * Two seams, both explicit:
- * - Verification is the real verifier from `verify.ts`: after a step's tool
- *   call succeeds, the runner reads the page again and applies the step's
- *   verify rules to that snapshot — the tool result alone is never evidence
- *   of success. `runTask` takes an injectable `verify` with the same
- *   `(step, snapshot)` signature for tests; the default is `verifyStep`.
- * - Tool resolution defaults to the registry's `toolMap`; tests pass a small
- *   map of fake tools instead. Registry tools need a `ToolHost` to invoke;
- *   injected tools run with whatever host the caller passes (fakes ignore it).
+ * Seams: verification is `verify.ts` against a fresh `browser_snapshot`
+ * read after the step (a snapshot step's own result is its snapshot);
+ * with no snapshot tool/host the step fails `verify-failed` — a tool
+ * result alone is never evidence. Tool resolution defaults to the
+ * registry `toolMap` (loaded lazily: registry -> task tools -> runner
+ * would cycle); tests inject fakes. Params are schema-validated
+ * (`prepareToolParams`) before the P4 gate reads them. Tab binding: the
+ * current tab (opened by a step, or first of a `browser_tabs list`) is
+ * injected into later tabId steps and recorded on the step, so a resume
+ * rebinds to it.
  *
- * How the runner obtains the snapshot for verification: after a step's tool
- * call succeeds, it reads the page again with `browser_snapshot` on the
- * tab the step acted on — unless the step itself was `browser_snapshot`,
- * in which case its own result already is the snapshot. When no snapshot
- * tool is available, or no host is available to call it with, the step
- * fails as `verify-failed` instead of falling back to its own result: a
- * tool result alone is never evidence of success, so verification must
- * never pass on a page that was never read. The snapshot read is an extra
- * `browser_snapshot` call after most steps; that is the cost of verifying
- * against the page instead of the tool result.
- *
- * Params are validated before a step runs: `prepareToolParams` applies the
- * tool's own schema (plus its `normalize`, for borrowed parameter names), so
- * a step that cannot be executed fails here with an `INVALID_ARGUMENT`
- * detail instead of reaching the handler — or the extension — unvalidated.
- * Validation runs before the P4 gate, because the gate reads the params.
- *
- * Tab binding: several tools require `tabId`, which a plan cannot know up
- * front. The runner keeps the current tab — the tab a step without `tabId`
- * opened, or the first tab a `browser_tabs list` step returned (the
- * session's own tab, else the user's focused tab) — and injects it into a
- * later step that takes `tabId` and names none, mirroring the default-tab
- * logic in `tools/batch.ts`. The tab a step acted on is recorded on that
- * step's params, so a resumed run rebinds to it instead of losing it. A
- * step that still has no tab to bind to fails validation with the
- * evidence, never executes silently.
- *
- * Session check (Design §2): after each step's snapshot read, and before
- * its verification, the runner asks the session agent what page the task is
- * on. A landing on a login URL the task did not mean to be on is an expiry:
- * the task pauses in `paused-login` at that step — the step is recorded
- * `unknown`, so the resume reconciles it (re-reads the page and confirms
- * whether its effect happened) before re-running it — and the user
- * completes login by takeover; the task is not failed. A security-warning
- * page fails the step as `verify-failed`: it is never a login page and never
- * a successful target page, and it has to be dismissed explicitly first. A
- * login page without redirect proof is not an expiry, so verification
- * judges it. The redirect proof for a non-navigate step is the page the
- * task was on before the step, seeded at run start from the completed
- * steps (last navigate target, else the URL the last completed step
- * verified against), so a resumed run still proves expiry on its first
- * unfinished step. Re-checking the page before continuing is
- * `resumeAfterLogin`'s job in `session.ts`, not this runner's: `runTask`
- * refuses a `paused-login` task outright and directs the caller there —
- * the single resume entry point — instead of executing a step blind on
- * whatever page is showing.
+ * Session check (Design §2): on the verification snapshot, a landing on
+ * a login URL the task did not mean to be on is an expiry — pause
+ * `paused-login`, step `unknown` for resume reconciliation; a security
+ * warning fails `verify-failed`; a login page without redirect proof
+ * (the page the task meant to be on, seeded from completed steps) is
+ * judged by verification. `runTask` refuses `paused-login` directly:
+ * `resumeAfterLogin` re-checks the page first, the single entry point.
+ * Likewise `paused-question` resumes only through `answerQuestion`, and
+ * `paused-user-control` only through `resumeAfterUserControl`.
  *
  * Recovery (Design §6, `recovery.ts`): retryable failures retry inside
- * the policy's retry budget under the first attempt's approval, and an
- * unknown outcome is reconciled before any retry — a coded TIMEOUT on a
- * mutating step is an unknown outcome too — so a paused-then-resumed
- * mutating step is never executed twice blind.
+ * the policy budget under the first attempt's approval; an unknown
+ * outcome (incl. a coded TIMEOUT on a mutating step) reconciles before
+ * any retry, so a resumed mutating step never executes twice blind.
  *
- * Read-only default (FR-020, binding ruling P4): a step that can change site
- * data (save/send/delete) is refused unless the task explicitly allows
- * mutations. What counts as mutating is a per-tool, per-action
- * classification in `isMutatingTool` — NOT the retry-safety `idempotent`
- * flag, which only says whether re-running the tool is safe. A refused step
- * fails the task with the refusal in its evidence; it never executes
- * silently. There are two approval paths: the `allow-mutations` constraint,
- * and — when the caller wires `options.questions.ask` — a mutation-approval
- * question (Design §5): the runner pauses in `paused-question` and asks the
- * user whether to allow this mutation; a `yes` records a per-step approval
- * and the resume continues from the same step, a `no` fails the task with
- * the refusal as evidence. The question path adds an approval route; it
- * never weakens the gate — without a wired ask, the refusal stands.
+ * Read-only default (FR-020, ruling P4; classification in
+ * `mutations.ts`, not the retry-safety `idempotent` flag): a mutating
+ * step is refused
+ * unless approved — the `allow-mutations` constraint, or, when
+ * `options.questions.ask` is wired, a mutation-approval question that
+ * pauses `paused-question` (`yes` records a per-step approval, `no`
+ * fails with the refusal as evidence). The question path adds a route;
+ * it never weakens the gate.
  *
- * Cross-process cancel (Task 8, fix round 1): the MCP process and the
- * daemon are different processes, so a cancel from one cannot see the
- * other's in-flight set — the run re-checks the stored record before
- * every save instead (`cancel-guard.ts`): a stored cancel marker means
- * another process cancelled the task, so the run aborts at that save —
- * no further step executes and no save overwrites the cancellation —
- * and the stored cancelled record is the run's outcome.
+ * Cross-process (cancel Task 8; user control design 2026-12-14 Task 5):
+ * every save re-reads the stored record (`user-control.ts` guard). A
+ * stored cancel marker aborts the run at that save; a stored
+ * `paused-user-control` pause wins over a stale save (verified progress
+ * merges, the run stops). A step refused `USER_IN_CONTROL` before
+ * dispatch pauses with the step not-run; interrupted in flight or
+ * during its verification snapshot it pauses with the step `unknown`.
+ * A fast Done recorded before the refusal settles reconciles/re-reads
+ * and continues this run exactly once instead of stranding a pause.
  */
 import type { ToolDefinition, ToolHost, ToolResult } from '../tools/types.js';
 import { rawResultOf } from '../tools/types.js';
 import { NO_DEFAULT_TAB, TAB_OR_ORIGIN } from '../tools/batch-limits.js';
 import { prepareToolParams } from '../tools/params.js';
 import { loadTask } from './store.js';
-import { TaskCancelledExternally, saveTaskUnlessCancelled } from './cancel-guard.js';
+import { TaskCancelledExternally } from './cancel-guard.js';
+import {
+  TaskPausedForUserControl,
+  UserControlInterruption,
+  assertNotPausedForUserControl,
+  saveTaskUnlessPausedOrCancelled as saveTaskUnlessCancelled,
+  settleUserControlInterruption,
+  userControlEvidenceOf,
+  type UserControlEvidence,
+} from './user-control.js';
 import type { Task, TaskStep } from './types.js';
 import type { PageSnapshot, VerifyOutcome } from './verify.js';
 import { readFreshSnapshot, readSnapshotAfterStep, verifyStep } from './verify.js';
@@ -131,37 +98,17 @@ export interface RunTaskOptions {
   tools?: ReadonlyMap<string, ToolDefinition>;
   /** Verifier to apply after each step; defaults to `verifyStep`. */
   verify?: VerifyStepFn;
-  /**
-   * The human question protocol (Design §5): when a mutating step lacks
-   * approval and an ask is wired, the runner pauses in `paused-question`
-   * and asks the user whether to allow this mutation instead of failing
-   * outright. Without one the step is refused and the task fails, as
-   * before — the question path adds an approval route, it never weakens
-   * the gate.
-   */
+  /** Question protocol (Design §5): ask instead of refusing a mutating step outright; never weakens the gate. */
   questions?: {
     ask?: AskQuestionFn;
   };
-  /**
-   * Session checking (Design §2): after each step's snapshot read, the
-   * runner asks the session agent what page the task is on. `profile` is
-   * the browser profile the task runs in; `knownLoginUrls` is the caller's
-   * per-(profile, origin) slice of site knowledge (008). `detectSession`
-   * is injectable for tests; the default is the real `detectSession`.
-   */
+  /** Session checking (Design §2); `detectSession` injectable for tests. */
   session?: {
     profile?: string;
     knownLoginUrls?: readonly string[];
     detectSession?: DetectSessionFn;
   };
-  /**
-   * The recovery policy (Design §6, `recovery.ts`): retryable failures
-   * retry inside the attempt budget; an unknown outcome is reconciled
-   * before any retry. `readPage` re-reads the page for reconciliation
-   * (default: a fresh `browser_snapshot` on the bound tab); `sleep`
-   * waits between retries (default: a real timer); `policy` overrides
-   * the Design values (tests only).
-   */
+  /** Recovery policy (Design §6); `policy` overrides are tests-only. */
   recovery?: {
     policy?: RetryPolicy;
     readPage?: () => Promise<PageSnapshot>;
@@ -174,12 +121,7 @@ import { ALLOW_MUTATIONS, NAVIGATE_HISTORY_ACTIONS, isMutatingTool, taskAllowsMu
 // importing the classification from the runner, where it used to live.
 export { ALLOW_MUTATIONS, isMutatingTool, taskAllowsMutations };
 
-/**
- * The tab a step's result names, if any: the `tabId` a navigate/snapshot
- * result carries, or the first tab of a `browser_tabs list` result — the
- * session's own tab, else the user's focused tab
- * (`extension/handlers/tabs.js`, `listTabs`).
- */
+/** The tab a step's result names: its `tabId`, or the first tab of a `browser_tabs list` result. */
 function tabIdFromResult(result: ToolResult): number | undefined {
   const raw = rawResultOf(result);
   if (!raw) return undefined;
@@ -219,22 +161,9 @@ async function failStep(
   await saveTaskUnlessCancelled(task, tasksDir);
 }
 
-/**
- * Run a saved task from its first unfinished step. Returns the task in its
- * final state: `done` when every step verified, `failed` at the first step
- * that did not. Throws when the task was never saved, and when the task is
- * `paused-login` — that state resumes only through `resumeAfterLogin`,
- * which re-checks the page first.
- */
+/** Run a saved task from its first unfinished step; throws for a missing or directly-unresumable paused task. */
 export async function runTask(id: string, options: RunTaskOptions = {}): Promise<Task> {
-  // The registry is loaded lazily, not imported at the top: the registry
-  // imports the task tools (`tasks/tools.ts`), and the task tools import
-  // this runner — a static import here would close the cycle
-  // `registry → tools → runner → registry`, and a test importing the
-  // task tools first would hit the registry reading their not-yet
-  // initialised definitions. By the time a run executes, every module is
-  // loaded, so the dynamic import is only a load-order seam, never a
-  // behaviour difference. Callers that pass `options.tools` never touch it.
+  // Registry loaded lazily: a static import would cycle registry -> task tools -> runner.
   const tools = options.tools ?? (await import('../tools/registry.js')).toolMap;
   const verify = options.verify ?? verifyStep;
   const hostRequired = options.tools === undefined;
@@ -242,29 +171,24 @@ export async function runTask(id: string, options: RunTaskOptions = {}): Promise
   const task = await loadTask(id, options.tasksDir);
   if (!task) throw new Error(`task not found: ${id}`);
 
-  // A task paused for login resumes only through `resumeAfterLogin`, which
-  // re-checks the page first: running it directly would execute the next
-  // step blind on whatever page is showing — possibly still the login page.
+  // Paused states resume only through their re-checking entry points, never blind.
   if (task.state === 'paused-login') {
     throw new Error(
       `cannot run task ${id} directly: task is paused-login — resume it with resumeAfterLogin, which re-checks the page first`,
     );
   }
-
-  // A task paused for a question resumes only through `answerQuestion`,
-  // which records the answer first: running it directly would execute the
-  // next step without the answer the task is waiting for — and, for a
-  // mutation-approval question, without the approval. Same rule as
-  // `paused-login` above, which resumes only through `resumeAfterLogin`.
   if (task.state === 'paused-question') {
     throw new Error(
       `cannot run task ${id} directly: task is paused-question — answer it with answerQuestion, which resumes the task from the same step`,
     );
   }
+  if (task.state === 'paused-user-control') {
+    throw new Error(
+      `cannot run task ${id} directly: task is paused-user-control — resume it with resumeAfterUserControl, which re-reads the page first`,
+    );
+  }
 
-  // A task with no steps cannot run: completing it with no evidence would
-  // claim success for work that never happened. Fail it instead, with the
-  // reason recorded, so a zero-step record is visible, not vacuously done.
+  // A zero-step task cannot complete with no evidence: fail it visibly.
   if (task.steps.length === 0) {
     task.state = 'failed';
     task.evidence.push('failed: the task has no steps — a zero-step task cannot run and completes with no evidence');
@@ -275,6 +199,12 @@ export async function runTask(id: string, options: RunTaskOptions = {}): Promise
   try {
     return await runTaskSteps(task, id, tools, verify, hostRequired, options);
   } catch (error) {
+    if (error instanceof TaskPausedForUserControl) {
+      // Another process paused the task for user control while this run
+      // was in flight: the stored paused record (progress merged) is the
+      // run's outcome, and no further step executed on the user's tab.
+      return error.stored;
+    }
     if (error instanceof TaskCancelledExternally) {
       // Another process cancelled the task while this run was in
       // flight: the run stopped at its next save instead of
@@ -287,14 +217,7 @@ export async function runTask(id: string, options: RunTaskOptions = {}): Promise
   }
 }
 
-/**
- * The run itself, split out of `runTask` so the wrapper above can
- * turn an external cancel into the stored cancelled record: the
- * saves below go through `saveTaskUnlessCancelled`, which throws
- * `TaskCancelledExternally` when another process cancelled the
- * task, and the throw unwinds the whole run — no further step
- * executes and no save overwrites the cancellation.
- */
+/** The run itself; guarded saves throw on external cancel/pause, unwinding to the wrapper. */
 async function runTaskSteps(
   task: Task,
   id: string,
@@ -328,12 +251,37 @@ async function runTaskSteps(
 
   // The page re-read reconciliation runs against: a fresh snapshot on
   // the tab the task is bound to (or the caller's injected reader).
-  const reconcileReadPage =
+  let ucReadEvidence: UserControlEvidence | undefined;
+  const baseReadPage =
     options.recovery?.readPage ??
     (() => readFreshSnapshot(tools, options.host, boundTabId, 'to reconcile the step'));
+  const reconcileReadPage = async (): Promise<PageSnapshot> => {
+    try {
+      return await baseReadPage();
+    } catch (error) {
+      ucReadEvidence ??= userControlEvidenceOf(error);
+      throw error;
+    }
+  };
+  // A fast-Done retry that meets the same takeover refusing again is a
+  // stale Done, not a loop: the second settle pauses instead.
+  const ucSettles = new Map<string, number>();
+  const settle = async (step: TaskStep, index: number, evidence: UserControlEvidence) => {
+    const key = `${index}:${evidence.takeoverId ?? evidence.tabId}`;
+    const count = (ucSettles.get(key) ?? 0) + 1;
+    ucSettles.set(key, count);
+    return settleUserControlInterruption(task, step, index, evidence, {
+      tasksDir: options.tasksDir,
+      reread: reconcileReadPage,
+      forcePause: count > 1,
+    });
+  };
 
   for (let index = 0; index < task.steps.length; index++) {
     const step = task.steps[index];
+    // A pause recorded by another process stops the run between steps,
+    // before anything else executes on the tab the user holds.
+    await assertNotPausedForUserControl(task, options.tasksDir);
     // Resume: a step that already verified keeps its result and never re-runs.
     if (step.result?.status === 'ok') continue;
 
@@ -341,12 +289,26 @@ async function runTaskSteps(
     // it (`recovery.ts`) before running it again — never blindly
     // re-execute a step that may already have run (Design §6).
     if (step.result?.status === 'unknown') {
-      const resumed = await reconcileUnknownStep(task, step, {
-        readPage: reconcileReadPage,
-        verify,
-        save: () => saveTaskUnlessCancelled(task, options.tasksDir),
-        fail: (detail) => failStep(task, step, index, 'failed', detail, options.tasksDir),
-      });
+      ucReadEvidence = undefined;
+      let resumed;
+      try {
+        resumed = await reconcileUnknownStep(task, step, {
+          readPage: reconcileReadPage,
+          verify,
+          save: () => saveTaskUnlessCancelled(task, options.tasksDir),
+          fail: (detail) => {
+            const evidence = ucReadEvidence ?? userControlEvidenceOf(new Error(detail));
+            if (evidence) throw new UserControlInterruption(evidence);
+            return failStep(task, step, index, 'failed', detail, options.tasksDir);
+          },
+        });
+      } catch (error) {
+        if (!(error instanceof UserControlInterruption)) throw error;
+        const settled = await settle(step, index, error.evidence);
+        if (settled.kind === 'paused') return settled.task;
+        index -= 1;
+        continue;
+      }
       if (resumed.url !== undefined) lastUrl = resumed.url;
       if (resumed.outcome === 'confirmed') continue;
       if (resumed.outcome === 'unknown') return task;
@@ -437,20 +399,44 @@ async function runTaskSteps(
     // retry runs under the same approval the first attempt had — it
     // neither re-asks for approval nor executes without it — and a
     // TIMEOUT on a mutating step is reconciled before any retry.
-    const attempt = await executeStepWithRecovery(
-      task,
-      step,
-      // Registry tools need the host (checked above); injected tools ignore it.
-      () => def.handler(options.host as ToolHost, validated),
-      {
-        policy: options.recovery?.policy,
-        mutating: isMutatingTool(def, validated),
-        sleep: options.recovery?.sleep,
-        readPage: reconcileReadPage,
-        verify,
-        fail: (detail) => failStep(task, step, index, 'failed', detail, options.tasksDir),
-      },
-    );
+    let ucEvidence: UserControlEvidence | undefined;
+    ucReadEvidence = undefined;
+    let attempt;
+    try {
+      attempt = await executeStepWithRecovery(
+        task,
+        step,
+        // Registry tools need the host (checked above); injected tools ignore it.
+        async () => {
+          try {
+            const result = await def.handler(options.host as ToolHost, validated);
+            if (result.isError) ucEvidence ??= userControlEvidenceOf(result);
+            return result;
+          } catch (error) {
+            ucEvidence ??= userControlEvidenceOf(error);
+            throw error;
+          }
+        },
+        {
+          policy: options.recovery?.policy,
+          mutating: isMutatingTool(def, validated),
+          sleep: options.recovery?.sleep,
+          readPage: reconcileReadPage,
+          verify,
+          fail: (detail) => {
+            const evidence = ucEvidence ?? ucReadEvidence ?? userControlEvidenceOf(new Error(detail));
+            if (evidence) throw new UserControlInterruption(evidence);
+            return failStep(task, step, index, 'failed', detail, options.tasksDir);
+          },
+        },
+      );
+    } catch (error) {
+      if (!(error instanceof UserControlInterruption)) throw error;
+      const settled = await settle(step, index, error.evidence);
+      if (settled.kind === 'paused') return settled.task;
+      index -= 1;
+      continue;
+    }
     if (attempt.reconciledUrl !== undefined) lastUrl = attempt.reconciledUrl;
     if (attempt.kind === 'failed') return task;
     if (attempt.kind === 'reconciled') {
@@ -482,6 +468,16 @@ async function runTaskSteps(
     try {
       snapshot = await readSnapshotAfterStep(step, result, tools, options.host, verifyTabId);
     } catch (error) {
+      const evidence = userControlEvidenceOf(error);
+      if (evidence) {
+        // The step executed but its verification read was frozen: the
+        // outcome is unknown, reconciled after Done like any in-flight
+        // interruption — never verified on the tool result alone.
+        const settled = await settle(step, index, { ...evidence, dispatchState: 'in-flight' });
+        if (settled.kind === 'paused') return settled.task;
+        index -= 1;
+        continue;
+      }
       const detail = error instanceof Error ? error.message : String(error);
       await failStep(task, step, index, 'verify-failed', detail, options.tasksDir);
       return task;

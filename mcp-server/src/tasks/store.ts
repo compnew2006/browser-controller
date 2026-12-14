@@ -29,7 +29,7 @@ import {
 } from '../core/json-store.js';
 import { isRecord } from '../core/guards.js';
 import { isTaskId, TASK_ID_PATTERN } from './task-id.js';
-import type { StepResult, Task, TaskState, TaskStep, VerifyRule } from './types.js';
+import type { StepResult, Task, TaskState, TaskStep, TaskUserControl, VerifyRule } from './types.js';
 import type { CheckedStep, EvidenceReport, FoundValue, UnresolvedItem } from './evidence.js';
 
 /**
@@ -59,7 +59,7 @@ export const MAX_TASK_BYTES = 256 * 1024;
 
 const TASK_FILE = new RegExp(`^${TASK_ID_PATTERN}\\.json$`, 'u');
 
-const TASK_STATES: ReadonlySet<string> = new Set(['planned', 'running', 'paused-question', 'paused-login', 'done', 'failed']);
+const TASK_STATES: ReadonlySet<string> = new Set(['planned', 'running', 'paused-question', 'paused-login', 'paused-user-control', 'done', 'failed']);
 const STEP_STATUSES: ReadonlySet<string> = new Set(['ok', 'failed', 'verify-failed', 'unknown']);
 const VERIFY_KINDS: ReadonlySet<string> = new Set(['url-contains', 'text-present', 'element-count', 'no-error-text']);
 
@@ -217,9 +217,50 @@ function validateEvidenceReport(raw: unknown): EvidenceReport {
   };
 }
 
+/**
+ * The takeover record (`types.ts`): known keys only, a known phase, and
+ * timestamps that agree with the phase — `user` carries no `finishedAt`,
+ * `finished` must carry one — so a hand-edited record cannot claim Done
+ * was pressed while the user still holds the tab, or the reverse.
+ */
+function validateUserControl(raw: unknown): TaskUserControl {
+  if (!isRecord(raw) || !hasOnlyKeys(raw, ['takeoverId', 'tabId', 'sessionId', 'phase', 'startedAt', 'finishedAt'])) {
+    throw corrupt('a task user-control record needs takeoverId, tabId, sessionId, phase and startedAt');
+  }
+  const isId = (value: unknown): value is string =>
+    typeof value === 'string' && value !== '' && value.length <= 256;
+  const isTimestamp = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  if (!isId(raw.takeoverId) || !isId(raw.sessionId)) {
+    throw corrupt('a task user-control record needs takeover and session ids');
+  }
+  if (!Number.isSafeInteger(raw.tabId) || (raw.tabId as number) < 0) {
+    throw corrupt('a task user-control record needs a tab id');
+  }
+  if (raw.phase !== 'user' && raw.phase !== 'finished') {
+    throw corrupt('a task user-control record needs a known phase');
+  }
+  if (!isTimestamp(raw.startedAt)) throw corrupt('a task user-control record needs a start time');
+  if (raw.phase === 'user' && raw.finishedAt !== undefined) {
+    throw corrupt('a user-control record still in user phase carries no finish time');
+  }
+  if (raw.phase === 'finished' && !isTimestamp(raw.finishedAt)) {
+    throw corrupt('a finished user-control record needs a finish time');
+  }
+  const record: TaskUserControl = {
+    takeoverId: raw.takeoverId,
+    tabId: raw.tabId as number,
+    sessionId: raw.sessionId,
+    phase: raw.phase,
+    startedAt: raw.startedAt,
+  };
+  if (raw.finishedAt !== undefined) record.finishedAt = raw.finishedAt as number;
+  return record;
+}
+
 /** A parsed task, or an error when the record is not a task. Unknown fields are rejected, so a file written by a newer shape never loads as an old one. */
 export function validateTask(raw: unknown): Task {
-  if (!isRecord(raw) || !hasOnlyKeys(raw, ['id', 'goal', 'constraints', 'steps', 'state', 'evidence', 'report', 'sessionId', 'cancelled'])) throw corrupt('a task needs id, goal, constraints, steps, state and evidence (report, sessionId and cancelled are optional)');
+  if (!isRecord(raw) || !hasOnlyKeys(raw, ['id', 'goal', 'constraints', 'steps', 'state', 'evidence', 'report', 'sessionId', 'cancelled', 'userControl'])) throw corrupt('a task needs id, goal, constraints, steps, state and evidence (report, sessionId, cancelled and userControl are optional)');
   // A stored id that fails validation is file-content corruption, not a
   // caller error: `requireTaskId` throws 'invalid-argument' for a
   // caller-supplied id, so only this call site translates it to 'corrupt'.
@@ -257,6 +298,7 @@ export function validateTask(raw: unknown): Task {
   if (report !== undefined) task.report = report;
   if (raw.sessionId !== undefined) task.sessionId = raw.sessionId as string;
   if (raw.cancelled !== undefined) task.cancelled = raw.cancelled as boolean;
+  if (raw.userControl !== undefined) task.userControl = validateUserControl(raw.userControl);
   return task;
 }
 

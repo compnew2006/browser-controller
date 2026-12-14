@@ -428,3 +428,49 @@ describe('browser_task tools', () => {
     expect(toolMap.get('browser_task_start')?.idempotent).toBe(undefined);
   });
 });
+
+describe('browser_task user-control status and resume (Task 5)', () => {
+  const pausedUcTask = (phase: 'user' | 'finished'): Task => ({
+    id: 'task-uc',
+    goal: 'Confirm the page',
+    constraints: ['read-only'],
+    steps: [
+      { tool: 'browser_snapshot', params: { tabId: 42 }, verify: [{ kind: 'text-present', value: 'page text' }] },
+    ],
+    state: 'paused-user-control',
+    evidence: ['paused-user-control at step 1 of 1 — takeover take-1 on tab 42'],
+    sessionId: 'test-session-1',
+    userControl: {
+      takeoverId: 'take-1', tabId: 42, sessionId: 'test-session-1', phase,
+      startedAt: 1_000, ...(phase === 'finished' ? { finishedAt: 2_000 } : {}),
+    },
+  });
+
+  it('status names paused-user-control and the takeover', async () => {
+    const host = makeFakeHost();
+    await saveTask(pausedUcTask('user'), dir);
+    const status = jsonOf(await taskStatusTool.handler(host, { taskId: 'task-uc' }));
+    expect(status.state).toBe('paused-user-control');
+    expect(status.userControl).toMatchObject({ takeoverId: 'take-1', tabId: 42, phase: 'user' });
+  });
+
+  it('manual resume refuses while the user still controls the tab', async () => {
+    const host = makeFakeHost();
+    await saveTask(pausedUcTask('user'), dir);
+    await expect(taskResumeTool.handler(host, { taskId: 'task-uc' }))
+      .rejects.toThrowError(/USER_IN_CONTROL|still controls/);
+    expect((await loadTask('task-uc', dir))?.state).toBe('paused-user-control');
+    expect(host.calls.filter((call) => call.tool === 'browser_snapshot')).toEqual([]);
+  });
+
+  it('manual resume after finished re-reads the page and completes the task', { timeout: 30_000 }, async () => {
+    const host = makeFakeHost();
+    await saveTask(pausedUcTask('finished'), dir);
+    const resumed = jsonOf(await taskResumeTool.handler(host, { taskId: 'task-uc' }));
+    expect(resumed.state).toBe('running');
+    const done = await waitForTask('task-uc', (task) => task.state === 'done' && task.report?.json.state === 'done');
+    expect(done.steps[0]?.result?.status).toBe('ok');
+    expect(host.calls.some((call) => call.tool === 'browser_snapshot' && call.params.tabId === 42)).toBe(true);
+    expect(done.evidence.join('\n')).toContain('user control');
+  });
+});

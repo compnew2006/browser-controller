@@ -17,8 +17,9 @@
  * route, it never weakens the P4 gate (the approval is per step, and a
  * `no` fails the task with the refusal as evidence).
  *
- * A task paused for login has no answer to give — the user completes login
- * by takeover — so `browser_task_resume` is its production resume path
+ * A task paused for login or user control has no answer to give — the
+ * user completes login / presses Done by takeover — so
+ * `browser_task_resume` is its production resume path
  * (final review, 2026-11-22: without it FR-006 / SC-002 were dead in
  * production — `resumeAfterLogin` had no caller). The tool re-checks the
  * page first through `resumeAfterLogin`, reading it with `browser_snapshot`
@@ -43,7 +44,7 @@
  */
 import { z } from 'zod';
 import type { ToolDefinition, ToolHost, ToolResult } from '../tools/types.js';
-import { outcomeOf, textResult } from '../tools/types.js';
+import { outcomeOf, rawResultOf, textResult } from '../tools/types.js';
 import { ERROR_CODES, formatError } from '../core/error-codes.js';
 import { defaultTasksDir, loadTask, saveTask } from './store.js';
 import { planTask } from './planner.js';
@@ -51,6 +52,7 @@ import { answerQuestion } from './questions.js';
 import { deletePendingQuestion, listPendingQuestions } from './question-store.js';
 import { saveTaskWithReport } from './reporting.js';
 import { lastKnownUrl, resumeAfterLogin, type SessionPage } from './session.js';
+import { resumeAfterUserControl } from './user-control.js';
 import { pageSnapshotFromResult, resultText } from './verify.js';
 import { isTaskRunning, resumeTaskInBackground, taskRunOptions, wireQuestionSend } from './wiring.js';
 import type { Task } from './types.js';
@@ -65,6 +67,7 @@ function taskSummary(task: Task, questions?: Array<{ id: string; text: string; o
     steps: task.steps.map((step, index) => ({ step: index + 1, tool: step.tool, status: step.result?.status ?? 'not-run' })),
     evidence: [...task.evidence],
     questions: questions ?? [],
+    ...(task.userControl ? { userControl: task.userControl } : {}),
     ...(task.report ? { report: task.report } : {}),
   };
 }
@@ -252,44 +255,50 @@ function boundTabOf(task: Task): number | undefined {
  * so the resume fails instead of continuing unread.
  */
 async function readPageForResume(host: ToolHost, task: Task): Promise<SessionPage> {
-  const tabId = boundTabOf(task);
+  const tabId = task.state === 'paused-user-control' ? task.userControl?.tabId ?? boundTabOf(task) : boundTabOf(task);
   const params: Record<string, unknown> = {};
   if (tabId !== undefined) params.tabId = tabId;
   const result = outcomeOf(await host.callTool('browser_snapshot', params));
   if (result.isError) {
-    throw new Error(`snapshot unavailable for the login re-check: ${resultText(result)}`);
+    const error = new Error(`snapshot unavailable for the resume re-check: ${resultText(result)}`) as Error & {
+      result?: unknown;
+    };
+    // Keep the refusal evidence so a user-control re-pause can name the takeover.
+    error.result = rawResultOf(result);
+    throw error;
   }
   const snapshot = pageSnapshotFromResult(result, `browser_snapshot${tabId !== undefined ? ` tab ${tabId}` : ''}`);
   return { ...snapshot, expectedUrl: lastKnownUrl(task) };
 }
 
 /**
- * Resume a task paused for login, through the production entry point:
- * re-check the page first (`resumeAfterLogin`), then continue the run in
- * the background from the same step. Refuses — INVALID_ARGUMENT — any
- * task that is not `paused-login`: a planned, running, paused-question,
- * done or failed task has no login pause to resume from, and a missing
- * task was never saved. The resume runs through `taskRunOptions`, so a
- * resumed mutating step still needs its approval (P4): the resume adds a
- * resume path, never an approval bypass. Returns the task `running` at
- * once — poll `browser_task_status` for its outcome.
+ * Resume a task paused for login or user control, through the production
+ * entry points (`resumeAfterLogin` / `resumeAfterUserControl`): re-check
+ * / re-read the page first, then continue in the background from the
+ * same step. Refuses any other state, and a user-control pause while
+ * the user still holds the tab (`USER_IN_CONTROL`): a manual resume
+ * never takes the tab back, and after Done it is safe to retry — the
+ * re-read and unknown-step reconciliation run before anything executes.
+ * The resume runs through `taskRunOptions`, so a resumed mutating step
+ * still needs its approval (P4), never a bypass.
  */
 export const taskResumeTool: ToolDefinition = {
   name: 'browser_task_resume',
-  summary: 'Resume a task paused for login',
-  description: 'Resume a task paused for login: re-check the page first, then continue from the same step in the background. Refuses tasks not paused for login.',
+  summary: 'Resume a paused task',
+  description: 'Resume a task paused for login or user control: re-check the page, then continue in the background. Refuses while the user controls the tab.',
   inputSchema: taskIdSchema,
   timeoutMs: 10_000,
   handler: async (host: ToolHost, params: Record<string, unknown>): Promise<ToolResult> => {
     const args = parseParams(taskIdSchema, params, 'browser_task_resume');
     const tasksDir = defaultTasksDir();
     const task = await requireTask(args.taskId, tasksDir);
-    if (task.state !== 'paused-login') {
+    if (task.state !== 'paused-login' && task.state !== 'paused-user-control') {
       throw new Error(
-        formatError(ERROR_CODES.INVALID_ARGUMENT, `cannot resume task ${args.taskId} after login: task is ${task.state}, not paused-login`),
+        formatError(ERROR_CODES.INVALID_ARGUMENT, `cannot resume task ${args.taskId}: task is ${task.state}, not paused-login or paused-user-control`),
       );
     }
-    const resumed = await resumeAfterLogin(args.taskId, {
+    const resume = task.state === 'paused-user-control' ? resumeAfterUserControl : resumeAfterLogin;
+    const resumed = await resume(args.taskId, {
       tasksDir,
       readPage: (toRead) => readPageForResume(host, toRead),
       continueWith: (toContinue) => {

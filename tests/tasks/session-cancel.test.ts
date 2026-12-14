@@ -139,11 +139,13 @@ describe('pauseForLogin cross-process cancel', () => {
       ],
     ]);
     await saveTask(taskWithSteps(), dir);
-    // Loads on the expired path: 1 runTask, 2 the unknown-step save's
-    // re-check, 3 `pauseForLogin`'s load, 4 the pause save's re-check —
-    // the cancel lands on that last one.
+    // Loads on the expired path: 1 runTask, 2 the running save's re-check,
+    // 3 the between-steps user-control check, 4 the unknown-step save's
+    // re-check, 5 `pauseForLogin`'s load, 6 the pause save's re-check —
+    // the cancel lands on that last one. (The count is load-order
+    // sensitive by design; Task 5's between-steps check added load 3.)
     arm.count = 0;
-    arm.onLoadCall = 4;
+    arm.onLoadCall = 6;
 
     const result = await runTaskWithReport('task-1', {
       tasksDir: dir,
