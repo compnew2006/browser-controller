@@ -29,6 +29,7 @@
     "smoke:vault-isolated": "node scripts/smoke-vault-isolated.mjs",
     "smoke:ci": "node scripts/smoke-vault-isolated.mjs --roundtrip-only",
     "smoke:vault-card": "node scripts/smoke-vault-card.mjs",
+    "smoke:user-control": "node scripts/smoke-user-control.mjs",
     "lint": "eslint mcp-server/src tests extension vitest.config.ts eslint.config.js",
     "arch:check": "vitest run tests/architecture.test.ts",
     "arch:cycles": "d=$(mktemp -d) && trap 'rm -rf \"$d\"' EXIT && node docs/audit/tools/extract2.cjs \"$PWD\" \"$d\" >/dev/null && node docs/audit/tools/check-cycles.cjs \"$d\"",

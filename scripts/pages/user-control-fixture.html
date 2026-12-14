@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>User-control fixture</title>
+<!--
+  Local fixture for the user-control takeover smoke
+  (scripts/smoke-user-control.mjs; design
+  docs/superpowers/specs/2026-12-14-user-control-takeover-design.md).
+  One page, no network and no external resources:
+
+  - #empty-area: a large non-interactive region. While the movement shield
+    is active a trusted click here must take control and must NOT reach the
+    page (#empty-clicks stays 0).
+  - #control-button / #verification / #verify: interactive controls. While
+    shielded, clicking them must not take control and must not reach the
+    page; in user control they work like ordinary page input (the
+    same-page verification step the owner took over to complete).
+  - #redirect-link: navigation through a redirect (/redirect -> /target
+    when served; #target when opened as a file).
+  - #frame: an iframe (served /frame view, srcdoc as a file). Clicking it
+    while shielded must not be misclassified as an empty area.
+
+  Served routing mirrors scripts/pages/task-fixture.html: the view comes
+  from the pathname first (/frame, /target), then the hash, then main.
+-->
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; color: #222; background: #fff; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  p { margin: 4px 0 10px; color: #555; }
+  section { display: none; }
+  section.active { display: block; }
+  #empty-area {
+    width: 520px; height: 220px; margin: 12px 0; padding: 12px;
+    border: 1px dashed #999; background: #fafafa; cursor: default;
+  }
+  label { display: block; margin: 8px 0; }
+  input { display: block; margin-top: 2px; padding: 6px; }
+  button { padding: 8px 12px; margin: 4px 4px 4px 0; cursor: pointer; }
+  iframe { width: 320px; height: 110px; border: 1px solid #999; display: block; margin: 12px 0; }
+</style>
+</head>
+<body>
+<section id="view-main">
+  <h1>User-control fixture</h1>
+  <p>Agent-controlled tab: click the empty area to take control.</p>
+  <div id="empty-area">Empty area — nothing interactive here.
+    <p>Empty-area clicks delivered to the page: <span id="empty-clicks">0</span></p>
+  </div>
+  <button id="control-button" type="button">Page control</button>
+  <span>Control clicks: <span id="control-clicks">0</span></span>
+  <form id="verify-form">
+    <label>Verification code
+      <input id="verification" name="verification" autocomplete="one-time-code">
+    </label>
+    <button id="verify" type="submit">Verify</button>
+    <span id="verify-result"></span>
+  </form>
+  <p><a id="redirect-link" href="#target">Continue through the redirect</a></p>
+  <iframe id="frame" title="Fixture frame"
+    srcdoc="<!doctype html><title>Fixture frame</title><p>Frame content</p><button type='button'>Frame control</button>"></iframe>
+</section>
+
+<section id="view-target">
+  <h1>User-control fixture — Redirect target</h1>
+  <p>Navigation landed here.</p>
+  <p><a id="back-link" href="#main">Back to the fixture</a></p>
+</section>
+
+<section id="view-frame">
+  <h1>Fixture frame</h1>
+  <p>Frame content</p>
+  <button id="frame-button" type="button">Frame control</button>
+  <span>Frame clicks: <span id="frame-clicks">0</span></span>
+</section>
+
+<script>
+(() => {
+  const views = { main: 'view-main', target: 'view-target', frame: 'view-frame' };
+  function showView(name) {
+    const wanted = views[name] || views.main;
+    for (const id of Object.values(views)) document.getElementById(id).classList.remove('active');
+    document.getElementById(wanted).classList.add('active');
+  }
+  function viewFromLocation() {
+    const segment = location.pathname.split('/').filter(Boolean).pop();
+    if (segment === 'target' || segment === 'frame') return segment;
+    const hash = location.hash.replace(/^#/, '');
+    if (hash === 'target' || hash === 'frame' || hash === 'main') return hash;
+    return 'main';
+  }
+  // Served use: real navigation/redirect and a real same-origin frame.
+  // File use keeps the hash view and the srcdoc frame above.
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    document.getElementById('redirect-link').href = '/redirect';
+    document.getElementById('back-link').href = '/';
+    const frame = document.getElementById('frame');
+    frame.removeAttribute('srcdoc');
+    frame.src = '/frame';
+  }
+  let emptyClicks = 0;
+  document.getElementById('empty-area').addEventListener('click', () => {
+    emptyClicks += 1;
+    document.getElementById('empty-clicks').textContent = String(emptyClicks);
+  });
+  let controlClicks = 0;
+  document.getElementById('control-button').addEventListener('click', () => {
+    controlClicks += 1;
+    document.getElementById('control-clicks').textContent = String(controlClicks);
+  });
+  let frameClicks = 0;
+  document.getElementById('frame-button').addEventListener('click', () => {
+    frameClicks += 1;
+    document.getElementById('frame-clicks').textContent = String(frameClicks);
+  });
+  document.getElementById('verify-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const code = document.getElementById('verification').value.trim();
+    document.getElementById('verify-result').textContent =
+      code ? `Verified: ${code}` : 'Enter the code first';
+  });
+  window.addEventListener('hashchange', () => showView(viewFromLocation()));
+  showView(viewFromLocation());
+})();
+</script>
+</body>
+</html>
