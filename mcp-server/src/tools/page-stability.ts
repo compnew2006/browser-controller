@@ -64,6 +64,10 @@ function valueOf(raw: unknown): string | undefined {
 export interface FingerprintRead {
   value: string | undefined;
   permanent: boolean;
+  /** The failure's coded name, when the read carried one (USER_IN_CONTROL ends a stable wait as itself). */
+  code?: string;
+  /** The failure's full `CODE: message` line, when the read carried one. */
+  error?: string;
 }
 
 /**
@@ -72,17 +76,26 @@ export interface FingerprintRead {
  *
  * The extension answers a tab that is gone with TAB_NOT_FOUND (or TAB_REPLACED
  * when another tab took its place); a protected page cannot be evaluated at
- * all. Every other failure is treated as transient, because the debugger
+ * all; a tab the user controls refuses the read with USER_IN_CONTROL until
+ * Done. Every other failure is treated as transient, because the debugger
  * detaching clears on the next call.
  */
-const PERMANENT_READ_FAILURES: readonly string[] = [ERROR_CODES.TAB_NOT_FOUND, ERROR_CODES.TAB_REPLACED, ERROR_CODES.NO_WINDOW, ERROR_CODES.INVALID_ARGUMENT];
+const PERMANENT_READ_FAILURES: readonly string[] = [ERROR_CODES.TAB_NOT_FOUND, ERROR_CODES.TAB_REPLACED, ERROR_CODES.NO_WINDOW, ERROR_CODES.INVALID_ARGUMENT, ERROR_CODES.USER_IN_CONTROL];
 
-/** The failure's coded name: the text before the first colon of an error payload. */
-function failureCode(raw: unknown): string | undefined {
+/** The failure's coded line: an in-band payload's error, a thrown error's message, or its payload's. */
+function failureLine(raw: unknown): string | undefined {
+  if (raw instanceof Error) {
+    const payload = (raw as Error & { result?: unknown }).result;
+    return failureLine(payload) ?? (raw.message || undefined);
+  }
   if (!raw || typeof raw !== 'object') return undefined;
   const error = (raw as Record<string, unknown>).error;
-  if (typeof error !== 'string') return undefined;
-  const code = error.split(':')[0]?.trim();
+  return typeof error === 'string' && error ? error : undefined;
+}
+
+/** The failure's coded name: the text before the first colon of its line. */
+function failureCode(line: string | undefined): string | undefined {
+  const code = line?.split(':')[0]?.trim();
   return code || undefined;
 }
 
@@ -93,13 +106,18 @@ export async function readFingerprint(host: ToolHost, tabId: number): Promise<Fi
     const raw = await host.callTool('browser_evaluate', { tabId, expression: FINGERPRINT_PROBE, timeout: 2000 });
     const value = valueOf(raw);
     if (value !== undefined) return { value, permanent: false };
-    const code = failureCode(raw);
-    return { value: undefined, permanent: code !== undefined && PERMANENT_READ_FAILURES.includes(code) };
-  } catch {
-    // A thrown call never carries a code, so it is treated as transient: the
-    // next call may well succeed, and giving up here would report a stable
-    // page as one that never settled.
-    return { value: undefined, permanent: false };
+    const error = failureLine(raw);
+    const code = failureCode(error);
+    return { value: undefined, permanent: code !== undefined && PERMANENT_READ_FAILURES.includes(code), code, error };
+  } catch (err) {
+    // A thrown call with no coded line is treated as transient: the next call
+    // may well succeed, and giving up here would report a stable page as one
+    // that never settled. A coded permanent failure (the user controls the
+    // tab) keeps its code: retrying it inside this wait cannot clear it.
+    const error = failureLine(err);
+    const code = failureCode(error);
+    const permanent = code !== undefined && PERMANENT_READ_FAILURES.includes(code);
+    return { value: undefined, permanent, ...(permanent ? { code, error } : {}) };
   }
 }
 
@@ -148,7 +166,9 @@ export interface SettleOutcome {
   /** How long the wait took. */
   waitedMs: number;
   /** Why the wait ended without the page settling, when it did not. */
-  reason?: 'unreadable' | 'timeout';
+  reason?: 'unreadable' | 'timeout' | 'user-control';
+  /** The gate's exact USER_IN_CONTROL line, when reason is 'user-control'. */
+  error?: string;
 }
 
 /**
@@ -171,6 +191,11 @@ export async function waitUntilStable(host: ToolHost, tabId: number, timeoutMs: 
   while (Date.now() < deadline) {
     const read = await readFingerprint(host, tabId);
     if (read.value === undefined) {
+      if (read.code === ERROR_CODES.USER_IN_CONTROL) {
+        // The user controls the tab and the reads are gated: end as
+        // USER_IN_CONTROL at once, not as a page that never settled.
+        return { settled: false, waitedMs: Date.now() - started, reason: 'user-control', error: read.error };
+      }
       if (read.permanent) {
         // The page cannot be read and will not come back: there is nothing to wait for.
         return { settled: false, waitedMs: Date.now() - started, reason: 'unreadable' };

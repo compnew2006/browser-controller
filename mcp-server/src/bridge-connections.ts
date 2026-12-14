@@ -1,6 +1,9 @@
 import { WebSocket } from 'ws';
 import crypto from 'node:crypto';
 import { ERROR_CODES, formatError } from './core/error-codes.js';
+import { createLogger } from './core/logger.js';
+
+const log = createLogger('Bridge');
 
 /**
  * One connected extension = one browser (profile). Several can be connected
@@ -212,5 +215,36 @@ export class ExtensionConnections {
     this.firstSeen.clear();
     this.sessionBrowser.clear();
     this.autoBrowser.clear();
+  }
+}
+
+/**
+ * The extension heartbeat: ping every live connection on an interval and
+ * close one that misses 3 pongs (its close path fails its pending calls).
+ * Extracted from bridge.ts, which sits on the 600-line maintenance gate.
+ */
+export class PingLoop {
+  private timer: ReturnType<typeof setInterval> | null = null;
+
+  start(conns: ExtensionConnections, intervalMs: number): void {
+    this.stop();
+    this.timer = setInterval(() => {
+      for (const conn of conns.live()) {
+        conn.missedPongs++;
+        if (conn.missedPongs >= 3) {
+          log.warn(`Extension unresponsive (3 missed pongs), closing (browser ${conn.label})`);
+          conn.ws.close();
+          continue;
+        }
+        try { conn.ws.send(JSON.stringify({ type: 'ping' })); } catch { /* close path handles it */ }
+      }
+    }, intervalMs);
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
   }
 }

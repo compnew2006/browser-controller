@@ -54,6 +54,8 @@ describe('Browser Controller 3.0 server surface', () => {
     // 21 646 once browser_task_resume landed and the longest descriptions
     // were trimmed (final-review fix wave, 2026-11-22): five task tools,
     // still under the 22 000 budget with room for the next tool.
+    // 21 997 once browser_wait gained until:"user-done" (user-control
+    // takeover, 2026-12-14): still 28 tools, no twenty-ninth.
     expect(json.length, `tools/list is ${json.length} chars (~${Math.round(json.length / 4)} tokens)`).toBeLessThanOrEqual(22_000);
   });
 
@@ -72,6 +74,10 @@ describe('Browser Controller 3.0 server surface', () => {
     expect(instructions).toContain('text=Sign in');
     expect(instructions).toContain('"CODE: message"');
     expect(instructions).toContain('x,y');
+    // The user-control wait flow: USER_IN_CONTROL -> browser_wait user-done -> fresh snapshot.
+    expect(instructions).toContain('USER_IN_CONTROL');
+    expect(instructions).toContain('browser_wait {tabId, until:"user-done"}');
+    expect(instructions).toContain('fresh snapshot');
     for (const name of REMOVED) expect(instructions, `instructions mention ${name}`).not.toContain(name);
   });
 

@@ -26,6 +26,7 @@ import {
 } from './bridge-auth.js';
 import {
   ExtensionConnections,
+  PingLoop,
   newConnection,
   type ExtensionConnection,
 } from './bridge-connections.js';
@@ -34,6 +35,7 @@ import { tabsAcrossBrowsers } from './bridge-tabs.js';
 import { VaultBridgeTransport } from './vault/bridge-transport.js';
 import type { BridgeOptions, PendingRequest } from './bridge-types.js';
 import { dispatchTaskAnswer, type TaskAnswerHandler } from './bridge-task-answers.js';
+import { dispatchUserControl, type UserControlHandler } from './bridge-user-control.js';
 import type { Question } from './tasks/questions.js';
 
 export { isDaemonResponsiveOnPort } from './bridge-security.js';
@@ -51,6 +53,8 @@ export class ExtensionBridge {
   private pendingRequests = new Map<string, PendingRequest>();
   /** Handler for the extension's `taskAnswer` frames (Design §5): set by the daemon, bound to `answerQuestion`. */
   private taskAnswerHandler: TaskAnswerHandler | null = null;
+  /** Handler for the extension's `userControl` frames: set by the daemon (mirror + IPC forward). */
+  private userControlHandler: UserControlHandler | null = null;
   /** Pending questions a reconnecting extension is re-asked (Design §5): set by the daemon. */
   private pendingTaskQuestionsProvider: (() => Question[]) | null = null;
   private requestId = 0;
@@ -75,7 +79,7 @@ export class ExtensionBridge {
    * socket, so this is only a diagnostic for a timed-out wait: it never fails a call early.
    */
   private lastRefusal: string | null = null;
-  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pingLoop = new PingLoop();
   private connectionWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   /** Optional HTTP handler (set by the daemon) for /pair, /status, etc. */
   private httpHandler: HttpRequestHandler | null = null;
@@ -117,6 +121,11 @@ export class ExtensionBridge {
     this.taskAnswerHandler = handler;
   }
 
+  /** Set by the daemon: record user-control transitions and ack them to the extension. */
+  setUserControlHandler(handler: UserControlHandler): void {
+    this.userControlHandler = handler;
+  }
+
   /** Set by the daemon: re-ask the pending questions when an extension (re)connects. */
   setPendingTaskQuestionsProvider(provider: () => Question[]): void {
     this.pendingTaskQuestionsProvider = provider;
@@ -131,7 +140,7 @@ export class ExtensionBridge {
     }
     this.handshakeError = null;
     this.lastRefusal = null;
-    this.startPingLoop();
+    this.pingLoop.start(this.conns, this.pingIntervalMs);
     this.connectionWaiters.forEach((waiter) => waiter.resolve());
     this.connectionWaiters = [];
     log.info(`Extension connected (browser ${conn.label})`);
@@ -189,7 +198,7 @@ export class ExtensionBridge {
     if (conn.handshakeTimer) clearTimeout(conn.handshakeTimer);
     conn.handshakeTimer = null;
     this.rejectAllPending(reason, conn);
-    if (this.conns.live().length === 0) this.stopPingLoop();
+    if (this.conns.live().length === 0) this.pingLoop.stop();
   }
 
   /**
@@ -324,6 +333,12 @@ export class ExtensionBridge {
             if (dispatchTaskAnswer(msg, this.taskAnswerHandler, (ack) => {
               this.sendToConn(conn, { type: 'taskAnswerAck', ...ack });
             })) return;
+            // User-control transitions (design 2026-12-14): no request id
+            // either — validated, recorded by the daemon's handler, acked;
+            // only ok:true clears the extension's outbox.
+            if (dispatchUserControl(msg, this.userControlHandler, (ack) => {
+              this.sendToConn(conn, { type: 'userControlAck', ...ack });
+            })) return;
             this.handleResponse(msg, conn);
           } catch (err) {
             log.error('Parse error:', err);
@@ -357,28 +372,6 @@ export class ExtensionBridge {
 
       server.listen(this.port, this.host);
     });
-  }
-
-  private startPingLoop(): void {
-    this.stopPingLoop();
-    this.pingTimer = setInterval(() => {
-      for (const conn of this.conns.live()) {
-        conn.missedPongs++;
-        if (conn.missedPongs >= 3) {
-          log.warn(`Extension unresponsive (3 missed pongs), closing (browser ${conn.label})`);
-          conn.ws.close();
-          continue;
-        }
-        try { conn.ws.send(JSON.stringify({ type: 'ping' })); } catch { /* close path handles it */ }
-      }
-    }, this.pingIntervalMs);
-  }
-
-  private stopPingLoop(): void {
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
   }
 
   private handleResponse(msg: { id: string; success: boolean; result?: unknown; error?: string }, conn: ExtensionConnection): void {
@@ -581,7 +574,7 @@ export class ExtensionBridge {
   }
 
   stop(): void {
-    this.stopPingLoop(); this.vaultTransport.dispose();
+    this.pingLoop.stop(); this.vaultTransport.dispose();
     this.rejectAllPending('Server shutting down');
     this.connectionWaiters.forEach(w => w.reject(new Error('Server shutting down')));
     this.connectionWaiters = [];
