@@ -13,6 +13,10 @@
  *     agent's exclusivity guarantee) and smart-selector fallbacks. session
  *     storage is wiped when the browser closes, which is exactly the right
  *     lifetime for both. See loadSessionState/persistSessionState.
+ *   - A module that owns its own durable per-tab state (lib/user-control.js)
+ *     registers a persisted section instead of being imported here: this file
+ *     stores its opaque blob in the same payload and hands it back on load,
+ *     so the dependency stays one-way (owner -> state) and acyclic.
  */
 import { TabMutexMap, TabLockMap, TabControlMap } from './tab-concurrency.js';
 import { unpinCdp } from './cdp-session.js';
@@ -121,6 +125,7 @@ export function followReplacedTab(fromTabId, toTabId) {
     tabLocks.lock(toTabId, grant.sessionId, { agentName: grant.agentName, since: grant.since });
   }
   tabControl.move(fromTabId, toTabId);
+  notifyPersistedSections('moveTab', fromTabId, toTabId);
   persistSessionState();
 }
 
@@ -252,6 +257,50 @@ const tabsUnlockedBeforeLoad = new Set();
 }
 
 /**
+ * Durable state owned by another module, stored as one opaque blob per key in
+ * the session payload: { serialize(), restore(raw, context), moveTab?, dropTab? }.
+ * The owner registers itself on import and calls persistSessionState() after
+ * its own mutations; this file never imports the owner. A blob whose owner has
+ * not registered yet (module not imported when the load ran) is kept verbatim
+ * across persists and handed over the moment the owner registers, so an
+ * import-order change cannot silently drop it. `context` tells restore what
+ * was decided before the load finished: { closedTabIds, releasedSessionIds,
+ * replacedTabs, stale } — stale means the stored locks belonged to a
+ * previous daemon instance, so session-owned records must not come back
+ * either, and replacedTabs maps a stored tabId to the tab that replaced it
+ * before the load finished.
+ */
+const persistedSections = new Map();
+const storedSectionBlobs = new Map();
+/** Payload keys this file owns; every other key is a registered section's blob. */
+const OWN_STATE_KEYS = new Set(['locks', 'taskShields', 'daemonInstance', 'fallbacks', 'refHighWater']);
+let lastRestoreContext = null;
+
+export function registerPersistedSection(key, section) {
+  persistedSections.set(key, section);
+  if (storedSectionBlobs.has(key) && lastRestoreContext) {
+    restorePersistedSection(key, storedSectionBlobs.get(key), lastRestoreContext);
+    // Restore may have filtered the blob; write the cleaned state back.
+    persistSessionState();
+  }
+}
+
+function restorePersistedSection(key, raw, context) {
+  try {
+    persistedSections.get(key)?.restore(raw, context);
+  } catch (error) {
+    console.warn(`[BrowserController] Restoring the saved ${key} state failed; starting without it:`, error?.message ?? error);
+  }
+}
+
+/** Tell every registered section a tab moved or closed; one section's failure must not stop the rest. */
+function notifyPersistedSections(hook, ...args) {
+  for (const section of persistedSections.values()) {
+    try { section[hook]?.(...args); } catch { /* the section owns its failure; tab lifecycle continues */ }
+  }
+}
+
+/**
  * Persist lock ownership + smart-selector fallbacks to chrome.storage.session.
  * Called after every mutation (cheap: the payload is small). Failures are
  * swallowed — persistence is a best-effort durability upgrade, never a
@@ -267,6 +316,18 @@ export function persistSessionState() {
     for (const [tabId, map] of fallbackByTab) {
       fallbacks[tabId] = Object.fromEntries(map);
     }
+    const sections = {};
+    for (const [key, blob] of storedSectionBlobs) {
+      if (!persistedSections.has(key)) sections[key] = blob;
+    }
+    for (const [key, section] of persistedSections) {
+      try {
+        sections[key] = section.serialize();
+      } catch (error) {
+        warnPersistFailure(error);
+        if (storedSectionBlobs.has(key)) sections[key] = storedSectionBlobs.get(key);
+      }
+    }
     chrome.storage.session.set({
       [SESSION_STATE_KEY]: {
         locks: tabLocks.snapshot(),
@@ -274,6 +335,7 @@ export function persistSessionState() {
         daemonInstance: adoptedDaemonInstance,
         fallbacks,
         refHighWater: Object.fromEntries(refHighWaterByTab),
+        ...sections,
       },
     }).catch(warnPersistFailure);
   } catch (error) { warnPersistFailure(error); }
@@ -329,7 +391,11 @@ export async function loadSessionState({ retryDelaysMs = LOAD_RETRY_DELAYS_MS } 
   sessionStateLoaded = true;
   closedBeforeLoad.clear();
   // A live decision changed what the stored state said: write the merged result back.
-  if (liveInstanceAdopted || locksClearedBeforeLoad || sessionsReleasedBeforeLoad.size || tabsUnlockedBeforeLoad.size) {
+  // Section blobs too: restore may have filtered stored records (closed tab,
+  // released session, stale daemon, corrupt entry), and the cleaned state
+  // must replace the stored one or the next recycle resurrects them.
+  if (liveInstanceAdopted || locksClearedBeforeLoad || sessionsReleasedBeforeLoad.size || tabsUnlockedBeforeLoad.size
+    || storedSectionBlobs.size) {
     persistDeferred = true;
   }
   liveInstanceAdopted = false;
@@ -351,12 +417,32 @@ function scheduleBackgroundLoad() {
 }
 
 function applyStoredState(state) {
-  if (!state) return;
+  // Section blobs mirror the latest payload read: one a later payload no
+  // longer carries must not be written back by the next persist.
+  storedSectionBlobs.clear();
+  if (!state || typeof state !== 'object') {
+    lastRestoreContext = { closedTabIds: new Set(), releasedSessionIds: new Set(), replacedTabs: new Map(), stale: false };
+    return;
+  }
   // The live instance wins. When it differs from the stored one, the stored locks belong to the
   // old daemon: drop them, as adoptDaemonInstance() does on an instance change.
   const storedInstance = typeof state.daemonInstance === 'string' ? state.daemonInstance : null;
   if (!liveInstanceAdopted && storedInstance) adoptedDaemonInstance = storedInstance;
   const staleLocks = locksClearedBeforeLoad || (liveInstanceAdopted && storedInstance !== adoptedDaemonInstance);
+  // Registered sections get their blob back with the pre-load decisions; blobs
+  // with no registered owner yet are kept for registerPersistedSection.
+  for (const [key, blob] of Object.entries(state)) {
+    if (!OWN_STATE_KEYS.has(key)) storedSectionBlobs.set(key, blob);
+  }
+  lastRestoreContext = {
+    closedTabIds: new Set(closedBeforeLoad),
+    releasedSessionIds: new Set(sessionsReleasedBeforeLoad),
+    replacedTabs: new Map(replacedTabs),
+    stale: staleLocks,
+  };
+  for (const key of persistedSections.keys()) {
+    if (storedSectionBlobs.has(key)) restorePersistedSection(key, storedSectionBlobs.get(key), lastRestoreContext);
+  }
   if (!staleLocks && Array.isArray(state.taskShields)) {
     for (const entry of state.taskShields) {
       if (!Array.isArray(entry) || entry.length !== 2) continue;
@@ -422,5 +508,6 @@ export function dropTabState(tabId) {
   settingOwners.delete(tabId);
   tabLocks.release(tabId);
   tabControl.release(tabId);
+  notifyPersistedSections('dropTab', tabId);
   if (!sessionStateLoaded) closedBeforeLoad.add(tabId);
 }
