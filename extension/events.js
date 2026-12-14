@@ -10,6 +10,7 @@ import {
   tabControl,
   getTabBuffer,
   persistSessionState,
+  whenSessionStateLoaded,
   dropTabState,
   dropDocumentState,
   followReplacedTab,
@@ -44,7 +45,7 @@ import {
 } from "./lib/vault-actions.js";
 import { dropCard, takeCardDecision } from "./lib/vault-card.js";
 import { handleUserControlMessage, returnUserControlFromPopup } from "./lib/user-control-ui.js";
-import { forgetUserControl, userControlFor } from "./lib/user-control.js";
+import { forgetUserControl, serializeUserControlState, userControlFor } from "./lib/user-control.js";
 import { moveActiveCalls } from "./lib/user-control-gate.js";
 import { queueUserControlEvent } from "./lib/user-control-events.js";
 import { getActivityLog } from "./lib/activity-log.js";
@@ -52,6 +53,23 @@ import { peekTaskQuestion, recordTaskQuestion, takeTaskQuestion, waitForTaskAnsw
 
 function isPopupSender(sender) {
   return sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL("popup/popup.html");
+}
+
+const STATE_UNAVAILABLE_ERROR = "STATE_UNAVAILABLE: the saved tab-lock state could not be read yet, "
+  + "so tab ownership is unknown. Retry in a few seconds.";
+
+/**
+ * Run a popup control decision only once the stored session state is in
+ * memory. In the worker-recycle window before that read lands, the
+ * in-memory takeover map is empty even while a record sits in storage:
+ * deciding then let unlock-all/unpin drop the stored record and gate, and
+ * return-control answer a false success (Task 6 review I-1). When the
+ * read failed outright, refuse instead of deciding blind.
+ */
+function afterSessionStateLoaded(respond, decide) {
+  const unavailable = () => respond({ success: false, code: "STATE_UNAVAILABLE", error: STATE_UNAVAILABLE_ERROR });
+  whenSessionStateLoaded().then((loaded) => (loaded ? decide() : unavailable()), unavailable);
+  return true; // async: the stored-state read answers first
 }
 
 /** Tells the daemon an approval card went away with its document: its request is cancelled. */
@@ -224,39 +242,46 @@ export function registerEventListeners() {
     // control this way, and it runs the same Done transition as the notch.
     if (msg.type === "returnUserControl") {
       if (!isPopupSender(sender)) return false;
-      returnUserControlFromPopup(msg.tabId, msg.takeoverId)
-        .then((result) => {
-          broadcastStatus(result.success
-            ? `Tab ${msg.tabId} returned to the agent`
-            : `Return control failed for tab ${msg.tabId} — you still control it`);
-          respond(result);
-        })
-        .catch(() => respond({ success: false, code: "USER_CONTROL_SHIELD_RESTORE_FAILED", phase: "user" }));
-      return true; // async: the shield restore answers
+      return afterSessionStateLoaded(respond, () => {
+        returnUserControlFromPopup(msg.tabId, msg.takeoverId)
+          .then((result) => {
+            broadcastStatus(result.success
+              ? `Tab ${msg.tabId} returned to the agent`
+              : `Return control failed for tab ${msg.tabId} — you still control it`);
+            respond(result);
+          })
+          .catch(() => respond({ success: false, code: "USER_CONTROL_SHIELD_RESTORE_FAILED", phase: "user" }));
+      });
     }
     if (msg.type === "unlockAll") {
-      // Snapshot first: the list of tabs whose shields need removing.
-      // A user-held tab is skipped, never unlocked under the takeover —
-      // clearing its lock would strand the record/gate with no owner to
-      // resume (Task 3 review M4). Return control first, then unlock.
-      const prev = tabLocks.snapshot();
-      const skippedUserControl = prev.filter(({ tabId }) => userControlFor(tabId)).map(({ tabId }) => tabId);
-      for (const { tabId } of prev) {
-        if (userControlFor(tabId)) continue;
-        tabLocks.release(tabId);
-        tabControl.settle(tabId); // handed back: free now, not "controlled" for the linger
-        hideLockShield(tabId);
-        clearAgentCursor(tabId);
-      }
-      // Truly clearing every lock keeps unlockAll's restore semantics
-      // (stored session state is stale); skipping a user-held tab must not.
-      if (!skippedUserControl.length) tabLocks.unlockAll();
-      persistSessionState();
-      broadcastStatus(skippedUserControl.length
-        ? `Tab locks cleared; tab ${skippedUserControl.join(", ")} still user-controlled — return control to unlock it`
-        : "All tab locks cleared");
-      respond({ success: true, skippedUserControl });
-      return false;
+      return afterSessionStateLoaded(respond, () => {
+        // A user-held tab is skipped, never unlocked under the takeover —
+        // clearing its lock would strand the record/gate with no owner to
+        // resume (Task 3 review M4). Return control first, then unlock.
+        // Skipped tabs come from the authoritative takeover records, not
+        // the lock snapshot: a takeover needs no lock under it (an agent
+        // acting on an existing tab holds none), and such a held-but-
+        // unpinned tab was invisible here — unreported, and cleared with
+        // the full stale unlockAll semantics (Task 6 review I-2).
+        const skippedUserControl = serializeUserControlState().records.map(({ tabId }) => tabId);
+        const held = new Set(skippedUserControl);
+        for (const { tabId } of tabLocks.snapshot()) {
+          if (held.has(tabId)) continue;
+          tabLocks.release(tabId);
+          tabControl.settle(tabId); // handed back: free now, not "controlled" for the linger
+          hideLockShield(tabId);
+          clearAgentCursor(tabId);
+        }
+        // Truly clearing every lock keeps unlockAll's restore semantics
+        // (stored session state is stale); a live takeover must not be
+        // cleared that way, locked or not.
+        if (!skippedUserControl.length) tabLocks.unlockAll();
+        persistSessionState();
+        broadcastStatus(skippedUserControl.length
+          ? `Tab locks cleared; tab ${skippedUserControl.join(", ")} still user-controlled — return control to unlock it`
+          : "All tab locks cleared");
+        respond({ success: true, skippedUserControl });
+      });
     }
     if (msg.type === "lockTab") {
       const owner = msg.sessionId;
@@ -264,17 +289,18 @@ export function registerEventListeners() {
         respond({ success: false, error: "tabId and sessionId required" });
         return false;
       }
-      if (userControlFor(msg.tabId)) {
-        respond({ success: false, error: `Tab ${msg.tabId} is user-controlled — return control before changing its pin` });
-        return false;
-      }
-      try {
-        lockTabUi(msg.tabId, owner, `Tab ${msg.tabId} pinned to ${owner}`);
-        respond({ success: true });
-      } catch (err) {
-        respond({ success: false, error: err?.message || String(err) });
-      }
-      return false;
+      return afterSessionStateLoaded(respond, () => {
+        if (userControlFor(msg.tabId)) {
+          respond({ success: false, error: `Tab ${msg.tabId} is user-controlled — return control before changing its pin` });
+          return;
+        }
+        try {
+          lockTabUi(msg.tabId, owner, `Tab ${msg.tabId} pinned to ${owner}`);
+          respond({ success: true });
+        } catch (err) {
+          respond({ success: false, error: err?.message || String(err) });
+        }
+      });
     }
     if (msg.type === "unlockTab") {
       // { tabId } — release one tab's lock (vs unlockAll which clears all).
@@ -282,14 +308,15 @@ export function registerEventListeners() {
         respond({ success: false, error: "tabId required" });
         return false;
       }
-      if (userControlFor(msg.tabId)) {
-        respond({ success: false, error: `Tab ${msg.tabId} is user-controlled — return control before unpinning it` });
-        return false;
-      }
-      const was = releaseTabUi(msg.tabId);
-      broadcastStatus(`Tab ${msg.tabId} unpinned (was ${was || "-"})`);
-      respond({ success: true, previousSession: was || null });
-      return false;
+      return afterSessionStateLoaded(respond, () => {
+        if (userControlFor(msg.tabId)) {
+          respond({ success: false, error: `Tab ${msg.tabId} is user-controlled — return control before unpinning it` });
+          return;
+        }
+        const was = releaseTabUi(msg.tabId);
+        broadcastStatus(`Tab ${msg.tabId} unpinned (was ${was || "-"})`);
+        respond({ success: true, previousSession: was || null });
+      });
     }
     return false; // unrecognized message — no async response promised
   });

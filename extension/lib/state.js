@@ -406,6 +406,8 @@ export function isSessionStateUnavailable() {
   return sessionStateLoadFailed;
 }
 
+let sessionStateLoadInFlight = null; // the one load concurrent callers join
+
 /**
  * Restore locks + fallbacks after a service-worker recycle. Must complete
  * BEFORE the WS connect (so the shield sweep honors restored owners) and
@@ -415,8 +417,32 @@ export function isSessionStateUnavailable() {
  * BACKGROUND_RETRY_MS. Until a read succeeds the state is not marked loaded: persisting stays
  * deferred (it would overwrite the stored locks with an empty map) and the state reports
  * itself unavailable.
+ *
+ * Concurrent calls join the in-flight load instead of re-applying stored
+ * state over decisions made since; a call after it settles re-reads.
  */
-export async function loadSessionState({ retryDelaysMs = LOAD_RETRY_DELAYS_MS } = {}) {
+export function loadSessionState(options = {}) {
+  if (sessionStateLoadInFlight) return sessionStateLoadInFlight;
+  const load = runLoadSessionState(options);
+  sessionStateLoadInFlight = load;
+  const clear = () => { if (sessionStateLoadInFlight === load) sessionStateLoadInFlight = null; };
+  load.then(clear, clear);
+  return load;
+}
+
+/**
+ * Resolves true once the stored state is in memory, starting the load when
+ * nothing has yet (a popup message can wake the worker before the boot
+ * path reaches it) and joining one in flight. False when the read failed
+ * and ownership is unknown: deciders must refuse, not act on the empty
+ * recycle-window map that once let unlock-all drop a live takeover (I-1).
+ */
+export function whenSessionStateLoaded() {
+  if (sessionStateLoaded) return Promise.resolve(true);
+  return loadSessionState().then(() => sessionStateLoaded);
+}
+
+async function runLoadSessionState({ retryDelaysMs = LOAD_RETRY_DELAYS_MS } = {}) {
   if (loadRetryTimer) {
     clearTimeout(loadRetryTimer);
     loadRetryTimer = null;

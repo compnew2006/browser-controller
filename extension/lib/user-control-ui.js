@@ -482,6 +482,16 @@ export async function returnUserControlFromPopup(tabId, takeoverId) {
       // mark user-held and let the Done transition restore the shield.
       record = markUserControl(tabId, takeoverId) ?? record;
     }
+    if (record.phase === 'resuming') {
+      // Still resuming after joining: no completion was in flight (Done
+      // began, then the worker recycled). Run the restore here instead of
+      // refusing — the same completion the notch Done would have joined.
+      entry.phase = 'resuming';
+      const result = await completeResume(tabId, entry, record).catch(() => null);
+      return result && !result.failed
+        ? { success: true, phase: 'agent' }
+        : { success: false, code: 'USER_CONTROL_SHIELD_RESTORE_FAILED', phase: 'user' };
+    }
   }
   if (record.phase !== 'user') {
     return { success: false, code: 'USER_CONTROL_PHASE', phase: record.phase };

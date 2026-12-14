@@ -315,6 +315,17 @@ export function releaseUserControlForSession(sessionId) {
   return released;
 }
 
+/**
+ * The public shape of a takeover record (status payload, open-tab rows):
+ * one serializer, so the two surfaces cannot drift apart (lessons law 1).
+ */
+export function publicUserControl(record) {
+  return {
+    tabId: record.tabId, sessionId: record.sessionId, agentName: record.agentName,
+    taskId: record.taskId, phase: record.phase, takeoverId: record.takeoverId,
+  };
+}
+
 /** The durable blob state.js stores in chrome.storage.session. */
 export function serializeUserControlState() {
   return {

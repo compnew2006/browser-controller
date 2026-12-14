@@ -190,6 +190,10 @@ const fakeTabs: FakeTab[] = [
 ];
 const messageListeners: Array<(...args: never[]) => unknown> = [];
 let failShieldRestore = false;
+/** When set, a shield-restore inject waits on it (an in-flight resume). */
+let restoreGate: Promise<void> | null = null;
+let shieldRestoreCalls = 0;
+let lastSessionPersist: Record<string, any> | null = null;
 
 (globalThis as unknown as { chrome: unknown }).chrome = {
   tabs: {
@@ -218,13 +222,20 @@ let failShieldRestore = false;
     // configure carries a config object. failShieldRestore breaks only the
     // former, which is how a Done shield-restore failure presents.
     executeScript: async (opts: { args?: unknown[] }) => {
-      if (failShieldRestore && typeof opts.args?.[0] === 'string') throw new Error('cannot script tab');
+      if (typeof opts.args?.[0] === 'string') {
+        shieldRestoreCalls++;
+        if (failShieldRestore) throw new Error('cannot script tab');
+        if (restoreGate) await restoreGate;
+      }
       return [{ frameId: 0, documentId: 'doc-1', result: true }];
     },
   },
   storage: {
     local: { get: async () => ({}), set: async () => {} },
-    session: { get: async () => ({}), set: async () => {} },
+    session: {
+      get: async () => ({}),
+      set: async (obj: Record<string, any>) => { lastSessionPersist = obj.bcSessionState ?? null; },
+    },
   },
   runtime: {
     id: 'extension-id',
@@ -267,23 +278,32 @@ function sendToBackground(msg: Record<string, unknown>, sender: unknown = popupS
   });
 }
 
-/** A live takeover in the user phase on tab 3, pinned to Claude's session. */
-function holdTab(tabId = 3, taskId: string | null = 'task-1') {
-  tabLocks.lock(tabId, 's-7f3a');
+/**
+ * A live takeover in the user phase, held by Claude's session. `pinned`
+ * false is the agent-acting-on-an-existing-tab case: a takeover with no
+ * tab lock under it (Task 6 review I-2).
+ */
+function holdTab(tabId = 3, taskId: string | null = 'task-1', pinned = true) {
+  if (pinned) tabLocks.lock(tabId, 's-7f3a');
   const begun = uc.beginTakeover(tabId, { sessionId: 's-7f3a', agentName: 'Claude', taskId });
   return uc.markUserControl(tabId, begun.takeoverId);
 }
 
 describe('popup return control + unlock guards (background)', () => {
   const finished: string[] = [];
+  const started: string[] = [];
 
   beforeEach(() => {
     failShieldRestore = false;
+    restoreGate = null;
+    shieldRestoreCalls = 0;
+    lastSessionPersist = null;
     finished.length = 0;
-    for (const t of fakeTabs) { uc.forgetUserControl(t.id); tabControl.release(t.id); }
+    started.length = 0;
+    for (const t of fakeTabs) { uc.forgetUserControl(t.id); ucUi.forgetUserControlUi(t.id); tabControl.release(t.id); }
     tabLocks.unlockAll();
     ucUi.registerUserControlEventHooks({
-      started: () => {},
+      started: (record: { takeoverId: string }) => { started.push(record.takeoverId); },
       finished: (record: { takeoverId: string }) => { finished.push(record.takeoverId); },
     });
   });
@@ -364,5 +384,91 @@ describe('popup return control + unlock guards (background)', () => {
     const after = await sendToBackground({ type: 'unlockTab', tabId: 3 });
     expect(after.response).toMatchObject({ success: true, previousSession: 's-7f3a' });
     expect(tabLocks.owner(3)).toBeUndefined();
+  });
+
+  it('unlock-all skips and reports a held-but-unpinned tab, and keeps its record and gate', async () => {
+    // No lock under the takeover: deriving skipped tabs from the lock
+    // snapshot (the old code) reports [] and runs the full stale
+    // unlockAll() semantics under a live takeover (Task 6 review I-2).
+    const held = holdTab(3, 'task-1', false);
+    tabLocks.lock(4, 's-91bc');
+    const all = await sendToBackground({ type: 'unlockAll' });
+    expect(all.response).toMatchObject({ success: true, skippedUserControl: [3] });
+    expect(tabLocks.owner(4)).toBeUndefined();
+    expect(uc.userControlFor(3)).toMatchObject({ phase: 'user', takeoverId: held.takeoverId });
+    expect(uc.userControlGate(3, 'browser_click', {})).toMatchObject({ blocked: true, code: 'USER_IN_CONTROL' });
+    // The persisted state still carries the record: no stale clearing.
+    expect(lastSessionPersist?.userControl?.records?.map((r: any) => r.takeoverId)).toContain(held.takeoverId);
+    // Pin/unpin on the unpinned held tab refuse the same way.
+    const unpin = await sendToBackground({ type: 'unlockTab', tabId: 3 });
+    expect(unpin.response).toMatchObject({ success: false, error: expect.stringMatching(/return control/i) });
+    const repin = await sendToBackground({ type: 'lockTab', tabId: 3, sessionId: 's-91bc' });
+    expect(repin.response).toMatchObject({ success: false, error: expect.stringMatching(/return control/i) });
+    expect(uc.userControlFor(3)).toMatchObject({ phase: 'user', takeoverId: held.takeoverId });
+  });
+
+  it('pending rescue: a takeover whose suspend never completed returns, finished once, no started', async () => {
+    tabLocks.lock(3, 's-7f3a');
+    const begun = uc.beginTakeover(3, { sessionId: 's-7f3a', agentName: 'Claude', taskId: 'task-1' });
+    expect(uc.userControlFor(3)).toMatchObject({ phase: 'takeover-pending' });
+    const waiter = uc.waitForUserDone(3, 5000, undefined);
+    const { response } = await sendToBackground(
+      { type: 'returnUserControl', tabId: 3, takeoverId: begun.takeoverId },
+    );
+    expect(response).toEqual({ success: true, phase: 'agent' });
+    expect(uc.userControlFor(3)).toBeNull();
+    expect(started).toEqual([]); // the suspend never landed, so no started hook
+    expect(finished).toEqual([begun.takeoverId]); // exactly one finished
+    expect(shieldRestoreCalls).toBeGreaterThan(0); // the shield was restored
+    await expect(waiter).resolves.toMatchObject({ done: true, takeoverId: begun.takeoverId });
+  });
+
+  it('return during an in-flight resume joins it instead of double-finishing', async () => {
+    const held = holdTab(3);
+    let releaseRestore!: () => void;
+    restoreGate = new Promise<void>((resolve) => { releaseRestore = resolve; });
+    const first = sendToBackground({ type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId });
+    // Let the first return reach the (gated) shield restore.
+    for (let i = 0; i < 50 && shieldRestoreCalls === 0; i++) await new Promise((r) => setTimeout(r, 1));
+    expect(shieldRestoreCalls).toBeGreaterThan(0);
+    expect(uc.userControlFor(3)).toMatchObject({ phase: 'resuming' });
+    const restoresInFlight = shieldRestoreCalls;
+    const second = sendToBackground({ type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(finished).toEqual([]); // still joined, not finished early
+    releaseRestore();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.response).toEqual({ success: true, phase: 'agent' });
+    expect(b.response).toEqual({ success: true, phase: 'agent' });
+    expect(finished).toEqual([held.takeoverId]); // one finish for both callers
+    expect(shieldRestoreCalls).toBe(restoresInFlight); // one restore, joined
+    expect(uc.userControlFor(3)).toBeNull();
+  });
+
+  it('return with no UI registry entry (worker recycle) rebuilds it and still finishes', async () => {
+    const held = holdTab(3);
+    await ucUi.installUserControlUi(3, { sessionId: 's-7f3a', agentName: 'Claude', taskId: 'task-1' });
+    expect(ucUi.userControlUiFor(3)).not.toBeNull();
+    ucUi.forgetUserControlUi(3); // the recycle lost the registry, not the record
+    expect(ucUi.userControlUiFor(3)).toBeNull();
+    const { response } = await sendToBackground(
+      { type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId },
+    );
+    expect(response).toEqual({ success: true, phase: 'agent' });
+    expect(finished).toEqual([held.takeoverId]);
+    expect(uc.userControlFor(3)).toBeNull();
+    expect(ucUi.userControlUiFor(3)).toMatchObject({ phase: 'agent' }); // rebuilt from the record
+  });
+
+  it('return of a resuming record with no completion in flight (recycle) restores and finishes', async () => {
+    const held = holdTab(3);
+    uc.beginResume(3, held.takeoverId); // Done began, then the worker died
+    expect(uc.userControlFor(3)).toMatchObject({ phase: 'resuming' });
+    const { response } = await sendToBackground(
+      { type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId },
+    );
+    expect(response).toEqual({ success: true, phase: 'agent' });
+    expect(finished).toEqual([held.takeoverId]);
+    expect(uc.userControlFor(3)).toBeNull();
   });
 });

@@ -521,7 +521,10 @@ bindBooleanSetting(document.getElementById('agentMouseMovementLock'), AGENT_MOUS
 
 unlockAllBtn.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'unlockAll' }, (resp) => {
-    if (!resp?.success) return;
+    if (!resp?.success) {
+      addLog(`Unlock all failed: ${resp?.error || 'unknown'}`, 'err');
+      return;
+    }
     const skipped = Array.isArray(resp.skippedUserControl) ? resp.skippedUserControl : [];
     addLog(skipped.length
       ? `Tab locks released; tab ${skipped.join(', ')} still user-controlled — return control to unlock it`

@@ -8,13 +8,13 @@
 import {
   tabLocks,
   tabControl,
-  loadSessionState,
+  whenSessionStateLoaded,
 } from './state.js';
 import {
   hideLockShield, clearAgentCursor, restoreTaskLockShields, restoreUserControlShields,
 } from './overlay.js';
 import { resendUserControlEvents } from './user-control-events.js';
-import { serializeUserControlState, userControlFor } from './user-control.js';
+import { publicUserControl, serializeUserControlState, userControlFor } from './user-control.js';
 import { adoptDaemonInstance as resetDaemonInstanceState } from './daemon-instance.js';
 import { buildExtensionHelloAck, OLDER_DAEMON_REASON, validateDaemonHello } from './protocol.js';
 import { daemonWebSocketUrl, isDaemonListening, withTimeout } from './connection-transport.js';
@@ -214,7 +214,7 @@ export async function initConnection() {
 
   // Restore lock ownership + fallbacks BEFORE connecting: lock routing must see
   // the real ownership when the first call arrives (architecture: MV3 state persistence).
-  await loadSessionState();
+  await whenSessionStateLoaded();
   // Task shield leases survive worker suspension. Reinstall their page overlays
   // before the daemon can send another step or the user can resume task control.
   await restoreTaskLockShields();
@@ -494,10 +494,7 @@ export function buildStatusPayload(message, tabs) {
     // Open-tab snapshot so the popup renders a Pin dropdown per tab without a second round-trip (undefined = empty; see updateUI).
     tabs: tabs || [],
     // Live takeovers: the popup's return-control fallback renders from this.
-    userControls: serializeUserControlState().records.map((r) => ({
-      tabId: r.tabId, sessionId: r.sessionId, agentName: r.agentName,
-      taskId: r.taskId, phase: r.phase, takeoverId: r.takeoverId,
-    })),
+    userControls: serializeUserControlState().records.map(publicUserControl),
     taskQuestions: pendingTaskQuestions(), // questions a task waits on (Design §5): the popup renders them as cards outside the shielded tab
     statusMessage: message || null,
   };
@@ -526,10 +523,7 @@ export async function getOpenTabs() {
         active: t.active,
         lockedBy: tabLocks.owner(t.id) || null,
         controlledBy: tabControl.controller(t.id) || null,
-        userControl: uc ? {
-          tabId: uc.tabId, sessionId: uc.sessionId, agentName: uc.agentName,
-          taskId: uc.taskId, phase: uc.phase, takeoverId: uc.takeoverId,
-        } : null,
+        userControl: uc ? publicUserControl(uc) : null,
         ...(otherWindow ? { otherWindow: true } : {}),
       };
     };
