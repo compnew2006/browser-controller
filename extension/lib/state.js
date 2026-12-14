@@ -120,9 +120,21 @@ export function followReplacedTab(fromTabId, toTabId) {
   if (replacedTabs.size > MAX_REPLACED_TABS) replacedTabs.delete(replacedTabs.keys().next().value);
   wedgedTabs.delete(fromTabId);
   const grant = tabLocks.grantOf(fromTabId);
+  // An unlock noted for the old tab follows it to the replacement, unless the
+  // lock itself moves there (ownership continues; the release/lock pair below
+  // would otherwise leave a spurious unlock note behind).
+  const wasUnlocked = pendingRestoreContext?.unlockedTabIds.has(fromTabId);
   if (grant) {
     tabLocks.release(fromTabId);
     tabLocks.lock(toTabId, grant.sessionId, { agentName: grant.agentName, since: grant.since });
+    pendingRestoreContext?.unlockedTabIds.delete(fromTabId);
+  } else if (wasUnlocked && pendingRestoreContext) {
+    notePendingRestore(pendingRestoreContext.unlockedTabIds, toTabId);
+  }
+  if (pendingRestoreContext) {
+    if (pendingRestoreContext.replacedTabs.size >= MAX_PENDING_RESTORE_ENTRIES
+      && !pendingRestoreContext.replacedTabs.has(fromTabId)) pendingRestoreContext.stale = true;
+    else pendingRestoreContext.replacedTabs.set(fromTabId, toTabId);
   }
   tabControl.move(fromTabId, toTabId);
   notifyPersistedSections('moveTab', fromTabId, toTabId);
@@ -240,20 +252,49 @@ let locksClearedBeforeLoad = false;
 const sessionsReleasedBeforeLoad = new Set();
 /** @type {Set<number>} */
 const tabsUnlockedBeforeLoad = new Set();
+/**
+ * Restore context for section blobs whose owner has not registered yet (see
+ * registerPersistedSection). Built at load from the pre-load decisions above,
+ * then kept current — closed/replaced/unlocked/released — until every blob
+ * is claimed, so a section registering late cannot resurrect state for a tab
+ * or session that has since gone. Null when no blob is unclaimed.
+ */
+let pendingRestoreContext = null;
+const MAX_PENDING_RESTORE_ENTRIES = 1_000;
+
+/** Note one fact in the pending restore context; overflow fails closed (stale: restore nothing). */
+function notePendingRestore(set, value) {
+  if (!pendingRestoreContext || set.has(value)) return;
+  if (set.size >= MAX_PENDING_RESTORE_ENTRIES) pendingRestoreContext.stale = true;
+  else set.add(value);
+}
 {
-  // Record releases that happen before the load. They go through the lock map's own methods
+  // Record releases that happen before the load, and keep the pending restore
+  // context current after it. They go through the lock map's own methods
   // (router, popup, connection), so the record is made there instead of in every caller.
   const record = (name, onCall) => {
     const original = tabLocks[name].bind(tabLocks);
     tabLocks[name] = (...args) => {
-      if (!sessionStateLoaded) onCall(...args);
+      onCall(...args);
       return original(...args);
     };
   };
-  record('releaseByOwner', (sessionId) => sessionsReleasedBeforeLoad.add(sessionId));
-  record('unlock', (tabId) => tabsUnlockedBeforeLoad.add(tabId));
-  record('release', (tabId) => tabsUnlockedBeforeLoad.add(tabId));
-  record('unlockAll', () => { locksClearedBeforeLoad = true; });
+  record('releaseByOwner', (sessionId) => {
+    if (!sessionStateLoaded) sessionsReleasedBeforeLoad.add(sessionId);
+    if (pendingRestoreContext) notePendingRestore(pendingRestoreContext.releasedSessionIds, sessionId);
+  });
+  const noteUnlocked = (tabId) => {
+    if (!sessionStateLoaded) tabsUnlockedBeforeLoad.add(tabId);
+    if (pendingRestoreContext) notePendingRestore(pendingRestoreContext.unlockedTabIds, tabId);
+  };
+  record('unlock', noteUnlocked);
+  record('release', noteUnlocked);
+  record('unlockAll', () => {
+    if (!sessionStateLoaded) locksClearedBeforeLoad = true;
+    if (pendingRestoreContext) pendingRestoreContext.stale = true;
+  });
+  // Re-locking a tab re-owns it: an earlier unlock no longer bars its restore.
+  record('lock', (tabId) => { pendingRestoreContext?.unlockedTabIds.delete(tabId); });
 }
 
 /**
@@ -264,25 +305,36 @@ const tabsUnlockedBeforeLoad = new Set();
  * not registered yet (module not imported when the load ran) is kept verbatim
  * across persists and handed over the moment the owner registers, so an
  * import-order change cannot silently drop it. `context` tells restore what
- * was decided before the load finished: { closedTabIds, releasedSessionIds,
- * replacedTabs, stale } — stale means the stored locks belonged to a
- * previous daemon instance, so session-owned records must not come back
- * either, and replacedTabs maps a stored tabId to the tab that replaced it
- * before the load finished.
+ * was decided before the load finished and, for a late registration, since:
+ * { closedTabIds, releasedSessionIds, unlockedTabIds, replacedTabs, stale } —
+ * stale means the stored locks belonged to a previous daemon instance (or
+ * were all cleared since), so session-owned records must not come back
+ * either; replacedTabs maps a stored tabId to the tab that replaced it; a
+ * tab in closedTabIds/unlockedTabIds or a session in releasedSessionIds no
+ * longer owns anything the blob describes. The context is kept current
+ * (bounded, failing closed to stale) until every blob is claimed.
  */
 const persistedSections = new Map();
 const storedSectionBlobs = new Map();
 /** Payload keys this file owns; every other key is a registered section's blob. */
 const OWN_STATE_KEYS = new Set(['locks', 'taskShields', 'daemonInstance', 'fallbacks', 'refHighWater']);
-let lastRestoreContext = null;
+
+/** Once every stored blob has a registered owner, stop tracking restore facts. */
+function clearPendingRestoreIfClaimed() {
+  for (const key of storedSectionBlobs.keys()) {
+    if (!persistedSections.has(key)) return;
+  }
+  pendingRestoreContext = null;
+}
 
 export function registerPersistedSection(key, section) {
   persistedSections.set(key, section);
-  if (storedSectionBlobs.has(key) && lastRestoreContext) {
-    restorePersistedSection(key, storedSectionBlobs.get(key), lastRestoreContext);
+  if (storedSectionBlobs.has(key) && pendingRestoreContext) {
+    restorePersistedSection(key, storedSectionBlobs.get(key), pendingRestoreContext);
     // Restore may have filtered the blob; write the cleaned state back.
     persistSessionState();
   }
+  clearPendingRestoreIfClaimed();
 }
 
 function restorePersistedSection(key, raw, context) {
@@ -421,7 +473,7 @@ function applyStoredState(state) {
   // longer carries must not be written back by the next persist.
   storedSectionBlobs.clear();
   if (!state || typeof state !== 'object') {
-    lastRestoreContext = { closedTabIds: new Set(), releasedSessionIds: new Set(), replacedTabs: new Map(), stale: false };
+    pendingRestoreContext = null; // no blobs, nothing to restore late
     return;
   }
   // The live instance wins. When it differs from the stored one, the stored locks belong to the
@@ -430,19 +482,25 @@ function applyStoredState(state) {
   if (!liveInstanceAdopted && storedInstance) adoptedDaemonInstance = storedInstance;
   const staleLocks = locksClearedBeforeLoad || (liveInstanceAdopted && storedInstance !== adoptedDaemonInstance);
   // Registered sections get their blob back with the pre-load decisions; blobs
-  // with no registered owner yet are kept for registerPersistedSection.
+  // with no registered owner yet are kept for registerPersistedSection, and
+  // the context stays pending — kept current by the lifecycle hooks — until
+  // they are claimed. A repeat load merges the facts already noted: a tab
+  // closed or a session released since the first load stays gone.
   for (const [key, blob] of Object.entries(state)) {
     if (!OWN_STATE_KEYS.has(key)) storedSectionBlobs.set(key, blob);
   }
-  lastRestoreContext = {
-    closedTabIds: new Set(closedBeforeLoad),
-    releasedSessionIds: new Set(sessionsReleasedBeforeLoad),
+  const previous = pendingRestoreContext;
+  pendingRestoreContext = {
+    closedTabIds: new Set([...(previous?.closedTabIds ?? []), ...closedBeforeLoad]),
+    releasedSessionIds: new Set([...(previous?.releasedSessionIds ?? []), ...sessionsReleasedBeforeLoad]),
+    unlockedTabIds: new Set([...(previous?.unlockedTabIds ?? []), ...tabsUnlockedBeforeLoad]),
     replacedTabs: new Map(replacedTabs),
-    stale: staleLocks,
+    stale: staleLocks || (previous?.stale ?? false),
   };
   for (const key of persistedSections.keys()) {
-    if (storedSectionBlobs.has(key)) restorePersistedSection(key, storedSectionBlobs.get(key), lastRestoreContext);
+    if (storedSectionBlobs.has(key)) restorePersistedSection(key, storedSectionBlobs.get(key), pendingRestoreContext);
   }
+  clearPendingRestoreIfClaimed();
   if (!staleLocks && Array.isArray(state.taskShields)) {
     for (const entry of state.taskShields) {
       if (!Array.isArray(entry) || entry.length !== 2) continue;
@@ -509,5 +567,6 @@ export function dropTabState(tabId) {
   tabLocks.release(tabId);
   tabControl.release(tabId);
   notifyPersistedSections('dropTab', tabId);
+  if (pendingRestoreContext) notePendingRestore(pendingRestoreContext.closedTabIds, tabId);
   if (!sessionStateLoaded) closedBeforeLoad.add(tabId);
 }

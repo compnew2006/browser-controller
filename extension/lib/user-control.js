@@ -66,14 +66,18 @@ function endRecord(record, reason) {
 /**
  * Start a takeover: agent -> takeover-pending. Agent input is frozen from
  * this moment, before human input is released. Idempotent while a takeover
- * is live on the tab: the existing record comes back, no new epoch.
+ * is live on the tab for the owning session: the existing record comes back,
+ * no new epoch. A different session gets null, never the record — the
+ * takeoverId is the bearer token for mark/resume/finish, so handing it to a
+ * non-owner would let that session spoof Done (the owner gets
+ * USER_IN_CONTROL, other sessions TAB_LOCKED; that separation starts here).
  * `context` is { sessionId, agentName?, taskId? } — the owning session.
  * Returns the record, or null for a malformed tabId/context.
  */
 export function beginTakeover(tabId, context) {
   if (!isTabId(tabId) || !context || typeof context.sessionId !== 'string' || !context.sessionId) return null;
   const existing = byTab.get(tabId);
-  if (existing) return copy(existing);
+  if (existing) return existing.sessionId === context.sessionId ? copy(existing) : null;
   const taskId = cleanOptional(context.taskId);
   const record = {
     takeoverId: newTakeoverId(),
@@ -294,10 +298,11 @@ function validStoredRecord(raw) {
  * Restore records saved by serializeUserControlState (worker recycle).
  * Corrupt input restores nothing and never throws. A live record for a tab
  * wins over the stored one (a takeover begun before the load finished is
- * newer than storage). `context` comes from state.js on load: tabs closed
- * or sessions released before the load, and stale (previous-daemon) state,
- * do not come back — but the epoch floor always advances, so an epoch is
- * never reused. Returns the records actually restored.
+ * newer than storage). `context` comes from state.js on load (kept current
+ * until a late registration claims the blob): tabs closed or unlocked,
+ * sessions released, and stale (previous-daemon) state do not come back —
+ * but the epoch floor always advances, so an epoch is never reused.
+ * Returns the records actually restored.
  */
 export function restoreUserControlState(raw, context) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.records)) return [];
@@ -315,6 +320,9 @@ export function restoreUserControlState(raw, context) {
       record.tabId = context.replacedTabs.get(record.tabId);
     }
     if (!isTabId(record.tabId) || context?.closedTabIds?.has(record.tabId)) continue;
+    // The tab's lock was released: the session no longer owns it, so its
+    // takeover must not come back either.
+    if (context?.unlockedTabIds?.has(record.tabId)) continue;
     if (context?.releasedSessionIds?.has(record.sessionId)) continue;
     if (byTab.has(record.tabId) || seenTakeovers.has(record.takeoverId)) continue;
     byTab.set(record.tabId, record);

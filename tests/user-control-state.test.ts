@@ -75,13 +75,18 @@ describe('user-control transitions', () => {
     expect(uc.beginTakeover('nope', ctx)).toBeNull();
   });
 
-  it('beginTakeover is idempotent while a takeover is live (no new epoch)', () => {
+  it('beginTakeover is idempotent for the owning session only (no new epoch, no token leak)', () => {
     const t = tab();
     const first = uc.beginTakeover(t, ctx);
-    const again = uc.beginTakeover(t, { sessionId: 'other' });
+    const again = uc.beginTakeover(t, ctx);
     expect(again?.takeoverId).toBe(first.takeoverId);
     expect(again?.epoch).toBe(first.epoch);
-    expect(again?.sessionId).toBe('sess-1');
+    // A different session must not receive the record: the takeoverId is the
+    // bearer token for mark/resume/finish, so handing it out would let a
+    // non-owner spoof Done. It gets null and the takeover is untouched.
+    expect(uc.beginTakeover(t, { sessionId: 'other' })).toBeNull();
+    expect(uc.userControlFor(t)?.takeoverId).toBe(first.takeoverId);
+    expect(uc.userControlFor(t)?.phase).toBe('takeover-pending');
     uc.forgetUserControl(t);
   });
 
@@ -447,6 +452,54 @@ describe('persistence', () => {
     await new Promise((r) => setTimeout(r, 0));
     const stored = sessionStore.get('bcSessionState') as { userControl: { records: unknown[] } };
     expect(stored.userControl.records).toEqual([]);
+  });
+
+  it('restore skips a tab whose lock was released before the restore', () => {
+    const t = tab();
+    const restored = uc.restoreUserControlState(
+      {
+        version: 1,
+        epoch: 5,
+        records: [{
+          takeoverId: 'uc-unlocked', epoch: 5, tabId: t, sessionId: 'sess-1',
+          agentName: null, taskId: null, phase: 'user', startedAt: 1, finishedAt: null,
+        }],
+      },
+      { unlockedTabIds: new Set([t]) },
+    );
+    expect(restored).toEqual([]);
+    expect(uc.userControlFor(t)).toBeNull();
+  });
+
+  it('late registration restores with post-load close/replace/unlock/release applied', async () => {
+    const closedTab = tab();
+    const replacedFrom = tab();
+    const replacedTo = tab();
+    const unlockedTab = tab();
+    sessionStore.set('bcSessionState', { lateSection: { marker: true } });
+    await state.loadSessionState();
+
+    // Lifecycle events after the load, before the section's owner registers:
+    // the pending restore context must keep up, or the late restore would
+    // resurrect state for a closed tab, land on a replaced tab, or revive a
+    // session that no longer owns its lock.
+    state.dropTabState(closedTab);
+    state.followReplacedTab(replacedFrom, replacedTo);
+    state.tabLocks.lock(unlockedTab, 'sess-1');
+    state.tabLocks.unlock(unlockedTab);
+    state.tabLocks.releaseByOwner('sess-gone');
+
+    let captured: any = null;
+    state.registerPersistedSection('lateSection', {
+      serialize: () => ({}),
+      restore: (raw: unknown, context: unknown) => { captured = { raw, context }; },
+    });
+    expect(captured?.raw).toEqual({ marker: true });
+    expect(captured?.context.closedTabIds.has(closedTab)).toBe(true);
+    expect(captured?.context.replacedTabs.get(replacedFrom)).toBe(replacedTo);
+    expect(captured?.context.unlockedTabIds.has(unlockedTab)).toBe(true);
+    expect(captured?.context.releasedSessionIds.has('sess-gone')).toBe(true);
+    state.tabLocks.unlockAll();
   });
 
   it('dropTabState forgets the takeover; followReplacedTab moves it', () => {
