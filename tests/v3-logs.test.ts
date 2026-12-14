@@ -307,7 +307,10 @@ describe('browser_logs during user control (Task 3 fix I1)', () => {
   it('body capture neither fetches nor stores bodies from the user-control window, and resumes after Done', async () => {
     await handleLogs({ tabId: TAB, kind: 'network', bodies: true });
     const now = Date.now();
-    push({ id: '50', method: 'POST', url: 'https://api.test/login', status: 200, type: 'xmlhttprequest', durationMs: 10, timestamp: now });
+    // Completed strictly before the takeover begins: exclusion windows are
+    // inclusive at startedAt (fail closed), so an entry stamped in the same
+    // millisecond as the takeover is withheld at read time (NOT_FOUND).
+    push({ id: '50', method: 'POST', url: 'https://api.test/login', status: 200, type: 'xmlhttprequest', durationMs: 10, timestamp: now - 1_000 });
     bodies.cUser = '{"session":"USER-WINDOW-SECRET"}';
     takeControl();
     emit({ tabId: TAB }, 'Network.requestWillBeSent', { requestId: 'cUser', request: { url: 'https://api.test/login', method: 'POST' }, wallTime: now / 1000, type: 'XHR' });
