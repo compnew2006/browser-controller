@@ -43,7 +43,7 @@ import {
   removeProtectedTab,
 } from "./lib/vault-actions.js";
 import { dropCard, takeCardDecision } from "./lib/vault-card.js";
-import { handleUserControlMessage } from "./lib/user-control-ui.js";
+import { handleUserControlMessage, returnUserControlFromPopup } from "./lib/user-control-ui.js";
 import { forgetUserControl, userControlFor } from "./lib/user-control.js";
 import { moveActiveCalls } from "./lib/user-control-gate.js";
 import { queueUserControlEvent } from "./lib/user-control-events.js";
@@ -220,25 +220,52 @@ export function registerEventListeners() {
       openPrivateVault().then(() => respond({ success: true })).catch(() => respond({ success: false }));
       return true;
     }
+    // Popup fallback for the notch Done (Task 6): only the popup may return
+    // control this way, and it runs the same Done transition as the notch.
+    if (msg.type === "returnUserControl") {
+      if (!isPopupSender(sender)) return false;
+      returnUserControlFromPopup(msg.tabId, msg.takeoverId)
+        .then((result) => {
+          broadcastStatus(result.success
+            ? `Tab ${msg.tabId} returned to the agent`
+            : `Return control failed for tab ${msg.tabId} — you still control it`);
+          respond(result);
+        })
+        .catch(() => respond({ success: false, code: "USER_CONTROL_SHIELD_RESTORE_FAILED", phase: "user" }));
+      return true; // async: the shield restore answers
+    }
     if (msg.type === "unlockAll") {
-      // Snapshot BEFORE unlockAll() — unlockAll clears the map, so reading after
-      // would lose the list of tabs whose shields need removing.
+      // Snapshot first: the list of tabs whose shields need removing.
+      // A user-held tab is skipped, never unlocked under the takeover —
+      // clearing its lock would strand the record/gate with no owner to
+      // resume (Task 3 review M4). Return control first, then unlock.
       const prev = tabLocks.snapshot();
-      tabLocks.unlockAll();
-      persistSessionState();
+      const skippedUserControl = prev.filter(({ tabId }) => userControlFor(tabId)).map(({ tabId }) => tabId);
       for (const { tabId } of prev) {
+        if (userControlFor(tabId)) continue;
+        tabLocks.release(tabId);
         tabControl.settle(tabId); // handed back: free now, not "controlled" for the linger
         hideLockShield(tabId);
         clearAgentCursor(tabId);
       }
-      broadcastStatus("All tab locks cleared");
-      respond({ success: true });
+      // Truly clearing every lock keeps unlockAll's restore semantics
+      // (stored session state is stale); skipping a user-held tab must not.
+      if (!skippedUserControl.length) tabLocks.unlockAll();
+      persistSessionState();
+      broadcastStatus(skippedUserControl.length
+        ? `Tab locks cleared; tab ${skippedUserControl.join(", ")} still user-controlled — return control to unlock it`
+        : "All tab locks cleared");
+      respond({ success: true, skippedUserControl });
       return false;
     }
     if (msg.type === "lockTab") {
       const owner = msg.sessionId;
       if (msg.tabId == null || !owner) {
         respond({ success: false, error: "tabId and sessionId required" });
+        return false;
+      }
+      if (userControlFor(msg.tabId)) {
+        respond({ success: false, error: `Tab ${msg.tabId} is user-controlled — return control before changing its pin` });
         return false;
       }
       try {
@@ -253,6 +280,10 @@ export function registerEventListeners() {
       // { tabId } — release one tab's lock (vs unlockAll which clears all).
       if (msg.tabId == null) {
         respond({ success: false, error: "tabId required" });
+        return false;
+      }
+      if (userControlFor(msg.tabId)) {
+        respond({ success: false, error: `Tab ${msg.tabId} is user-controlled — return control before unpinning it` });
         return false;
       }
       const was = releaseTabUi(msg.tabId);

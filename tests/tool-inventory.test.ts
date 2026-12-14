@@ -53,6 +53,28 @@ describe('AI-facing tool inventories', () => {
     expect(registryNames.size).toBeGreaterThan(0);
   });
 
+  it('user control adds no tool: the inventory stays at 28', () => {
+    expect(registryNames.size).toBe(28);
+  });
+
+  // The takeover flow is agent-facing behavior, so every surface that
+  // describes the tools must describe it the same way: the empty-area
+  // click, the Done notch, USER_IN_CONTROL -> browser_wait user-done ->
+  // fresh snapshot, the paused-user-control task state, and the honest
+  // limit that an idle MCP client is not guaranteed to wake.
+  for (const file of ['README.md', 'llms.txt', '.cursor/rules/project.mdc', 'CHANGELOG.md']) {
+    it(`describes user-control takeover accurately in ${file}`, () => {
+      const source = read(file);
+      expect(source, `${file} omits the empty-area takeover`).toContain('empty area');
+      expect(source, `${file} omits the Done notch`).toContain('Done');
+      expect(source, `${file} omits USER_IN_CONTROL`).toContain('USER_IN_CONTROL');
+      expect(source, `${file} omits the user-done wait`).toContain('user-done');
+      expect(source, `${file} omits paused-user-control`).toContain('paused-user-control');
+      expect(source, `${file} overclaims waking an idle client`)
+        .toContain('an idle MCP client is not guaranteed to wake');
+    });
+  }
+
   for (const file of INVENTORY_FILES) {
     it(`lists every registered tool in ${file}`, () => {
       const names = inventoryNames(read(file));

@@ -14,6 +14,7 @@ import {
   hideLockShield, clearAgentCursor, restoreTaskLockShields, restoreUserControlShields,
 } from './overlay.js';
 import { resendUserControlEvents } from './user-control-events.js';
+import { serializeUserControlState, userControlFor } from './user-control.js';
 import { adoptDaemonInstance as resetDaemonInstanceState } from './daemon-instance.js';
 import { buildExtensionHelloAck, OLDER_DAEMON_REASON, validateDaemonHello } from './protocol.js';
 import { daemonWebSocketUrl, isDaemonListening, withTimeout } from './connection-transport.js';
@@ -49,10 +50,8 @@ let portFromUser = false;
 /** HTTP status of the last /pair call (0 = daemon unreachable). */
 let lastPairStatus = 0;
 // Zero-touch pairing (`npm run setup:pairing`): a native messaging host hands
-// over the enrollment secret from ~/.browser-controller. Chrome lets only the
-// extension IDs in the host manifest start it, so the secret stays
-// out-of-band (never over the daemon's HTTP channel). Spawning it costs a
-// process, so it is asked at most once per NATIVE_PAIR_RETRY_MS.
+// over the enrollment secret out-of-band (only manifest-listed extension IDs
+// can start it; never over the daemon's HTTP channel), at most once per retry window.
 const NATIVE_PAIRING_HOST = 'com.browser_controller.pairing';
 const NATIVE_PAIR_RETRY_MS = 30000;
 let nativePairAt = 0;
@@ -103,10 +102,8 @@ export function requestVaultUi(payload) {
 
 /**
  * Auto-pair: fetch the daemon's auth token over localhost. The background
- * service worker can fetch() (it has host_permissions for 127.0.0.1:7225), and
- * it MUST own this — the popup only exists while open, but the WS connection is
- * driven by the background at startup and via the keepalive alarm. Returns the
- * token, or '' if the daemon isn't up yet (caller retries via reconnect loop).
+ * worker MUST own this — the popup only exists while open. Returns the token,
+ * or '' if the daemon isn't up yet (caller retries via reconnect loop).
  */
 async function autoPairToken() {
   if (!enrollmentSecret) {
@@ -341,14 +338,9 @@ export async function connect() {
 
     socket.onerror = () => {
       if (ws !== socket) return;
-      // Do NOT flip the badge to red ('error') here. ws.onerror fires on every
-      // transient connection failure — most commonly during daemon restart, MV3
-      // service-worker recycle, or the first attempt of an exponential-backoff
-      // reconnect sequence. Flagging it as a hard error makes a benign, self-
-      // healing retry look like the extension is broken (red "!" badge).
-      // `ws.onclose` fires right after this and owns the state transition:
-      // it sets the disconnected (grey) badge and schedules a reconnect. We only
-      // stash the reason so the popup can show "why" if the user inspects it.
+      // Do NOT flip the badge to red ('error') here: ws.onerror fires on every
+      // transient failure (daemon restart, worker recycle, backoff retry), and
+      // `ws.onclose` right after owns the state transition. Only stash the reason.
       connected = false;
       lastError = `Connection refused on port ${wsPort}`;
       // No updateBadge('error'), no broadcastStatus — onclose handles both.
@@ -501,6 +493,11 @@ export function buildStatusPayload(message, tabs) {
     tabLocks: tabLocks.snapshot(),
     // Open-tab snapshot so the popup renders a Pin dropdown per tab without a second round-trip (undefined = empty; see updateUI).
     tabs: tabs || [],
+    // Live takeovers: the popup's return-control fallback renders from this.
+    userControls: serializeUserControlState().records.map((r) => ({
+      tabId: r.tabId, sessionId: r.sessionId, agentName: r.agentName,
+      taskId: r.taskId, phase: r.phase, takeoverId: r.takeoverId,
+    })),
     taskQuestions: pendingTaskQuestions(), // questions a task waits on (Design §5): the popup renders them as cards outside the shielded tab
     statusMessage: message || null,
   };
@@ -508,13 +505,10 @@ export function buildStatusPayload(message, tabs) {
 
 /**
  * Tabs for the popup's Open Tabs panel: every tab of the current window, then
- * any tab in ANOTHER window that is locked or agent-controlled (flagged
- * `otherWindow`) — an agent often works in a window the popup wasn't opened
- * from, and such a tab must not be invisible. Each tab carries its lock owner
- * (`lockedBy`) and the agent currently acting on it (`controlledBy`: session,
- * name, running/idle; no lock needed) so a driven tab is not shown as "free".
- * The agent-facing `browser_tabs list` (handleTabs) reports the same two facts
- * more compactly: bare session ids, controlledBy only for OTHER sessions.
+ * any tab in ANOTHER window that is locked, agent-controlled, or user-held
+ * (flagged `otherWindow`) — such a tab must not be invisible. Each tab carries
+ * `lockedBy`, `controlledBy` (session, name, running/idle) and `userControl`,
+ * so a driven or user-held tab is never shown as "free".
  */
 export async function getOpenTabs() {
   try {
@@ -523,19 +517,26 @@ export async function getOpenTabs() {
       chrome.tabs.query({}),
     ]);
     const here = new Set(current.map((t) => t.id));
-    const row = (t, otherWindow) => ({
-      id: t.id,
-      url: t.url,
-      title: t.title,
-      active: t.active,
-      lockedBy: tabLocks.owner(t.id) || null,
-      controlledBy: tabControl.controller(t.id) || null,
-      ...(otherWindow ? { otherWindow: true } : {}),
-    });
+    const row = (t, otherWindow) => {
+      const uc = userControlFor(t.id);
+      return {
+        id: t.id,
+        url: t.url,
+        title: t.title,
+        active: t.active,
+        lockedBy: tabLocks.owner(t.id) || null,
+        controlledBy: tabControl.controller(t.id) || null,
+        userControl: uc ? {
+          tabId: uc.tabId, sessionId: uc.sessionId, agentName: uc.agentName,
+          taskId: uc.taskId, phase: uc.phase, takeoverId: uc.takeoverId,
+        } : null,
+        ...(otherWindow ? { otherWindow: true } : {}),
+      };
+    };
     const elsewhere = all
       .filter((t) => !here.has(t.id))
       .map((t) => row(t, true))
-      .filter((r) => r.lockedBy || r.controlledBy);
+      .filter((r) => r.lockedBy || r.controlledBy || r.userControl);
     return [...current.map((t) => row(t, false)), ...elsewhere];
   } catch {
     return [];

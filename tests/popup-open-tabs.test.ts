@@ -1,4 +1,7 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   escapeHtml,
   agentLabelFor,
@@ -6,6 +9,7 @@ import {
   openTabsSignature,
   renderOpenTabRows,
 } from '../extension/popup/open-tabs-view.js';
+import { renderTaskRows, taskPanelsSignature } from '../extension/popup/task-panels-view.js';
 
 /**
  * Popup Open Tabs rendering (pure module — the DOM side in popup.js only
@@ -93,6 +97,62 @@ describe('openTabsSignature', () => {
   });
 });
 
+const userControl = (over: Record<string, unknown> = {}) => ({
+  tabId: 3, sessionId: 's-7f3a', agentName: 'Claude', taskId: 'task-1',
+  phase: 'user', takeoverId: 'takeover-1', ...over,
+});
+
+describe('user control in the popup (Task 6 fallback)', () => {
+  it('a user-controlled tab shows who is waiting and a return-control action, not pin/unpin', () => {
+    const html = renderOpenTabRows([tab({ lockedBy: 's-7f3a' })], agents, new Map(), [userControl()]);
+    expect(html).toContain('You control this tab');
+    expect(html).toContain('Claude');
+    expect(html).toContain('data-action="returnUserControl"');
+    expect(html).toContain('data-tab="3"');
+    expect(html).toContain('data-takeover="takeover-1"');
+    expect(html).toContain('Return control');
+    expect(html).not.toContain('data-action="unlockTab"');
+    expect(html).not.toContain('<select');
+  });
+
+  it('names the handover phases and disables return while already resuming', () => {
+    const pending = renderOpenTabRows([tab()], agents, new Map(), [userControl({ phase: 'takeover-pending' })]);
+    expect(pending).toContain('Handing control to you');
+    const resuming = renderOpenTabRows([tab()], agents, new Map(), [userControl({ phase: 'resuming' })]);
+    expect(resuming).toContain('Returning control');
+    expect(resuming).toMatch(/data-action="returnUserControl"[^>]*disabled/);
+  });
+
+  it('signature changes when user control appears, moves phase, or ends', () => {
+    const free = openTabsSignature([tab()], agents, []);
+    const held = openTabsSignature([tab()], agents, [userControl()]);
+    const resuming = openTabsSignature([tab()], agents, [userControl({ phase: 'resuming' })]);
+    const other = openTabsSignature([tab()], agents, [userControl({ takeoverId: 'takeover-2' })]);
+    expect(new Set([free, held, resuming, other]).size).toBe(4);
+  });
+
+  it('a paused-user-control task is discoverable in the Tasks panel with the same return action', () => {
+    const html = renderTaskRows([], [userControl()]);
+    expect(html).toContain('data-state="paused-user-control"');
+    expect(html).toContain('Task task-1');
+    expect(html).toContain('tab 3');
+    expect(html).toContain('data-action="returnUserControl"');
+    expect(html).toContain('data-takeover="takeover-1"');
+    // A takeover with no task is a tab row only, never an invented task.
+    expect(renderTaskRows([], [userControl({ taskId: null })])).toBe('');
+    expect(taskPanelsSignature([], [], [userControl()])).not.toBe(taskPanelsSignature([], [], []));
+  });
+
+  it('the shield settings hint explains the empty-area click and the Done notch', () => {
+    const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const html = fs.readFileSync(path.join(root, 'extension/popup/popup.html'), 'utf8');
+    const hint = html.match(/id="agentMouseMovementLockHint">([^<]+)</)?.[1] ?? '';
+    expect(hint).toContain('empty area');
+    expect(hint).toContain('Done');
+    expect(hint).toContain('Return control');
+  });
+});
+
 describe('labels', () => {
   it('agentLabelFor: roster name, then the call-supplied name, then the bare id', () => {
     expect(agentLabelFor(agents, 's-7f3a')).toBe('Claude · s-7f3a');
@@ -111,5 +171,198 @@ describe('labels', () => {
 
   it('escapeHtml covers all five metacharacters', () => {
     expect(escapeHtml(`<a href="x">'&'</a>`)).toBe('&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Background side of the popup fallback: the status payload's userControls,
+// the return-control message running the SAME Done transition as the notch
+// (beginResume -> shield restore -> finishTakeover -> finished hook), and
+// pin/unpin refusing to strand a live takeover (Task 3 review M4).
+// ---------------------------------------------------------------------------
+
+type FakeTab = { id: number; windowId: number; url: string; title: string; active: boolean };
+const fakeTabs: FakeTab[] = [
+  { id: 3, windowId: 1, url: 'https://example.com/a', title: 'A', active: true },
+  { id: 4, windowId: 1, url: 'https://example.com/b', title: 'B', active: false },
+  { id: 20, windowId: 2, url: 'https://example.com/x', title: 'X', active: true },
+  { id: 21, windowId: 2, url: 'https://example.com/y', title: 'Y', active: false },
+];
+const messageListeners: Array<(...args: never[]) => unknown> = [];
+let failShieldRestore = false;
+
+(globalThis as unknown as { chrome: unknown }).chrome = {
+  tabs: {
+    query: async (q: { currentWindow?: boolean; active?: boolean }) => (q.currentWindow
+      ? fakeTabs.filter((t) => t.windowId === 1)
+      : q.active ? fakeTabs.filter((t) => t.active) : fakeTabs),
+    get: async (id: number) => fakeTabs.find((t) => t.id === id),
+    update: async () => ({}),
+    onRemoved: { addListener: () => {} },
+    onReplaced: { addListener: () => {} },
+    onUpdated: { addListener: () => {} },
+    onActivated: { addListener: () => {} },
+  },
+  webNavigation: {
+    onCommitted: { addListener: () => {} },
+    onCreatedNavigationTarget: { addListener: () => {} },
+  },
+  webRequest: {
+    onBeforeRequest: { addListener: () => {} },
+    onSendHeaders: { addListener: () => {} },
+    onCompleted: { addListener: () => {} },
+    onErrorOccurred: { addListener: () => {} },
+  },
+  scripting: {
+    // The shield inject carries the label string as args[0]; the notch
+    // configure carries a config object. failShieldRestore breaks only the
+    // former, which is how a Done shield-restore failure presents.
+    executeScript: async (opts: { args?: unknown[] }) => {
+      if (failShieldRestore && typeof opts.args?.[0] === 'string') throw new Error('cannot script tab');
+      return [{ frameId: 0, documentId: 'doc-1', result: true }];
+    },
+  },
+  storage: {
+    local: { get: async () => ({}), set: async () => {} },
+    session: { get: async () => ({}), set: async () => {} },
+  },
+  runtime: {
+    id: 'extension-id',
+    getURL: (p: string) => `chrome-extension://extension-id/${p}`,
+    sendMessage: async () => {},
+    onMessage: { addListener: (fn: (...args: never[]) => unknown) => { messageListeners.push(fn); } },
+  },
+  action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+  alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  i18n: { getUILanguage: () => 'en' },
+};
+
+const { registerEventListeners } = await import('../extension/events.js');
+const uc = await import('../extension/lib/user-control.js');
+const ucUi = await import('../extension/lib/user-control-ui.js');
+const { tabLocks, tabControl } = await import('../extension/lib/state.js');
+const { buildStatusPayload, getOpenTabs } = await import('../extension/lib/connection.js');
+
+registerEventListeners();
+const onMessage = messageListeners[0] as unknown as (
+  msg: Record<string, unknown>, sender: unknown, respond: (r: unknown) => void,
+) => unknown;
+const popupSender = { id: 'extension-id', url: 'chrome-extension://extension-id/popup/popup.html' };
+const pageSender = { id: 'extension-id', url: 'https://example.com/a', tab: { id: 3 }, frameId: 0 };
+
+function sendToBackground(msg: Record<string, unknown>, sender: unknown = popupSender) {
+  return new Promise<{ response: Record<string, unknown> | undefined; returned: unknown }>((resolve) => {
+    let settled = false;
+    let syncResponse: Record<string, unknown> | undefined;
+    const returned = onMessage(msg, sender, (response) => {
+      if (settled) return;
+      settled = true;
+      syncResponse = response as Record<string, unknown>;
+      // Async answers resolve here; a synchronous answer is resolved below,
+      // once `returned` exists.
+      queueMicrotask(() => resolve({ response: syncResponse, returned }));
+    });
+    // A branch that promises no async response (return false) never answers.
+    setTimeout(() => { if (!settled) resolve({ response: undefined, returned }); }, 30);
+  });
+}
+
+/** A live takeover in the user phase on tab 3, pinned to Claude's session. */
+function holdTab(tabId = 3, taskId: string | null = 'task-1') {
+  tabLocks.lock(tabId, 's-7f3a');
+  const begun = uc.beginTakeover(tabId, { sessionId: 's-7f3a', agentName: 'Claude', taskId });
+  return uc.markUserControl(tabId, begun.takeoverId);
+}
+
+describe('popup return control + unlock guards (background)', () => {
+  const finished: string[] = [];
+
+  beforeEach(() => {
+    failShieldRestore = false;
+    finished.length = 0;
+    for (const t of fakeTabs) { uc.forgetUserControl(t.id); tabControl.release(t.id); }
+    tabLocks.unlockAll();
+    ucUi.registerUserControlEventHooks({
+      started: () => {},
+      finished: (record: { takeoverId: string }) => { finished.push(record.takeoverId); },
+    });
+  });
+
+  it('status payload carries userControls in the plan shape, incl. other-window tabs', async () => {
+    const held = holdTab(20);
+    const tabs = await getOpenTabs();
+    // Tab 20 is user-controlled in another window: listed even though the
+    // popup opened in window 1; idle tab 21 stays hidden.
+    expect(tabs.map((t: { id: number }) => t.id)).toContain(20);
+    expect(tabs.map((t: { id: number }) => t.id)).not.toContain(21);
+    const payload = buildStatusPayload(null, tabs);
+    expect(payload.userControls).toEqual([{
+      tabId: 20, sessionId: 's-7f3a', agentName: 'Claude', taskId: 'task-1',
+      phase: 'user', takeoverId: held.takeoverId,
+    }]);
+  });
+
+  it('return control runs the Done transition: shield restored, record finished once, lock kept', async () => {
+    const held = holdTab(3);
+    const waiter = uc.waitForUserDone(3, 5000, undefined);
+    const { response, returned } = await sendToBackground(
+      { type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId },
+    );
+    expect(returned).toBe(true); // async: the shield restore answers
+    expect(response).toEqual({ success: true, phase: 'agent' });
+    expect(uc.userControlFor(3)).toBeNull();
+    expect(finished).toEqual([held.takeoverId]); // exactly one finished frame hook
+    expect(tabLocks.owner(3)).toBe('s-7f3a'); // ownership was borrowed, not released
+    await expect(waiter).resolves.toMatchObject({ done: true, takeoverId: held.takeoverId });
+    // A stale second click is a harmless no-op, not a second finish.
+    const again = await sendToBackground({ type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId });
+    expect(again.response).toEqual({ success: true, phase: 'agent' });
+    expect(finished).toEqual([held.takeoverId]);
+  });
+
+  it('a failed shield restore keeps the user in control and return can be retried', async () => {
+    const held = holdTab(3);
+    failShieldRestore = true;
+    const failed = await sendToBackground({ type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId });
+    expect(failed.response).toMatchObject({ success: false, phase: 'user' });
+    expect(uc.userControlFor(3)).toMatchObject({ phase: 'user', takeoverId: held.takeoverId });
+    expect(finished).toEqual([]);
+    failShieldRestore = false;
+    const retried = await sendToBackground({ type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId });
+    expect(retried.response).toEqual({ success: true, phase: 'agent' });
+    expect(finished).toEqual([held.takeoverId]);
+  });
+
+  it('only the popup may return control, and only for the live takeover', async () => {
+    const held = holdTab(3);
+    const fromPage = await sendToBackground(
+      { type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId }, pageSender,
+    );
+    expect(fromPage.response).toBeUndefined();
+    const stale = await sendToBackground({ type: 'returnUserControl', tabId: 3, takeoverId: 'takeover-old' });
+    expect(stale.response).toMatchObject({ success: false });
+    expect(uc.userControlFor(3)).toMatchObject({ phase: 'user', takeoverId: held.takeoverId });
+    expect(finished).toEqual([]);
+  });
+
+  it('unlock/lock mid-takeover refuse instead of stranding the record and gate', async () => {
+    const held = holdTab(3);
+    tabLocks.lock(4, 's-91bc');
+    const unpin = await sendToBackground({ type: 'unlockTab', tabId: 3 });
+    expect(unpin.response).toMatchObject({ success: false, error: expect.stringMatching(/return control/i) });
+    const repin = await sendToBackground({ type: 'lockTab', tabId: 3, sessionId: 's-91bc' });
+    expect(repin.response).toMatchObject({ success: false, error: expect.stringMatching(/return control/i) });
+    // Unlock-all frees the other tab and reports the one it skipped.
+    const all = await sendToBackground({ type: 'unlockAll' });
+    expect(all.response).toMatchObject({ success: true, skippedUserControl: [3] });
+    expect(tabLocks.owner(4)).toBeUndefined();
+    // Nothing stranded: lock, record and gate all still belong to the takeover.
+    expect(tabLocks.owner(3)).toBe('s-7f3a');
+    expect(uc.userControlFor(3)).toMatchObject({ phase: 'user', takeoverId: held.takeoverId });
+    // Return control first, then unpin works as before.
+    await sendToBackground({ type: 'returnUserControl', tabId: 3, takeoverId: held.takeoverId });
+    const after = await sendToBackground({ type: 'unlockTab', tabId: 3 });
+    expect(after.response).toMatchObject({ success: true, previousSession: 's-7f3a' });
+    expect(tabLocks.owner(3)).toBeUndefined();
   });
 });

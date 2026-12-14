@@ -62,7 +62,7 @@
         <section class="panel" role="tabpanel" data-panel="tasks" id="tasksPanel" aria-labelledby="tasksTab" tabindex="0" hidden>
           <section data-task-panel="tasks" aria-label="Tasks" class="task-section task-section-grow">
             <div class="panel-bar"><span class="panel-title">Tasks</span></div>
-            <div class="list grow" id="taskList"><div class="empty">No task waiting for an answer</div></div>
+            <div class="list grow" id="taskList"><div class="empty">Nothing waiting on you</div></div>
           </section>
           <section data-task-panel="evidence" aria-label="Evidence" class="task-section">
             <div class="panel-bar"><span class="panel-title">Evidence · this session</span></div>
@@ -86,7 +86,7 @@
           <label class="switch-row" for="agentMouseMovementLock">
             <span>
               <span class="switch-title" id="agentMouseMovementLockLabel">Block manual page input during agent control</span>
-              <span class="hint" id="agentMouseMovementLockHint">Blocks clicks, hover, and dragging on the page between agent inputs. Browser tasks keep the shield between steps. The system cursor can still move.</span>
+              <span class="hint" id="agentMouseMovementLockHint">Blocks clicks, hover, and dragging on the page between agent inputs. Browser tasks keep the shield between steps. The system cursor can still move. To take over yourself — for a login or verification step — click an empty area of the shielded page (or the pill at the top): the agent freezes and waits. Press Done on the notch, or Return control in this panel, to hand the tab back.</span>
             </span>
             <input type="checkbox" class="switch" id="agentMouseMovementLock" role="switch" aria-labelledby="agentMouseMovementLockLabel" aria-describedby="agentMouseMovementLockHint">
           </label>

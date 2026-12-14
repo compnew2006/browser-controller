@@ -417,17 +417,77 @@ export function handleUserControlMessage(msg, sender, respond) {
     respond({ success: false, code: 'USER_CONTROL_PHASE' });
     return true;
   }
+  doneTransition(tabId, entry, record).then(respond);
+  return true;
+}
+
+/**
+ * The one Done transition, shared by the page notch and the popup's
+ * return-control fallback: user -> resuming, shield reinstalled BEFORE
+ * finishTakeover resolves waiters / emits the finished hook. A failed
+ * restore leaves the user in control to retry. `record` must be in the
+ * user phase; anything else is refused and changes nothing.
+ */
+async function doneTransition(tabId, entry, record) {
   const resuming = beginResume(tabId, record.takeoverId);
   if (!resuming) {
-    respond({ success: false, code: 'USER_CONTROL_PHASE' });
-    return true;
+    return { success: false, code: 'USER_CONTROL_PHASE', phase: userControlFor(tabId)?.phase ?? 'agent' };
   }
-  completeResume(tabId, entry, resuming).then((result) => {
-    respond(result && !result.failed
-      ? { success: true, phase: 'agent' }
-      : { success: false, code: 'USER_CONTROL_SHIELD_RESTORE_FAILED', phase: 'user' });
-  }).catch(() => respond({ success: false, code: 'USER_CONTROL_SHIELD_RESTORE_FAILED', phase: 'user' }));
-  return true;
+  const result = await completeResume(tabId, entry, resuming).catch(() => null);
+  return result && !result.failed
+    ? { success: true, phase: 'agent' }
+    : { success: false, code: 'USER_CONTROL_SHIELD_RESTORE_FAILED', phase: 'user' };
+}
+
+/**
+ * Popup fallback for Done (plan Task 6): the side panel's Return control,
+ * for when the notch is unavailable. Caller (events.js) has already
+ * verified the popup sender; the takeoverId must still name the live
+ * record, so a stale row can never return a later takeover. Runs the same
+ * doneTransition as the notch — no parallel path. A takeover still
+ * pending (suspend interrupted/failed) is rescued the same way: join the
+ * in-flight completion, then return. Already-finished is a harmless
+ * success; a restore failure keeps the user in control for a retry.
+ */
+export async function returnUserControlFromPopup(tabId, takeoverId) {
+  if (!Number.isInteger(tabId)) return { success: false, code: 'USER_CONTROL_PHASE' };
+  let record = userControlFor(tabId);
+  if (!record) return { success: true, phase: 'agent' };
+  if (typeof takeoverId !== 'string' || record.takeoverId !== takeoverId) {
+    return { success: false, code: 'USER_CONTROL_PHASE', phase: record.phase };
+  }
+  let entry = uiByTab.get(tabId);
+  if (!entry) {
+    // Worker recycle lost the registry while the record lived: rebuild it
+    // from the record, exactly as refreshUserControlUi does for the notch.
+    entry = {
+      token: newToken(),
+      context: { sessionId: record.sessionId, agentName: record.agentName, taskId: record.taskId },
+      phase: record.phase,
+      expiresAt: null,
+      frames: new Map(),
+    };
+    uiByTab.set(tabId, entry);
+  }
+  // Join an in-flight takeover/resume completion instead of racing it.
+  if (record.phase !== 'user') {
+    await completionByTab.get(tabId)?.promise.catch(() => null);
+    record = userControlFor(tabId);
+    if (!record) return { success: true, phase: 'agent' };
+    if (record.takeoverId !== takeoverId) {
+      return { success: false, code: 'USER_CONTROL_PHASE', phase: record.phase };
+    }
+    if (record.phase === 'takeover-pending') {
+      // Suspend never completed, so the notch Done could never fire:
+      // mark user-held and let the Done transition restore the shield.
+      record = markUserControl(tabId, takeoverId) ?? record;
+    }
+  }
+  if (record.phase !== 'user') {
+    return { success: false, code: 'USER_CONTROL_PHASE', phase: record.phase };
+  }
+  entry.phase = 'user';
+  return doneTransition(tabId, entry, record);
 }
 
 /**

@@ -2,7 +2,7 @@
 // Long lists scroll inside their panel while the shell remains in view. All
 // background message types are preserved from the v1 column
 // layout (getStatus / setPort / setToken / setEnrollment / lockTab / unlockTab
-// / unlockAll + daemon /pair /status /kill).
+// / unlockAll / returnUserControl + daemon /pair /status /kill).
 import { escapeHtml, agentLabelFor, controlBadgeParts, openTabsSignature, renderOpenTabRows } from './open-tabs-view.js';
 import { bindVaultOpenButton } from './popup-vault.js';
 import { bindProfileLabel, updateProfileLabel } from './profile-label.js';
@@ -11,7 +11,7 @@ import { AGENT_MOUSE_MOVEMENT_LOCK_KEY } from '../lib/overlay.js';
 import { authenticatedDaemonFetch, daemonFailureKind } from '../lib/daemon-auth.js';
 import { bindActionActivity } from './activity-view.js';
 import { bindTaskQuestions } from './question-view.js'; // Design §5: the question card, outside the shielded tab
-import { renderEvidenceRows, renderTaskRows, taskPanelsSignature, tasksFromQuestions } from './task-panels-view.js'; // Task 9: Tasks/Evidence panels
+import { renderEvidenceRows, renderTaskRows, taskPanelsSignature, tasksFromQuestions, tasksFromUserControls } from './task-panels-view.js'; // Task 9: Tasks/Evidence panels
 
 const dot = document.getElementById('dot');
 const statusEl = document.getElementById('status');
@@ -59,8 +59,9 @@ versionEl.textContent = `v${manifest.version}`;
 // controls (the Pin dropdown lists agents). Keep the latest snapshot of both.
 let lastAgents = [];      // [{sessionId, name, connectedAt}]
 let lastTabs = [];        // [{id, url, title, active, lockedBy, controlledBy, otherWindow?}]
-// Task panels (Design §7): the panel sees tasks only while they wait on a
-// question (state.taskQuestions); confirmed answers are recorded here, in
+let lastUserControls = []; // [{tabId, sessionId, agentName, taskId, phase, takeoverId}] live takeovers
+// Task panels (Design §7): the panel sees tasks while they wait on a
+// question or while the user holds their tab; confirmed answers are recorded here, in
 // this panel session only, for the Evidence panel — see task-panels-view.js.
 let lastTaskQuestions = [];
 // Question id -> task id, captured when a poll arrives (see updateUI):
@@ -293,9 +294,9 @@ function renderOpenTabs() {
   // A pending choice is moot once its tab is gone or got locked.
   for (const id of pendingPicks.keys()) {
     const t = tabs.find((x) => x.id === id);
-    if (!t || t.lockedBy) pendingPicks.delete(id);
+    if (!t || t.lockedBy || lastUserControls.some((uc) => uc.tabId === id)) pendingPicks.delete(id);
   }
-  const sig = openTabsSignature(tabs, lastAgents);
+  const sig = openTabsSignature(tabs, lastAgents, lastUserControls);
   // GUARD 1: the user has a row's <select> focused (mid-interaction) — a rebuild
   // would close the dropdown. GUARD 2: nothing structural changed. Either way
   // keep the DOM and only refresh the running/idle badges.
@@ -310,7 +311,7 @@ function renderOpenTabs() {
   const focusKey = focused && openTabsEl.contains(focused) && focused.dataset.action
     ? `[data-action="${focused.dataset.action}"][data-tab="${focused.dataset.tab}"]`
     : null;
-  openTabsEl.innerHTML = renderOpenTabRows(tabs, lastAgents, pendingPicks);
+  openTabsEl.innerHTML = renderOpenTabRows(tabs, lastAgents, pendingPicks, lastUserControls);
   if (focusKey) openTabsEl.querySelector(focusKey)?.focus();
 }
 
@@ -328,18 +329,21 @@ function patchControlBadges(tabs) {
 }
 
 // ── Tasks / Evidence panels ──────────────────────────────────────────────
-// Rendered from the status payload's pending questions plus the answers
+// Rendered from the status payload's pending questions + live takeovers, plus the answers
 // confirmed in this panel session; signature-guarded like the tabs list so
 // the 2s poll does not rebuild the DOM when nothing changed.
-function renderTaskPanels(questions) {
+function renderTaskPanels(questions, userControls = []) {
   const list = Array.isArray(questions) ? questions : [];
-  const waiting = tasksFromQuestions(list);
-  tasksCountEl.textContent = waiting.length ? String(waiting.length) : '';
-  const sig = taskPanelsSignature(list, confirmedAnswers);
+  const waitingIds = new Set([
+    ...tasksFromQuestions(list).map((t) => t.taskId),
+    ...tasksFromUserControls(userControls).map((t) => t.taskId),
+  ]);
+  tasksCountEl.textContent = waitingIds.size ? String(waitingIds.size) : '';
+  const sig = taskPanelsSignature(list, confirmedAnswers, userControls);
   if (sig === lastTaskPanelsSig) return;
   lastTaskPanelsSig = sig;
-  const taskRows = renderTaskRows(list);
-  taskListEl.innerHTML = taskRows || '<div class="empty">No task waiting for an answer</div>';
+  const taskRows = renderTaskRows(list, userControls);
+  taskListEl.innerHTML = taskRows || '<div class="empty">Nothing waiting on you</div>';
   const evidenceRows = renderEvidenceRows(list, confirmedAnswers);
   evidenceListEl.innerHTML = evidenceRows || '<div class="empty">No questions or answers in this session</div>';
 }
@@ -385,6 +389,7 @@ function updateUI(state) {
   // Open Tabs panel (driven by the background getStatus payload). Cache so a
   // later agents poll can re-render the Pin dropdowns with fresh agent names.
   lastTabs = Array.isArray(state.tabs) ? state.tabs : [];
+  lastUserControls = Array.isArray(state.userControls) ? state.userControls : [];
   renderOpenTabs(); taskQuestions.render(state.taskQuestions);
   lastTaskQuestions = Array.isArray(state.taskQuestions) ? state.taskQuestions : [];
   questionTaskById.clear();
@@ -393,7 +398,7 @@ function updateUI(state) {
       questionTaskById.set(question.id, question.taskId);
     }
   }
-  renderTaskPanels(lastTaskQuestions);
+  renderTaskPanels(lastTaskQuestions, lastUserControls);
 }
 
 /** Fetch connection + tabs + locks state from the background worker. */
@@ -516,7 +521,12 @@ bindBooleanSetting(document.getElementById('agentMouseMovementLock'), AGENT_MOUS
 
 unlockAllBtn.addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'unlockAll' }, (resp) => {
-    if (resp?.success) addLog('All tab locks released', 'warn');
+    if (!resp?.success) return;
+    const skipped = Array.isArray(resp.skippedUserControl) ? resp.skippedUserControl : [];
+    addLog(skipped.length
+      ? `Tab locks released; tab ${skipped.join(', ')} still user-controlled — return control to unlock it`
+      : 'All tab locks released', 'warn');
+    refreshStatus();
   });
 });
 
@@ -549,6 +559,20 @@ document.addEventListener('click', (e) => {
         addLog(`Pin failed: ${resp?.error || 'unknown'}`, 'err');
       }
     });
+    return;
+  }
+
+  if (action === 'returnUserControl') {
+    const tabId = Number(btn.dataset.tab);
+    btn.disabled = true;
+    chrome.runtime.sendMessage(
+      { type: 'returnUserControl', tabId, takeoverId: btn.dataset.takeover },
+      (resp) => {
+        if (resp?.success) addLog(`Tab ${tabId} returned to the agent`, 'ok');
+        else addLog(`Return control failed: you still control tab ${tabId} — try Done on the page`, 'err');
+        refreshStatus();
+      },
+    );
     return;
   }
 
