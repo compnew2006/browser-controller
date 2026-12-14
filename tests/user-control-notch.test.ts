@@ -59,8 +59,8 @@ class FakeElement {
   nodeType = 1;
   tagName: string;
   attrs = new Map<string, string>();
-  dataset: Record<string, string> = {};
-  style: Record<string, string> = { cssText: '' };
+  dataset: Record<string, string>;
+  style: Record<string, string>;
   childNodes: FakeElement[] = [];
   parentElement: FakeElement | null = null;
   parentNode: FakeElement | null = null;
@@ -79,6 +79,24 @@ class FakeElement {
   constructor(doc: FakeDocument, tag: string, attrs: Record<string, string> = {}) {
     this.ownerDocument = doc;
     this.tagName = tag.toUpperCase();
+    // dataset/style writes are attribute mutations in Chrome: route them
+    // through setAttribute/removeAttribute so observers actually see them.
+    const dataAttr = (prop: string) => `data-${prop.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+    this.dataset = new Proxy({}, {
+      get: (_t, prop) => (typeof prop === 'string' ? this.getAttribute(dataAttr(prop)) ?? undefined : undefined),
+      set: (_t, prop, value) => { this.setAttribute(dataAttr(String(prop)), String(value)); return true; },
+      deleteProperty: (_t, prop) => { this.removeAttribute(dataAttr(String(prop))); return true; },
+      has: (_t, prop) => typeof prop === 'string' && this.hasAttribute(dataAttr(prop)),
+    }) as Record<string, string>;
+    const styleBacking: Record<string, string> = { cssText: '' };
+    this.style = new Proxy(styleBacking, {
+      set: (target, prop, value) => {
+        const changed = target[String(prop)] !== value;
+        target[String(prop)] = value;
+        if (changed) this.ownerDocument.notifyMutation({ type: 'attributes', target: this, attributeName: 'style' });
+        return true;
+      },
+    });
     for (const [k, v] of Object.entries(attrs)) this.setAttribute(k, v);
   }
   get children() { return this.childNodes; }
@@ -88,20 +106,38 @@ class FakeElement {
   set className(v: string) { this.attrs.set('class', v); }
   get textContent(): string { return (this.ownText ?? '') + this.childNodes.map((c) => c.textContent).join(''); }
   ownText = '';
-  set textContent(v: string) { this.ownText = v; this.childNodes = []; }
+  set textContent(v: string) {
+    const hadChildren = this.childNodes.length > 0;
+    this.ownText = v;
+    for (const c of this.childNodes) { c.parentElement = null; c.parentNode = null; }
+    this.childNodes = [];
+    if (hadChildren) this.ownerDocument.notifyMutation({ type: 'childList', target: this });
+  }
   get isConnected(): boolean {
     let cur: FakeElement | null = this;
     while (cur?.parentElement) cur = cur.parentElement;
     return cur === this.ownerDocument.documentElement || cur === this.ownerDocument.body;
   }
   append(...nodes: FakeElement[]) {
-    for (const n of nodes) { n.parentNode = this; n.parentElement = this; this.childNodes.push(n); }
+    for (const n of nodes) {
+      const oldParent = n.parentElement;
+      if (oldParent && oldParent !== this) {
+        oldParent.childNodes = oldParent.childNodes.filter((c) => c !== n);
+        this.ownerDocument.notifyMutation({ type: 'childList', target: oldParent });
+      }
+      if (!this.childNodes.includes(n)) this.childNodes.push(n);
+      n.parentNode = this; n.parentElement = this;
+      this.ownerDocument.notifyMutation({ type: 'childList', target: this });
+    }
     return this;
   }
   appendChild(node: FakeElement) { return this.append(node), node; }
   remove() {
     const parent = this.parentElement ?? (this.parentNode as FakeElement | null);
-    if (parent?.childNodes) parent.childNodes = parent.childNodes.filter((c) => c !== this);
+    if (parent?.childNodes) {
+      parent.childNodes = parent.childNodes.filter((c) => c !== this);
+      if (this.parentElement) this.ownerDocument.notifyMutation({ type: 'childList', target: this.parentElement });
+    }
     this.parentElement = null;
     this.parentNode = null;
   }
@@ -113,9 +149,17 @@ class FakeElement {
     return root;
   }
   closedRoot: FakeShadowRoot | null = null;
-  setAttribute(n: string, v: string) { this.attrs.set(n, String(v)); if (n === 'type') this.type = String(v); }
+  setAttribute(n: string, v: string) {
+    const changed = this.attrs.get(n) !== String(v);
+    this.attrs.set(n, String(v));
+    if (n === 'type') this.type = String(v);
+    if (changed) this.ownerDocument.notifyMutation({ type: 'attributes', target: this, attributeName: n });
+  }
   getAttribute(n: string) { return this.attrs.get(n) ?? null; }
-  removeAttribute(n: string) { this.attrs.delete(n); }
+  removeAttribute(n: string) {
+    if (!this.attrs.delete(n)) return;
+    this.ownerDocument.notifyMutation({ type: 'attributes', target: this, attributeName: n });
+  }
   hasAttribute(n: string) { return this.attrs.has(n); }
   getAttributeNames() { return [...this.attrs.keys()]; }
   addEventListener(type: string, fn: Listener) {
@@ -178,6 +222,10 @@ class FakeDocument {
   focused = true;
   stack: FakeElement[] = [];
   listeners = new Map<string, Listener[]>();
+  mutationObservers = new Set<{ enqueue: (record: { type: string; target: FakeElement }) => void }>();
+  notifyMutation(record: { type: string; target: FakeElement; attributeName?: string }) {
+    for (const observer of [...this.mutationObservers]) observer.enqueue(record);
+  }
   constructor() {
     this.documentElement = new FakeElement(this, 'html');
     this.body = new FakeElement(this, 'body');
@@ -237,7 +285,38 @@ function loadPage({ topFrame = true }: { topFrame?: boolean } = {}): Page {
       },
     },
     getComputedStyle: (el: FakeElement) => ({ cursor: el.cursor, display: 'block', visibility: 'visible', opacity: '1' }),
-    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    // A MutationObserver that actually delivers, as Chrome does (microtask
+    // batches): a no-op here hid the pill pulse burning its own anti-removal
+    // budget (review I1).
+    MutationObserver: class {
+      cb: (records: unknown[]) => void;
+      records: Array<{ type: string; target: FakeElement }> = [];
+      observations: Array<{ target: FakeElement; opts: Record<string, boolean> }> = [];
+      scheduled = false;
+      constructor(cb: (records: unknown[]) => void) { this.cb = cb; doc.mutationObservers.add(this); }
+      observe(target: FakeElement, opts: Record<string, boolean> = {}) { this.observations.push({ target, opts }); }
+      disconnect() { this.observations = []; this.records = []; doc.mutationObservers.delete(this); }
+      takeRecords() { const records = this.records; this.records = []; return records; }
+      enqueue(record: { type: string; target: FakeElement }) {
+        const ancestorOf = (a: FakeElement, b: FakeElement) => {
+          for (let cur: FakeElement | null = b; cur; cur = cur.parentElement) if (cur === a) return true;
+          return false;
+        };
+        const hit = this.observations.some(({ target, opts }) => (record.type === 'attributes'
+          ? !!opts.attributes && target === record.target
+          : !!opts.childList && (target === record.target || (!!opts.subtree && ancestorOf(target, record.target)))));
+        if (!hit) return;
+        this.records.push(record);
+        if (!this.scheduled) {
+          this.scheduled = true;
+          queueMicrotask(() => {
+            this.scheduled = false;
+            const records = this.takeRecords();
+            if (records.length) this.cb(records);
+          });
+        }
+      }
+    },
     IntersectionObserver: class {
       static instances: any[] = [];
       cb: (entries: unknown[]) => void;
@@ -399,7 +478,8 @@ describe('user-control page script: empty-area detection', () => {
     page.doc.body.append(target);
     clickPage(page, [page.shield, target, page.doc.body]);
     expect(page.sent).toEqual([]);
-    expect(hostOf(page).dataset.pulse).toBeTruthy();
+    expect(hostOf(page).closedRoot!.querySelector('.bar')!.dataset.pulse).toBeTruthy();
+    expect(hostOf(page).getAttribute('data-pulse')).toBeNull(); // pulse must not write to the observed host (I1)
     expect(shadowText(page)).toMatch(/empty area/i);
   });
 
@@ -498,6 +578,82 @@ describe('user-control page script: empty-area detection', () => {
     clickPage(page, [page.shield, page.doc.body]);
     expect(page.sent).toEqual([{ type: 'userControlTakeover', token: AGENT_CONFIG.token }]);
   });
+
+  it('C1: agent CDP input in an offset child frame is not an owner click (permit coords are top-viewport)', () => {
+    const page = loadPage({ topFrame: false });
+    page.api.configure({ ...AGENT_CONFIG });
+    vi.advanceTimersByTime(600);
+    // The iframe sits at (400,100) in the top viewport, so the agent's CDP
+    // click at top-viewport (500,300) arrives frame-local as (100,200). The
+    // permit carries the top-viewport point; no permit-id mark exists yet at
+    // window capture (the shield marks later, at document capture).
+    page.sandbox.__bcAgentInputPermit = {
+      id: 'permit-frame', until: Date.now() + 500,
+      eventTypes: ['pointerdown', 'pointerup', 'click'], x: 500, y: 300,
+    };
+    const agent = clickPage(page, [page.shield, page.doc.body], { clientX: 100, clientY: 200 });
+    expect(page.sent).toEqual([]); // no unrequested takeover
+    expect(agent.every((e) => !e.defaultPrevented && !e.propagationStopped)).toBe(true); // not consumed
+    // The owner's own click in the same frame still takes over once no permit is live.
+    page.sandbox.__bcAgentInputPermit = null;
+    clickPage(page, [page.shield, page.doc.body], { clientX: 100, clientY: 200 });
+    expect(page.sent).toEqual([{ type: 'userControlTakeover', token: AGENT_CONFIG.token }]);
+  });
+
+  it('I1: interactive-click pulses do not burn the host anti-removal budget or re-arm the pill', async () => {
+    const flushMutations = () => vi.advanceTimersByTimeAsync(0);
+    const page = loadPage();
+    page.api.configure({ ...AGENT_CONFIG });
+    vi.advanceTimersByTime(600);
+    const button = page.doc.el('button');
+    page.doc.body.append(button);
+    for (let i = 0; i < 4; i++) {
+      clickPage(page, [page.shield, button, page.doc.body]);
+      await flushMutations(); // Chrome delivers the pulse's own mutations here
+      vi.advanceTimersByTime(1600); // pulse timer clears
+      await flushMutations();
+    }
+    expect(page.sent).toEqual([]);
+    // The page now removes the host: the removal observer must still correct it.
+    const host = hostOf(page);
+    host.remove();
+    await flushMutations();
+    expect(host.isConnected).toBe(true);
+    expect(host.parentElement).toBe(page.shield);
+
+    // And a pulse must not delay a legitimate empty-area takeover by re-arming.
+    const page2 = loadPage();
+    page2.api.configure({ ...AGENT_CONFIG });
+    vi.advanceTimersByTime(600);
+    const button2 = page2.doc.el('button');
+    page2.doc.body.append(button2);
+    clickPage(page2, [page2.shield, button2, page2.doc.body]);
+    await flushMutations();
+    vi.advanceTimersByTime(100); // well inside any 600ms re-arm the pulse might cause
+    clickPage(page2, [page2.shield, page2.doc.body]);
+    expect(page2.sent).toEqual([{ type: 'userControlTakeover', token: AGENT_CONFIG.token }]);
+  });
+
+  it('I2: a cold drag trailing click does not take over, even after the dedupe window', () => {
+    const page = loadPage();
+    page.api.configure({ ...AGENT_CONFIG });
+    vi.advanceTimersByTime(600); // armed; no handled pointerup has ever happened
+    page.doc.stack = [page.shield, page.doc.body];
+    const fire = (type: string, x: number) => {
+      const event = makeEvent(page, type, page.doc.body, { clientX: x });
+      for (const fn of [...(page.windowListeners.get(type) ?? [])]) fn(event);
+      return event;
+    };
+    fire('pointerdown', 100);
+    fire('pointerup', 160); // dragged >8px: not a click
+    vi.advanceTimersByTime(1500); // trailing click lands after the 1s dedupe window
+    const trailing = fire('click', 160);
+    expect(page.sent).toEqual([]);
+    expect(trailing.defaultPrevented).toBe(true); // consumed, never reaches the page
+    // A genuine empty-area click afterwards still takes over.
+    clickPage(page, [page.shield, page.doc.body]);
+    expect(page.sent).toEqual([{ type: 'userControlTakeover', token: AGENT_CONFIG.token }]);
+  });
 });
 
 describe('user-control page script: Done notch', () => {
@@ -580,6 +736,15 @@ describe('user-control page script: Done notch', () => {
     page.doc.focused = true;
     clickShadow(page, done());
     expect(page.sent).toEqual([{ type: 'userControlDone', token: 'tok-user-1' }]);
+  });
+
+  it('M4: a duplicate Done answered as resuming renders the handover bar, not a live Done', () => {
+    const page = userPage();
+    vi.advanceTimersByTime(600);
+    clickShadow(page, shadowButton(page, 'bc-uc-done'));
+    page.respond({ success: true, phase: 'resuming' });
+    expect(hostOf(page).closedRoot!.querySelector('.bc-uc-done')).toBeNull();
+    expect(shadowText(page)).toMatch(/handing over|taking control/i);
   });
 
   it('pending and resuming configs show the handover state with no Done; hide removes the UI and its listeners', () => {
@@ -681,7 +846,7 @@ describe('user-control background validation and transitions', () => {
     executeScriptImpl = defaultExecuteScript;
   });
   afterEach(async () => {
-    for (const tabId of [11, 12, 13, 14, 15]) {
+    for (const tabId of [11, 12, 13, 14, 15, 16, 17, 18, 19]) {
       state.forgetUserControl(tabId);
       ui.forgetUserControlUi(tabId);
       await overlay.hideLockShield(tabId).catch(() => {});
@@ -796,5 +961,81 @@ describe('user-control background validation and transitions', () => {
     injections.length = 0;
     await expect(overlay.refreshLockShield(15, 0)).resolves.toBe(true);
     expect(configureArgs().at(-1)).toMatchObject({ phase: 'agent' });
+  });
+
+  it('I4: navigation refresh during takeover-pending joins the in-flight completion instead of racing it', async () => {
+    const token = await installAgentUi(16);
+    let releaseSuspend!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseSuspend = resolve; });
+    const real = executeScriptImpl;
+    executeScriptImpl = (opts) => (typeof opts.func === 'function'
+      && opts.func.toString().includes('__bcShieldDocListeners')
+      && opts.func.toString().includes('removeEventListener')
+      ? gate.then(() => [{ frameId: 0, documentId: 'doc-0', result: true }, { frameId: 2, documentId: 'doc-2', result: true }])
+      : real(opts));
+    injections.length = 0;
+    const message = sendMessage({ type: 'userControlTakeover', token }, senderFor(16));
+    // Wait until the message handler is parked inside the shield suspend.
+    for (let i = 0; i < 100 && !injections.some((x) => typeof x.func === 'function'
+      && x.func.toString().includes('removeEventListener')); i++) await Promise.resolve();
+    const refresh = ui.refreshUserControlUi(16); // navigation during takeover-pending
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+    releaseSuspend();
+    const [{ response }] = await Promise.all([message, refresh]);
+    executeScriptImpl = real;
+    expect(response).toMatchObject({ success: true, phase: 'user' }); // not SUSPEND_FAILED from the loser
+    expect(state.userControlFor(16)?.phase).toBe('user');
+    const suspends = injections.filter((x) => typeof x.func === 'function'
+      && x.func.toString().includes('__bcShieldDocListeners')
+      && x.func.toString().includes('removeEventListener'));
+    expect(suspends).toHaveLength(1); // one completion ran, the duplicate joined it
+    expect(configureArgs().at(-1)).toMatchObject({ phase: 'user' });
+  });
+
+  it('I4: navigation refresh during resuming joins the in-flight resume instead of racing it', async () => {
+    const token = await installAgentUi(17);
+    await sendMessage({ type: 'userControlTakeover', token }, senderFor(17));
+    let releaseRestore!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseRestore = resolve; });
+    const real = executeScriptImpl;
+    const isRestore = (opts: Record<string, any>) => typeof opts.func === 'function'
+      && opts.func.toString().includes('__bc-lock-shield') && opts.args?.[2] === true;
+    executeScriptImpl = (opts) => (isRestore(opts)
+      ? gate.then(() => [{ frameId: 0, documentId: 'doc-0', result: true }])
+      : real(opts));
+    injections.length = 0;
+    const message = sendMessage({ type: 'userControlDone', token }, senderFor(17));
+    for (let i = 0; i < 100 && !injections.some(isRestore); i++) await Promise.resolve();
+    const refresh = ui.refreshUserControlUi(17); // navigation during resuming
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+    releaseRestore();
+    const [{ response }] = await Promise.all([message, refresh]);
+    executeScriptImpl = real;
+    expect(response).toMatchObject({ success: true, phase: 'agent' });
+    expect(state.userControlFor(17)).toBeNull();
+    expect(injections.filter(isRestore)).toHaveLength(1);
+    expect(configureArgs().at(-1)).toMatchObject({ phase: 'agent' });
+    expect(configureArgs().at(-1).token).not.toBe(token);
+  });
+
+  it('M6: a frame whose configure result is missing is not recorded as trusted UI', async () => {
+    const real = executeScriptImpl;
+    executeScriptImpl = (opts) => (typeof opts.func === 'function' && opts.func.toString().includes('__bcUserControl')
+      ? Promise.resolve([{ frameId: 0, documentId: 'doc-0', result: undefined }])
+      : real(opts));
+    const accepted = await ui.installUserControlUi(18, { sessionId: 's1', agentName: 'Vitest', taskId: null });
+    executeScriptImpl = real;
+    expect(accepted).toBe(false);
+  });
+
+  it('M7: context updates do not clobber a recorded taskId, and derivation does not cross-attribute the agent name', async () => {
+    await installAgentUi(19);
+    await ui.updateUserControlContext(19, { sessionId: 's1', agentName: null, taskId: 'task-1' });
+    await ui.updateUserControlContext(19, { sessionId: 's1', agentName: null, taskId: null });
+    expect(ui.userControlUiFor(19)?.context).toMatchObject({ agentName: 'Vitest', taskId: 'task-1' });
+    expect(ui.deriveShieldContext({ sessionId: 's2' }, { sessionId: 's1', agentName: 'Other' }, []))
+      .toMatchObject({ sessionId: 's2', agentName: null });
+    expect(ui.deriveShieldContext({ sessionId: 's1' }, { sessionId: 's1', agentName: 'Vitest' }, []))
+      .toMatchObject({ sessionId: 's1', agentName: 'Vitest' });
   });
 });

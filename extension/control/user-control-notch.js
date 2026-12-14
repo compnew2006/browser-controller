@@ -1,22 +1,16 @@
 /**
- * User-control pill/notch (design 2026-12-14): injected as a classic script
- * into every frame's isolated world while the movement shield is active.
- *
- * Agent phase: a top-centre pill says the agent controls the tab and that
- * clicking an empty area takes control; the pill itself is the fallback
- * target for full-screen pages. A trusted primary click on a non-interactive
- * area is consumed here (window capture, before the shield's document
- * listeners and before the page) and requests takeover. User phase: the frame
- * turns green and a notch with one Done button says the agent is waiting.
- *
- * The host carries no id (Law 5: extension decoration must not enter the
- * page's [id] space) and lives inside the lock-shield element, so snapshot /
- * find / text exclude the whole subtree exactly as they exclude the shield.
- * The per-installation token lives only in this closure: never in the DOM,
- * never in text. Page script cannot reach this isolated world, synthetic
- * events are ignored, and agent CDP input (the shield's input permit) can
- * neither take over nor press Done. The background re-validates extension
- * id, tab, frame, document, token and phase before any transition.
+ * User-control pill/notch (design 2026-12-14): classic script in every
+ * frame's isolated world while the movement shield is active. Agent phase: a
+ * pill says the agent controls the tab; a trusted primary click on a
+ * non-interactive area (or the pill) is consumed at window capture, before
+ * the shield's document listeners and the page, and requests takeover. User
+ * phase: green frame + notch with one Done button; the agent waits.
+ * The host has no id (Law 5) and lives inside the shield, so snapshot/find/
+ * text exclude it with the shield (lib/page-dom.js also marks it wherever it
+ * lives). The token lives only in this closure, never in the DOM or text;
+ * synthetic events are ignored and agent CDP input (the shield's permit) can
+ * neither take over nor press Done. The background re-validates sender, tab,
+ * frame, document, token and phase before any transition.
  */
 (() => {
   if (globalThis.__bcUserControl) return;
@@ -92,8 +86,7 @@
     'A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'LABEL', 'SUMMARY',
     'IFRAME', 'FRAME', 'CANVAS', 'VIDEO', 'OBJECT', 'EMBED', 'AREA',
   ]);
-  // Embedded surfaces anywhere in the hit stack are never an empty area: a
-  // transparent layer over a full-screen iframe/canvas must not misclassify.
+  // Embedded surfaces anywhere in the stack are never an empty area.
   const EMBED_TAGS = new Set(['IFRAME', 'FRAME', 'CANVAS', 'VIDEO', 'OBJECT', 'EMBED']);
   const INTERACTIVE_ROLES = new Set([
     'button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem',
@@ -114,8 +107,7 @@
     return element;
   }
 
-  /** The shield frame the host lives in, when the overlay has drawn it. */
-  function shieldElement() {
+  function shieldElement() { // the shield frame the host lives in, when drawn
     try { return document.getElementById('__bc-lock-shield'); } catch { return null; }
   }
 
@@ -163,25 +155,29 @@
   function pulseHint() {
     if (!state?.bar) return;
     state.hint.textContent = strings().interactiveHint;
+    // Shadow-root only: a host write would fire its own attributes observer.
     state.bar.dataset.pulse = '1';
-    if (state.host) state.host.dataset.pulse = '1';
     clearTimeout(state.pulseTimer);
     state.pulseTimer = setTimeout(() => {
       if (!state?.bar) return;
       delete state.bar.dataset.pulse;
-      if (state.host) delete state.host.dataset.pulse;
       if (state.phase === 'agent') state.hint.textContent = strings().agentHint;
     }, 1600);
   }
 
-  /** Agent CDP input carries the shield's permit; the owner's real input never does. */
+  /** Agent CDP input carries the shield's permit; the owner's never does. The
+   * permit point is top-viewport coordinates but child-frame events are
+   * frame-local, so the point check is skipped there, as the shield skips it
+   * (lib/overlay.js matchesPermit); the permit-id mark is set at document
+   * capture, too late for this window-capture handler. */
   function isAgentInput(event) {
     const permit = window.__bcAgentInputPermit;
     if (permit && permit.until > Date.now()) {
       if (event.__bcAgentInputPermitId === permit.id) return true;
       const types = Array.isArray(permit.eventTypes) ? permit.eventTypes : [];
-      const atPoint = permit.x == null
-        || (Number.isFinite(event.clientX) && Math.abs(event.clientX - permit.x) <= 1
+      const atPoint = !isTopFrame() || permit.x == null
+        || (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+          && Math.abs(event.clientX - permit.x) <= 1
           && Math.abs(event.clientY - permit.y) <= 1);
       if (types.includes(event.type) && atPoint) return true;
     }
@@ -281,7 +277,7 @@
       if (!state) return;
       state.pending = false;
       if (response.success === true) {
-        render(response.phase === 'agent' ? 'agent' : state.phase);
+        render(response.phase === 'agent' ? 'agent' : response.phase === 'resuming' ? 'resuming' : state.phase);
       } else {
         render('user');
         say('failed');
@@ -363,7 +359,7 @@
     state.attributes?.disconnect();
     state.attributes = new MutationObserver(() => {
       if (!state || state.phase === 'hidden' || state.host !== host) return;
-      if (++state.reshows > MAX_RESHOWS) return;
+      if (++state.attrRestores > MAX_RESHOWS) return; // own budget, not removal's
       for (const name of host.getAttributeNames()) {
         if (name !== 'style' && name !== 'data-bc-user-control') host.removeAttribute(name);
       }
@@ -477,7 +473,7 @@
       bar: previous?.bar ?? null,
       hint: null, status: null, button: null,
       pending: false, armedAt: Infinity, armTimer: null, pulseTimer: null, expiryTimer: null,
-      rect: null, reshows: previous?.reshows ?? 0,
+      rect: null, reshows: previous?.reshows ?? 0, attrRestores: previous?.attrRestores ?? 0,
       visible: previous?.visible ?? false, tracksVisibility: previous?.tracksVisibility ?? false,
       removal: previous?.removal ?? null, visibility: previous?.visibility ?? null,
       attributes: previous?.attributes ?? null, hostStyle: previous?.hostStyle ?? null,
@@ -533,6 +529,12 @@
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation?.();
+    // A drag's trailing click is not a click, however late it lands.
+    if (event.type === 'click' && state.down
+      && Math.hypot(event.clientX - state.down.x, event.clientY - state.down.y) > DRAG_PX) {
+      state.down = null;
+      return;
+    }
     if (Date.now() < state.armedAt) { pulseHint(); return; }
     if (isEmptyArea(event)) requestTakeover();
     else pulseHint();
@@ -542,8 +544,12 @@
     if (!state || state.phase !== 'agent' || !event.isTrusted || event.button !== 0) return;
     if (isAgentInput(event)) return;
     const down = state.down;
+    if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > DRAG_PX) {
+      // Record the drag so its trailing click is consumed, not a takeover.
+      state.handledUpAt = Date.now();
+      return;
+    }
     state.down = null;
-    if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > DRAG_PX) return;
     state.handledUpAt = Date.now();
     judgeClick(event);
   }

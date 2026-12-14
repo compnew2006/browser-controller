@@ -29,6 +29,30 @@ const NOTCH_SCRIPT = 'control/user-control-notch.js';
  */
 const uiByTab = new Map();
 
+/**
+ * tabId -> {kind, promise}: the one takeover/resume completion in flight.
+ * A duplicate caller for the same transition (navigation refresh racing the
+ * message handler) joins it instead of running a second suspend/restore
+ * whose loser would paint the wrong phase; the opposite transition chains
+ * after it, so a Done pressed while the takeover is still configuring the
+ * notch cannot be overwritten by that configure landing late.
+ */
+const completionByTab = new Map();
+
+function completeOnce(tabId, kind, run) {
+  const existing = completionByTab.get(tabId);
+  if (existing?.kind === kind) return existing.promise;
+  const promise = (async () => {
+    if (existing) await existing.promise.catch(() => null);
+    return run();
+  })();
+  const slot = { kind, promise };
+  completionByTab.set(tabId, slot);
+  const clear = () => { if (completionByTab.get(tabId) === slot) completionByTab.delete(tabId); };
+  promise.then(clear, clear);
+  return promise;
+}
+
 let shieldHooks = { suspend: null, restore: null };
 let eventHooks = { started: null, finished: null };
 
@@ -96,23 +120,20 @@ async function pushUi(tabId, entry, frameId = null, { install = true } = {}) {
       target, world: 'ISOLATED', func: configureUi, args: [configFor(entry)],
     });
     let accepted = false;
-    const byFrame = new Map();
-    for (const result of Array.isArray(configured) ? configured : []) {
-      if (Number.isInteger(result?.frameId)) byFrame.set(result.frameId, result);
-    }
+    const installByFrame = new Map();
     for (const result of Array.isArray(installed) ? installed : []) {
-      if (!Number.isInteger(result?.frameId)) continue;
-      const configResult = byFrame.get(result.frameId);
-      if (configResult && configResult.result === false) continue;
+      if (Number.isInteger(result?.frameId)) installByFrame.set(result.frameId, result);
+    }
+    // A frame is trusted only when its configure actually answered true: an
+    // install result alone, or a missing/undefined configure result (frame
+    // navigated mid-inject, script absent), proves nothing about that frame.
+    for (const result of Array.isArray(configured) ? configured : []) {
+      if (!Number.isInteger(result?.frameId) || result.result !== true) continue;
+      const installResult = installByFrame.get(result.frameId);
       entry.frames.set(result.frameId,
         typeof result.documentId === 'string' ? result.documentId
-          : typeof configResult?.documentId === 'string' ? configResult.documentId : null);
-      accepted = true;
-    }
-    // A configure result without an install result still proves the frame.
-    for (const [id, result] of byFrame) {
-      if (result.result === false) continue;
-      entry.frames.set(id, typeof result.documentId === 'string' ? result.documentId : entry.frames.get(id) ?? null);
+          : typeof installResult?.documentId === 'string' ? installResult.documentId
+            : entry.frames.get(result.frameId) ?? null);
       accepted = true;
     }
     // Configure-only push to a document that lost the script: install once.
@@ -174,8 +195,14 @@ export async function refreshUserControlUi(tabId, frameId = null) {
   }
   entry.phase = record ? record.phase : 'agent';
   const pushed = await pushUi(tabId, entry, frameId);
-  if (record?.phase === 'takeover-pending') await completeTakeover(tabId, entry, record);
-  else if (record?.phase === 'resuming') await completeResume(tabId, entry, record);
+  if (record?.phase === 'takeover-pending' || record?.phase === 'resuming') {
+    if (record.phase === 'takeover-pending') await completeTakeover(tabId, entry, record);
+    else await completeResume(tabId, entry, record);
+    // This refresh's first push may have landed after the completion it
+    // joined configured the final phase; re-push so the page ends correct.
+    entry.phase = userControlFor(tabId)?.phase ?? 'agent';
+    await pushUi(tabId, entry, frameId, { install: false });
+  }
   return pushed;
 }
 
@@ -185,7 +212,11 @@ export async function updateUserControlContext(tabId, context) {
   const clean = cleanContext(context);
   if (!entry || !clean) return false;
   if (entry.context.sessionId !== clean.sessionId) return false;
-  entry.context = { ...entry.context, ...clean, agentName: clean.agentName ?? entry.context.agentName };
+  entry.context = {
+    ...entry.context, ...clean,
+    agentName: clean.agentName ?? entry.context.agentName,
+    taskId: clean.taskId ?? entry.context.taskId,
+  };
   return pushUi(tabId, entry, null, { install: false });
 }
 
@@ -201,6 +232,7 @@ export async function updateUserControlExpiry(tabId, expiresAt) {
 export async function hideUserControlUi(tabId) {
   const entry = uiByTab.get(tabId);
   uiByTab.delete(tabId);
+  completionByTab.delete(tabId);
   if (!entry) return false;
   try {
     await chrome.scripting.executeScript({
@@ -214,6 +246,7 @@ export async function hideUserControlUi(tabId) {
 
 /** Forget the UI without touching the page (tab closed/replaced away). */
 export function forgetUserControlUi(tabId) {
+  completionByTab.delete(tabId);
   return uiByTab.delete(tabId);
 }
 
@@ -223,6 +256,8 @@ export function moveUserControlUi(fromTabId, toTabId) {
   if (!entry || fromTabId === toTabId) return false;
   uiByTab.delete(fromTabId);
   uiByTab.set(toTabId, entry);
+  const completion = completionByTab.get(fromTabId);
+  if (completion) { completionByTab.delete(fromTabId); completionByTab.set(toTabId, completion); }
   entry.frames.clear(); // documents did not survive the replacement
   return true;
 }
@@ -244,7 +279,11 @@ async function configureAll(tabId, entry) {
 }
 
 /** takeover-pending -> user: suspend the shield first, then release the owner. */
-async function completeTakeover(tabId, entry, record) {
+function completeTakeover(tabId, entry, record) {
+  return completeOnce(tabId, 'takeover', () => runCompleteTakeover(tabId, entry, record));
+}
+
+async function runCompleteTakeover(tabId, entry, record) {
   entry.phase = 'takeover-pending';
   await configureAll(tabId, entry);
   const suspended = shieldHooks.suspend ? await shieldHooks.suspend(tabId, entry.context).catch(() => false) : true;
@@ -263,7 +302,11 @@ async function completeTakeover(tabId, entry, record) {
  * and (Task 3) tasks are told to continue only once input is protected
  * again. On failure the owner stays in control and can press Done again.
  */
-async function completeResume(tabId, entry, record) {
+function completeResume(tabId, entry, record) {
+  return completeOnce(tabId, 'resume', () => runCompleteResume(tabId, entry, record));
+}
+
+async function runCompleteResume(tabId, entry, record) {
   entry.phase = 'resuming';
   await configureAll(tabId, entry);
   const restored = shieldHooks.restore
@@ -378,7 +421,9 @@ export function deriveShieldContext(explicit, controller, leases) {
   if (!sessionId) return null;
   return {
     sessionId,
-    agentName: explicit?.agentName ?? controller?.agentName ?? null,
+    // Never cross-attribute: the controller's name belongs to its session only.
+    agentName: explicit?.agentName
+      ?? (controller?.sessionId === sessionId ? controller?.agentName : null) ?? null,
     taskId: explicit?.taskId ?? (lease?.sessionId === sessionId ? lease.taskId : null),
   };
 }
