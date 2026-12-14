@@ -20,6 +20,26 @@
 import { raceReject } from './timing.js';
 import { cardInputGate, cardsReady } from './vault-card.js';
 
+/**
+ * The user-control CDP gate (lib/user-control-gate.js registers itself on
+ * import): importing it here would cycle (gate -> user-control -> state ->
+ * this module). While the user controls a tab it refuses agent CDP except
+ * the cleanup allowlist (input releases, continue/disable/clear), so no
+ * handler path — dispatchAgentInput or a bare sender — can click, type,
+ * press Done, answer a dialog, install capture/mock machinery, or observe.
+ */
+let userControlGate = null;
+export function registerCdpGate(gate) {
+  userControlGate = typeof gate === 'function' ? gate : null;
+}
+function cdpRefusal(tabId, method, params) {
+  return userControlGate?.(tabId, method, params) ?? cardInputGate(tabId, method, params);
+}
+/** The USER_IN_CONTROL error for the tab, or null when the agent may act. */
+function userControlRefusal(tabId) {
+  return userControlGate?.(tabId, 'Runtime.evaluate', {}) ?? null;
+}
+
 export const IDLE_MS = 30_000;
 /** A CDP command on a frozen renderer never answers: bound the setup probes. */
 const SETUP_MS = 5_000;
@@ -213,14 +233,22 @@ export function clearOpenDialog(tabId) {
 
 async function attach(tabId) {
   const target = { tabId };
+  // A first attach during user control is refused in ensureCdp; this covers
+  // an attach that was already in flight when the freeze landed: no banner
+  // setup, focus emulation, or viewport override reaches the user's tab.
+  const refused = userControlRefusal(tabId);
+  if (refused) throw refused;
   try {
     await chrome.debugger.attach(target, '1.3');
   } catch (err) {
     // A service-worker restart forgets the map but Chrome may keep our
     // attachment: probe it and reuse instead of failing.
     if (!/already attached/i.test(String(err?.message || err))) throw err;
-    await bounded(chrome.debugger.sendCommand(target, 'Runtime.evaluate', { expression: '1' }), 'attach probe');
+    if (!userControlRefusal(tabId)) {
+      await bounded(chrome.debugger.sendCommand(target, 'Runtime.evaluate', { expression: '1' }), 'attach probe');
+    }
   }
+  if (userControlRefusal(tabId)) return; // froze mid-attach: skip the setup below
   // Setup runs together and each call is bounded: Page.enable (enabled on every attach so a
   // dialog opened later is recorded) hangs while a dialog is already open, and a frozen tab
   // must cost one bound, not one per call. The viewport probe can fail while the page is
@@ -239,6 +267,9 @@ async function attach(tabId) {
  * (emulation overrides are dropped automatically on detach).
  */
 export async function ensureViewport(tabId) {
+  // A device-metrics override is an agent mutation of the user's tab.
+  const refused = userControlRefusal(tabId);
+  if (refused) throw refused;
   const target = { tabId };
   const { result } = await bounded(chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
     expression: 'innerWidth * innerHeight', returnByValue: true,
@@ -263,6 +294,12 @@ export async function ensureCdp(tabId, timings) {
   // its next command; this is a registry observation, not a live probe.
   if (timings) timings.connection_state = !s ? 0 : s.readyResolved ? 2 : 1;
   if (!s) {
+    // No session yet and the user holds the tab: attaching would flash the
+    // debugger banner and run Page/focus/viewport setup on their tab. An
+    // existing session is reused — its sender's gate filters each method,
+    // so cleanup (releases, continue/disable/clear) still runs.
+    const refused = userControlRefusal(tabId);
+    if (refused) throw refused;
     s = { ready: null, readyResolved: false, timer: null, busy: 0 };
     s.ready = attach(tabId).then(() => { s.readyResolved = true; });
     sessions.set(tabId, s);
@@ -280,7 +317,7 @@ export async function ensureCdp(tabId, timings) {
   return async (method, params = {}) => {
     // While a vault approval card shows on the tab, the agent's input never reaches it (specs/006 D5).
     await cardsReady;
-    const refused = cardInputGate(tabId, method, params);
+    const refused = cdpRefusal(tabId, method, params);
     if (refused) throw refused;
     return chrome.debugger.sendCommand({ tabId }, method, params).catch((err) => {
       // The debugger went away without its onDetach event (a detach this extension made, a
@@ -301,7 +338,7 @@ const DEBUGGER_GONE = /not attached|Detached while|No target with given id/i;
  */
 export async function sendAttached(tabId, method, params = {}) {
   await cardsReady;
-  const refused = cardInputGate(tabId, method, params);
+  const refused = cdpRefusal(tabId, method, params);
   if (refused) throw refused;
   return chrome.debugger.sendCommand({ tabId }, method, params);
 }
@@ -367,6 +404,9 @@ export function subscribeCdpEvents(tabId, fn) {
 if (typeof chrome !== 'undefined' && chrome.debugger?.onEvent) {
   chrome.debugger.onEvent.addListener((source, method, params) => {
     if (method === 'Page.javascriptDialogOpening') {
+      // A dialog the user is looking at is not recorded for the agent to
+      // read (or answer) after Done; handle_dialog still reaches Chrome.
+      if (userControlRefusal(source.tabId)) return;
       openDialogs.set(source.tabId, {
         type: params?.type,
         message: params?.message,
@@ -378,7 +418,9 @@ if (typeof chrome !== 'undefined' && chrome.debugger?.onEvent) {
       openDialogs.delete(source.tabId);
       armIdle(source.tabId);
     } else if (method === 'Page.fileChooserOpened') {
-      openedChoosers.set(source.tabId, { frameId: params?.frameId, mode: params?.mode, backendNodeId: params?.backendNodeId ?? null });
+      if (!userControlRefusal(source.tabId)) {
+        openedChoosers.set(source.tabId, { frameId: params?.frameId, mode: params?.mode, backendNodeId: params?.backendNodeId ?? null });
+      }
     }
     const subs = eventSubscribers.get(source.tabId);
     let answered = false;

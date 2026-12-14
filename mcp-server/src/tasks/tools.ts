@@ -17,8 +17,9 @@
  * route, it never weakens the P4 gate (the approval is per step, and a
  * `no` fails the task with the refusal as evidence).
  *
- * A task paused for login has no answer to give — the user completes login
- * by takeover — so `browser_task_resume` is its production resume path
+ * A task paused for login or user control has no answer to give — the
+ * user completes login / presses Done by takeover — so
+ * `browser_task_resume` is its production resume path
  * (final review, 2026-11-22: without it FR-006 / SC-002 were dead in
  * production — `resumeAfterLogin` had no caller). The tool re-checks the
  * page first through `resumeAfterLogin`, reading it with `browser_snapshot`
@@ -43,7 +44,7 @@
  */
 import { z } from 'zod';
 import type { ToolDefinition, ToolHost, ToolResult } from '../tools/types.js';
-import { outcomeOf, textResult } from '../tools/types.js';
+import { outcomeOf, rawResultOf, textResult } from '../tools/types.js';
 import { ERROR_CODES, formatError } from '../core/error-codes.js';
 import { defaultTasksDir, loadTask, saveTask } from './store.js';
 import { planTask } from './planner.js';
@@ -51,6 +52,9 @@ import { answerQuestion } from './questions.js';
 import { deletePendingQuestion, listPendingQuestions } from './question-store.js';
 import { saveTaskWithReport } from './reporting.js';
 import { lastKnownUrl, resumeAfterLogin, type SessionPage } from './session.js';
+import { resumeAfterUserControl } from './user-control-resume.js';
+import { pinHostToTakeoverBrowser } from './browser-pin.js';
+import type { ResumeClaim } from './resume-claim.js';
 import { pageSnapshotFromResult, resultText } from './verify.js';
 import { isTaskRunning, resumeTaskInBackground, taskRunOptions, wireQuestionSend } from './wiring.js';
 import type { Task } from './types.js';
@@ -65,6 +69,7 @@ function taskSummary(task: Task, questions?: Array<{ id: string; text: string; o
     steps: task.steps.map((step, index) => ({ step: index + 1, tool: step.tool, status: step.result?.status ?? 'not-run' })),
     evidence: [...task.evidence],
     questions: questions ?? [],
+    ...(task.userControl ? { userControl: task.userControl } : {}),
     ...(task.report ? { report: task.report } : {}),
   };
 }
@@ -251,52 +256,103 @@ function boundTabOf(task: Task): number | undefined {
  * other site the user may have reached by takeover. A failed read throws,
  * so the resume fails instead of continuing unread.
  */
-async function readPageForResume(host: ToolHost, task: Task): Promise<SessionPage> {
-  const tabId = boundTabOf(task);
+async function readPageForResume(
+  host: ToolHost,
+  task: Task,
+  takeover?: { tabId: number },
+): Promise<SessionPage> {
+  // A user-control resume re-reads the takeover tab the caller names from
+  // the claim-loaded task — explicitly, because the finished-phase path
+  // has already flipped the task to `running`, and the bound tab of the
+  // completed steps can be a different tab in a multi-tab task. Login
+  // resume passes no takeover and keeps the bound-tab path.
+  if (takeover && task.userControl) {
+    await pinHostToTakeoverBrowser(host, task.userControl, {
+      requireKnownBrowser: true,
+      allowExplicitSelection: true,
+    });
+    if (task.userControl.browserId) {
+      task.evidence.push(
+        `resume pinned this session to browser ${task.userControl.browserId} ` +
+          `(the takeover profile) before re-reading tab ${task.userControl.tabId}`,
+      );
+    }
+  }
+  const tabId = takeover?.tabId ?? boundTabOf(task);
   const params: Record<string, unknown> = {};
   if (tabId !== undefined) params.tabId = tabId;
   const result = outcomeOf(await host.callTool('browser_snapshot', params));
   if (result.isError) {
-    throw new Error(`snapshot unavailable for the login re-check: ${resultText(result)}`);
+    const error = new Error(`snapshot unavailable for the resume re-check: ${resultText(result)}`) as Error & {
+      result?: unknown;
+    };
+    // Keep the refusal evidence so a user-control re-pause can name the takeover.
+    error.result = rawResultOf(result);
+    throw error;
+  }
+  const raw = rawResultOf(result);
+  if (takeover && raw && typeof raw.tabId === 'number' && raw.tabId !== takeover.tabId) {
+    throw new Error(
+      `resume re-read answered for tab ${raw.tabId}, not the takeover tab ${takeover.tabId} — ` +
+        'refusing to continue on a different tab',
+    );
   }
   const snapshot = pageSnapshotFromResult(result, `browser_snapshot${tabId !== undefined ? ` tab ${tabId}` : ''}`);
   return { ...snapshot, expectedUrl: lastKnownUrl(task) };
 }
 
 /**
- * Resume a task paused for login, through the production entry point:
- * re-check the page first (`resumeAfterLogin`), then continue the run in
- * the background from the same step. Refuses — INVALID_ARGUMENT — any
- * task that is not `paused-login`: a planned, running, paused-question,
- * done or failed task has no login pause to resume from, and a missing
- * task was never saved. The resume runs through `taskRunOptions`, so a
- * resumed mutating step still needs its approval (P4): the resume adds a
- * resume path, never an approval bypass. Returns the task `running` at
- * once — poll `browser_task_status` for its outcome.
+ * Resume a task paused for login or user control, through the production
+ * entry points (`resumeAfterLogin` / `resumeAfterUserControl`): re-check
+ * / re-read the page first, then continue in the background from the
+ * same step. Refuses any other state, and a user-control pause while
+ * the user still holds the tab (`USER_IN_CONTROL`): a manual resume
+ * never takes the tab back, and after Done it is safe to retry — the
+ * re-read and unknown-step reconciliation run before anything executes.
+ * The resume runs through `taskRunOptions`, so a resumed mutating step
+ * still needs its approval (P4), never a bypass. A user-control pause
+ * whose takeover is no longer live (daemon restarted before Done) is
+ * probed by the resume re-read and resumes; a live takeover refuses.
+ * The calling session is stamped on the task, so a second takeover
+ * under it auto-resumes after Done instead of being dropped.
  */
 export const taskResumeTool: ToolDefinition = {
   name: 'browser_task_resume',
-  summary: 'Resume a task paused for login',
-  description: 'Resume a task paused for login: re-check the page first, then continue from the same step in the background. Refuses tasks not paused for login.',
+  summary: 'Resume a paused task',
+  description: 'Resume a task paused for login or user control: re-check the page, then continue in the background. Refuses while the user controls the tab.',
   inputSchema: taskIdSchema,
   timeoutMs: 10_000,
   handler: async (host: ToolHost, params: Record<string, unknown>): Promise<ToolResult> => {
     const args = parseParams(taskIdSchema, params, 'browser_task_resume');
     const tasksDir = defaultTasksDir();
     const task = await requireTask(args.taskId, tasksDir);
-    if (task.state !== 'paused-login') {
+    if (task.state !== 'paused-login' && task.state !== 'paused-user-control') {
       throw new Error(
-        formatError(ERROR_CODES.INVALID_ARGUMENT, `cannot resume task ${args.taskId} after login: task is ${task.state}, not paused-login`),
+        formatError(ERROR_CODES.INVALID_ARGUMENT, `cannot resume task ${args.taskId}: task is ${task.state}, not paused-login or paused-user-control`),
       );
     }
-    const resumed = await resumeAfterLogin(args.taskId, {
-      tasksDir,
-      readPage: (toRead) => readPageForResume(host, toRead),
-      continueWith: (toContinue) => {
-        resumeTaskInBackground(toContinue.id, taskRunOptions(host, wireQuestionSend(host), tasksDir, toContinue.id));
-        return Promise.resolve(toContinue);
-      },
-    });
+    const continueInBackground = (toContinue: Task, claim?: ResumeClaim) => {
+      claim?.adopt(); // before backgrounding: the resume must not release it
+      resumeTaskInBackground(
+        toContinue.id,
+        taskRunOptions(host, wireQuestionSend(host), tasksDir, toContinue.id, claim),
+      );
+      return Promise.resolve(toContinue);
+    };
+    const resumed =
+      task.state === 'paused-user-control'
+        ? await resumeAfterUserControl(args.taskId, {
+            tasksDir,
+            sessionId: host.sessionId ?? undefined,
+            readPage: (toRead) =>
+              readPageForResume(host, toRead, toRead.userControl ? { tabId: toRead.userControl.tabId } : undefined),
+            continueWith: continueInBackground,
+          })
+        : await resumeAfterLogin(args.taskId, {
+            tasksDir,
+            readPage: (toRead) => readPageForResume(host, toRead),
+            continueWith: continueInBackground,
+          });
     return textResult(JSON.stringify(taskSummary(resumed, [])));
   },
 };

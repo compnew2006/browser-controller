@@ -56,6 +56,7 @@
  */
 import { loadTask, saveTask } from './store.js';
 import { TaskCancelledExternally, saveTaskUnlessCancelled } from './cancel-guard.js';
+import { TaskPausedForUserControl, saveTaskUnlessPausedOrCancelled } from './user-control.js';
 import { saveTaskWithReportUnlessCancelled } from './reporting.js';
 import { NAVIGATE_HISTORY_ACTIONS } from './mutations.js';
 import type { Task, TaskStep } from './types.js';
@@ -313,17 +314,25 @@ export function lastKnownUrl(task: Task): string | undefined {
  * Pause a task for login: state `paused-login`, the current step number in
  * the evidence, saved. Throws when the task was never saved or is already
  * finished; pausing a finished task would rewrite its outcome. The save
- * goes through the cancel guard (`cancel-guard.ts`): a cancel landing
- * between the load above and this save throws `TaskCancelledExternally`
- * instead of overwriting the cancellation with `paused-login` — the
- * runner's expired path returns the stored cancelled record from that
- * throw, and a direct caller gets it on the error.
+ * goes through the pause/cancel guard (`user-control.ts`): a cancel
+ * landing between the load above and this save throws
+ * `TaskCancelledExternally` instead of overwriting the cancellation with
+ * `paused-login` — the runner's expired path returns the stored cancelled
+ * record from that throw, and a direct caller gets it on the error. A
+ * stored user-control pause wins the same way (Task 5 review I-2): when
+ * the user took control before this pause landed, `TaskPausedForUserControl`
+ * carries the stored paused record and Done auto-resumes the task, whose
+ * runner re-detects the expiry then — overwriting the pause with
+ * `paused-login` would strand a login the user just fixed by hand.
  */
 export async function pauseForLogin(taskId: string, stepIndex?: number, tasksDir?: string): Promise<Task> {
   const task = await loadTask(taskId, tasksDir);
   if (!task) throw new Error(`task not found: ${taskId}`);
   if (task.state === 'done' || task.state === 'failed') {
     throw new Error(`cannot pause task ${taskId} for login: task is ${task.state}`);
+  }
+  if (task.state === 'paused-user-control' && task.userControl?.phase === 'user') {
+    throw new TaskPausedForUserControl(task);
   }
   if (stepIndex !== undefined && (!Number.isSafeInteger(stepIndex) || stepIndex < 0 || stepIndex >= task.steps.length)) {
     throw new Error(`cannot pause task ${taskId} for login: step index ${stepIndex} is out of range`);
@@ -333,7 +342,7 @@ export async function pauseForLogin(taskId: string, stepIndex?: number, tasksDir
   task.evidence.push(
     `paused for login at step ${index + 1} of ${task.steps.length} — waiting for the user to complete login by takeover (this agent never fills credentials or clicks Submit); resumes from the same step, never from the start`,
   );
-  await saveTaskUnlessCancelled(task, tasksDir);
+  await saveTaskUnlessPausedOrCancelled(task, tasksDir);
   return task;
 }
 

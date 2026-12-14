@@ -32,8 +32,11 @@
  *   never ran (no result), a step whose tool failed (`failed` — the page
  *   was never read, so what happened is unknown), a step that ran but was
  *   never verified (`unknown` — the effect is unconfirmed), and a task
- *   paused mid-way (`paused-question` / `paused-login` — the remaining
- *   work is still open).
+ *   paused mid-way (`paused-question` / `paused-login` /
+ *   `paused-user-control` — the remaining work is still open). A
+ *   user-control pause also names its takeover (id, tab, phase) in the
+ *   text and the unconfirmed section, so a reader can tell who holds
+ *   the tab without opening the task record.
  * - ما لم يُتحقق منه (not verified): verification did not pass. A step
  *   whose verification failed (`verify-failed`), and a step that never ran
  *   (verification never had a page to check). A `failed` step is NOT
@@ -228,13 +231,23 @@ export function buildEvidenceReport(task: Task): { text: string; json: EvidenceR
       });
     }
   }
-  if (task.state === 'paused-question' || task.state === 'paused-login') {
+  if (
+    task.state === 'paused-question' ||
+    task.state === 'paused-login' ||
+    task.state === 'paused-user-control'
+  ) {
     const firstOpen = checked.find((entry) => entry.status !== 'ok');
+    const atStep = firstOpen ? ` عند الخطوة ${firstOpen.step}` : '';
+    const takeover = task.userControl
+      ? ` (takeoverId=${task.userControl.takeoverId} tabId=${task.userControl.tabId} phase=${task.userControl.phase})`
+      : '';
     unconfirmed.push({
       reason:
         task.state === 'paused-login'
-          ? `المهمة متوقفة بانتظار إكمال الدخول${firstOpen ? ` عند الخطوة ${firstOpen.step}` : ''} — ما بعدها غير مؤكد`
-          : `المهمة متوقفة بانتظار إجابة المستخدم${firstOpen ? ` عند الخطوة ${firstOpen.step}` : ''} — ما بعدها غير مؤكد`,
+          ? `المهمة متوقفة بانتظار إكمال الدخول${atStep} — ما بعدها غير مؤكد`
+          : task.state === 'paused-user-control'
+            ? `المهمة متوقفة بانتظار تحكم المستخدم paused-user-control${takeover}${atStep} — ما بعدها غير مؤكد`
+            : `المهمة متوقفة بانتظار إجابة المستخدم${atStep} — ما بعدها غير مؤكد`,
     });
   }
 
@@ -253,6 +266,12 @@ export function buildEvidenceReport(task: Task): { text: string; json: EvidenceR
     `تقرير الأدلة — المهمة ${task.id}`,
     `الهدف: ${task.goal}`,
     `الحالة: ${task.state}`,
+    ...(task.userControl
+      ? [
+          `User control: takeoverId=${task.userControl.takeoverId} ` +
+            `tabId=${task.userControl.tabId} phase=${task.userControl.phase}`,
+        ]
+      : []),
     '',
     '## ما تم فحصه',
     ...(checked.length > 0

@@ -37,7 +37,7 @@ Version 3.0 is a breaking release: 19 tools, one `target` locator, and text resu
 - **Tab ownership without lock calls.** A tab that `browser_navigate` opens for a session belongs to that session until it closes. Another session's call on that tab fails at once with `TAB_LOCKED`.
 - **Per-tab isolation.** Element refs are per page, and logs and network buffers are per tab. A ref from tab 10 can never click something in tab 20.
 - **Per-tab concurrency.** Two actions on the _same_ tab serialize (no races); actions on _different_ tabs run in parallel.
-- **Agent-control shield.** While a tool runs on a tab, you see a translucent blue inner frame and your input on that tab is blocked (mouse, keyboard, wheel). It disappears when the action finishes.
+- **Agent-control shield, with a human handoff.** While a tool runs on a tab, you see a translucent blue inner frame and your input on that tab is blocked (mouse, keyboard, wheel). With *Block manual page input during agent control* on, clicking an empty area of the shielded page hands control to you — the agent freezes and waits — and the **Done** notch hands it back. It disappears when the action finishes.
 - **Visible agent cursor (optional).** Switch on *Show agent cursor* in the side panel's Settings and agent mouse actions draw a pointer that glides to its target first. Off by default.
 - **Real, trusted input.** Clicks, typing, keys, wheel and drags go through the Chrome DevTools Protocol, so the page sees `isTrusted` events and focus, Tab, Enter and autocomplete behave as they do for a person. There is no synthetic-event fallback: if the debugger cannot attach, input fails with `DEBUGGER_UNAVAILABLE`. The yellow "being debugged" banner shows while the debugger is attached.
 - **One locator.** `target` takes a ref (`e12`), `text=Sign in`, viewport coordinates (`x,y`), a CSS selector, or an accessible `{ role, name, nth? }` object. Shadow roots and same-origin iframes are searched; cross-origin iframes are listed as not readable.
@@ -351,6 +351,8 @@ Failure codes:
 
 - Clicks, typing, keys, wheel and drags are real input through the debugger. Chrome shows a yellow "being debugged" banner while it is attached; it detaches after about 30 s without use.
 - While a tool runs on a tab, the user sees the blue shield. With *Block manual page input during agent control* enabled, the shield also blocks clicks, hover and dragging between calls for up to 30 seconds after the latest call. A browser task keeps the shield between steps until it pauses or finishes.
+- **Taking control yourself.** While that shield is up, a pill at the top of the page says the agent is controlling the tab. Click an empty area of the page (or the pill itself) to take control: that click is consumed, never delivered to the page, and clicking a link, button or field does not take over. The frame turns green, a notch says you are controlling the tab and the agent is waiting, and there is no timeout that takes it back while you type. Press **Done** on the notch — or **Return control** in the side panel's Tabs or Tasks section — and the agent shield is reinstalled before the agent is told to continue; if reinstalling fails you stay in control and can press Done again. The side panel also refuses to pin or unpin a tab you hold: return control first, so the takeover is never stranded without its owner.
+- **What the agent sees.** While you hold a tab, the owning agent can neither act on it nor observe it (no snapshot, text, screenshot, evaluate, logs, navigation or vault fill), and another agent still gets `TAB_LOCKED`. A call that was running or queued answers `USER_IN_CONTROL`, and the agent waits with `browser_wait {tabId, until:"user-done"}` and then takes a fresh snapshot before acting — your changes are never assumed. A `browser_task` pauses as `paused-user-control` with its progress kept and resumes by itself after Done, re-reading the page first; an interrupted mutating step is reconciled, never blindly replayed, and approvals are not bypassed. If that automatic resume cannot run because re-reading the page failed, the task stays `paused-user-control` and `browser_task_resume` retries it safely. If the daemon restarts before Done, the extension clears the old takeover when it adopts the new daemon and no Done frame arrives: on that first reconnect the daemon marks such pre-restart pauses finished (it does not auto-resume them as the dead session), and `browser_task_resume` then re-reads the page first — refusing `USER_IN_CONTROL` and staying paused if you still hold the tab — before reconciling and resuming under the calling session, so a second takeover by that session also auto-resumes after Done. MCP does not promise push delivery: an idle MCP client is not guaranteed to wake when you press Done, so the durable state plus the explicit `user-done` wait are the contract — an agent that returns later discovers the state from `browser_tabs` list metadata or the wait itself.
 - Each click, hover and key is checked on arrival. Chrome's own dialogs over a tab (the password-breach warning after a login, a permission prompt) take the debugger's mouse and keys while the page still looks normal. An input the page never got fails `INPUT_BLOCKED` instead of reporting success. Typing that leaves the field's value unchanged fails `VALUE_NOT_SET`.
 - Each input must reach the page within 5 s, or the call fails `TAB_WEDGED`. A click, key or text that opens a JavaScript dialog returns at once and reports it in a `dialog:` line. Input, page reads (snapshot, text, wait, scroll, screenshot, inspect_element) and `browser_evaluate` on a tab with an open dialog fail `DIALOG_OPEN` at once, before anything is sent. Any other result on such a tab gets a `dialog:` line (for example a `browser_navigate` whose page calls `alert` on load).
 
@@ -366,10 +368,10 @@ Failure codes:
 
 Click the extension icon to open the control panel alongside the page. Drag Chrome's side panel divider to change its width.
 
-- **Tabs** — every open tab with its owner.
+- **Tabs** — every open tab with its owner. A tab you took over shows "You control this tab" with a **Return control** button, the fallback when the page notch is unavailable.
 - **Agents** — each connected agent with its name, session id, uptime, and a ✕ to disconnect it immediately (clears a zombie the heartbeat hasn't reaped yet). An agent that is still running connects again, as a new session.
 - **Activity** shows the session's recent agent actions by page visit.
-- **Tasks** shows tasks waiting for an answer and the evidence collected in this panel session. Pending questions appear above the current section.
+- **Tasks** shows tasks waiting for an answer, tasks paused as `paused-user-control` while you hold their tab (with the same **Return control** button), and the evidence collected in this panel session. Pending questions appear above the current section.
 - **Settings** contains the browser connection, Credential Vault, and agent controls. *Block manual page input during agent control* applies to the page. The system pointer and Chrome's own controls remain available.
 - **Activity bar** — a collapsible strip at the bottom showing the latest tool activity; expand it for the rolling log.
 
@@ -461,7 +463,7 @@ See [`agent-config/`](agent-config/) for manual installation or to customize the
 | [`browser_type`](#browser_type) | Type text into a target or the focused field; one key, a combo or several keys in order; `clear`, `submit`, `brief` |
 | [`browser_fill`](#browser_fill) | Up to 50 form fields in one call: text, date/time/colour/range, select, checkbox, radio, switch, file input (absolute paths); `brief` |
 | [`browser_scroll`](#browser_scroll) | Wheel-scroll at a point or the page, or bring a target into view |
-| [`browser_wait`](#browser_wait) | Wait for a target to appear (or disappear), a URL, or a delay |
+| [`browser_wait`](#browser_wait) | Wait for a target to appear (or disappear), a URL, a delay, or the user to hand a tab back (`until:"user-done"`) |
 | [`browser_evaluate`](#browser_evaluate) | Run JavaScript like the DevTools console: top-level `await`, `return` in statement bodies, over CDP |
 | [`browser_handle_dialog`](#browser_handle_dialog) | Accept or dismiss an alert, confirm or prompt that opened while the tab had a debugger session |
 | [`browser_mock`](#browser_mock) | Block, or answer with a fake status, body and headers, the requests of one tab |
@@ -608,6 +610,7 @@ Each field is handled by its kind:
 - `url`: a substring of the page address, or a glob over the whole URL when it contains `*`.
 - `ms`: a plain delay. It must not be longer than `timeout` (`INVALID_ARGUMENT`).
 - `until: "stable"`: waits until the page stops changing. The page is fingerprinted every 100 ms; two identical readings mean it settled. A page that never settles (a clock, a live feed) reaches the timeout and fails `TIMEOUT: the page was still changing after … ms`.
+- `until: "user-done"`: waits for the user to hand a taken-over tab back (see "Taking control yourself" above). It returns at once when the user is not in control, returns after **Done** once the shield is restored, and at `timeout` reports still waiting so the agent can call it again. The flow is `USER_IN_CONTROL` → `browser_wait {until:"user-done"}` → fresh `browser_snapshot`; an idle MCP client is not guaranteed to wake on Done, so agents must wait or poll rather than assume a notification.
 
 Not met in time fails `TIMEOUT`.
 

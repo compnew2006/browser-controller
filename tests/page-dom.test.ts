@@ -97,6 +97,9 @@ describe('shared page DOM runtime (resolver)', () => {
     fallbackByTab.set(1, new Map([['e7', { robustSelector: 'button.like', text: 'Like', role: 'button', tag: 'BUTTON', nth: 1 }]]));
     const res = await handleSnapshot({ tabId: 1, target: 'e7' });
     expect(res.success).toBe(true);
+    // The reply names its tab, so a resume re-read can refuse a snapshot
+    // that answered for a different tab.
+    expect(res.tabId).toBe(1);
     expect(res.text.split('\n').at(-1)).toBe('note: e7 was re-found after the page changed');
     expect(res.rebound).toBeUndefined();
   });

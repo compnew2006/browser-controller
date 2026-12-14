@@ -129,6 +129,31 @@ describe('the exclusion of the injected elements (spec 012, T4)', () => {
     expect(D().isExtensionNode(cursor)).toBe(true);
   });
 
+  it('I3: the user-control host outside the shield is excluded wherever it lives', () => {
+    // If the page removes the shield, the notch host is re-appended to <html>:
+    // snapshot/find/text must still not read the pill/notch (Law 5), and its
+    // closed shadow root must not be opened for the agent.
+    const host = doc.el('bc-user-control', { 'data-bc-user-control': '1' });
+    (host as any).__bcUserControlHost = true;
+    const shadow = host.attachShadow();
+    const inner = doc.el('span', {}, 'You are controlling this tab Done');
+    shadow.append(inner);
+    doc.body.append(host);
+    expect(D().isExtensionNode(host)).toBe(true);
+    expect(D().isExtensionNode(inner)).toBe(true);
+    expect(D().shadowOf(host)).toBeNull();
+    expect(D().flatText(doc.body)).not.toContain('You are controlling');
+    expect(D().byText('You are controlling this tab Done')).toEqual([]);
+    // Hit-testing is transparent to it too, like the cursor.
+    const button = doc.el('button', { id: 'go' }, 'Go');
+    doc.body.append(button);
+    (host as any).closest = (sel: string) => (sel.split(',').some((part) => {
+      try { return host.matches(part.trim()); } catch { return false; }
+    }) ? host : null);
+    (doc as any).elementsFromPoint = () => [host, button];
+    expect(D().elementAt(20, 30)).toBe(button);
+  });
+
   it('the shield\'s own label is not page content either', () => {
     // The badge is a child of the shield: the walk climbs to the parent, and
     // the parent's id decides. Without that hop the badge would read as page

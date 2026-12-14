@@ -90,7 +90,7 @@ function bodyView({ body, base64Encoded }, mimeType, maxChars) {
  * read's promise for loadingFinished, so tests can await it); `find(entry)`
  * returns the stored body for a webRequest entry, or null.
  */
-export function createBodyCapture({ getBody, maxBodies = MAX_BODIES, maxChars = MAX_BODY_CHARS }) {
+export function createBodyCapture({ getBody, maxBodies = MAX_BODIES, maxChars = MAX_BODY_CHARS, suspended = null, excludedAt = null, loaded = null }) {
   const inflight = new Map(); // CDP requestId -> { method, url, start, status, mimeType }
   const bodies = [];
 
@@ -101,6 +101,12 @@ export function createBodyCapture({ getBody, maxBodies = MAX_BODIES, maxChars = 
 
   return {
     onEvent(method, p) {
+      // Suspended (user control), or exclusions not yet restored after a
+      // worker recycle: observe nothing, and forget requests that were in
+      // flight when the freeze landed — their responses belong to the
+      // human window even if they finish after Done. Bodies already kept
+      // from before the window stay; capture resumes after Done/load.
+      if (suspended?.() || (loaded && !loaded())) { inflight.clear(); return undefined; }
       if (method === 'Network.requestWillBeSent') {
         const prev = inflight.get(p.requestId);
         if (!prev && !BODY_TYPES.has(p.type)) return undefined;
@@ -116,12 +122,17 @@ export function createBodyCapture({ getBody, maxBodies = MAX_BODIES, maxChars = 
         const r = inflight.get(p.requestId);
         if (!r) return undefined;
         inflight.delete(p.requestId);
+        // Started inside a user-control window (seen before a recycled
+        // worker restored the record, finished after Done): never fetch it.
+        if (excludedAt?.(r.start)) return undefined;
         // Never pull a video or a zip into the service worker just to report its size.
         if (r.mimeType && !TEXT_MIME.test(r.mimeType)) return keep({ ...r, binary: true, transferSize: p.encodedDataLength });
         if (p.encodedDataLength > MAX_READ_BYTES) return keep({ ...r, tooLarge: true, transferSize: p.encodedDataLength });
         return getBody(p.requestId).then(
-          (res) => keep({ ...r, ...bodyView(res, r.mimeType, maxChars) }),
-          (err) => keep({ ...r, error: String(err?.message || err).slice(0, 200) }),
+          // The freeze may land while the body is being read: a body that
+          // arrives during user control is dropped, never stored.
+          (res) => { if (!suspended?.() && (!loaded || loaded()) && !excludedAt?.(r.start)) keep({ ...r, ...bodyView(res, r.mimeType, maxChars) }); },
+          (err) => { if (!suspended?.() && (!loaded || loaded()) && !excludedAt?.(r.start)) keep({ ...r, error: String(err?.message || err).slice(0, 200) }); },
         );
       }
       return undefined;

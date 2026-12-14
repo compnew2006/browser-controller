@@ -17,11 +17,32 @@
  *   listening, so a daemon restart neither loses them nor wedges their
  *   tasks; a reconnecting extension is re-asked them when it becomes
  *   ready (the bridge's provider hook), so the popup card returns.
+ * - the extension's `userControl` started/finished frames are recorded by
+ *   one composed handler (`composeUserControlHandler`): the mirror dedupes
+ *   them, task pause/resume (`tasks/user-control.ts`) records the
+ *   transition, and the daemon forwards an IPC event to the owning
+ *   session — one composition, never a second ack path.
+ * - on the first extension-ready (helloAck proves the extension adopted
+ *   this daemon instance and cleared/suppressed the old one's takeovers),
+ *   stranded pre-restart user-control pauses are swept to `finished` for
+ *   a safe manual resume (`tasks/user-control-sweep.ts`); never
+ *   auto-resumed as the dead session.
  */
 import { ExtensionBridge } from './bridge.js';
 import { DEFAULT_WS_HOST, DEFAULT_WS_PORT } from './daemon-config.js';
 import { pendingQuestions, restorePendingQuestions } from './tasks/questions.js';
-import { createTaskAnswerContinuation } from './tasks/wiring.js';
+import { createStrandedUserControlSweep } from './tasks/user-control-sweep.js';
+import { createTaskAnswerContinuation, createUserControlTaskResume } from './tasks/wiring.js';
+import {
+  handleUserControlEvent,
+  type HandleUserControlOptions,
+  type UserControlBridge,
+} from './tasks/user-control.js';
+import {
+  createUserControlMirror,
+  type UserControlEvent,
+  type UserControlHandler,
+} from './bridge-user-control.js';
 import { createLogger } from './core/logger.js';
 
 const log = createLogger('DaemonBridge');
@@ -33,6 +54,37 @@ export interface DaemonBridgeOptions {
   reconnectWaitMs: number;
   /** The daemon's live session ids, sent to each extension connection when it becomes ready. */
   sessionRoster: () => string[];
+  /** Forward one recorded transition to its owning live session (best-effort IPC event). */
+  onUserControl: (event: UserControlEvent) => void;
+}
+
+/**
+ * The single composition point for user-control events: mirror (dedupe +
+ * record) around the downstream work — task pause/resume beside the IPC
+ * forward, so every transition is recorded once and acked once. The task
+ * handler runs first: if the forward then throws, the resend retries it
+ * against an idempotent task transition; if the task handler throws, the
+ * frame stays unacked and neither side records a half-transition.
+ */
+export function composeUserControlHandler(
+  forward: (event: UserControlEvent) => void,
+  bridge?: UserControlBridge,
+  taskOptions?: HandleUserControlOptions,
+): UserControlHandler {
+  const mirror = createUserControlMirror(async (event) => {
+    log.info(
+      `user control ${event.phase} on tab ${event.tabId} (takeover ${event.takeoverId}, session ${event.sessionId}` +
+      `${event.taskId ? `, task ${event.taskId}` : ''})`,
+    );
+    await handleUserControlEvent(event, bridge, {
+      ...taskOptions,
+      resume:
+        taskOptions?.resume ??
+        (bridge ? createUserControlTaskResume(bridge, taskOptions?.tasksDir) : undefined),
+    });
+    forward(event);
+  });
+  return mirror.handle;
 }
 
 /** Build the daemon's bridge, wire the task-answer receiver, and restore the pending questions. */
@@ -47,7 +99,11 @@ export async function createDaemonBridge(options: DaemonBridgeOptions): Promise<
   });
   bridge.setSessionRoster(options.sessionRoster);
   bridge.setTaskAnswerHandler(createTaskAnswerContinuation(bridge));
+  bridge.setUserControlHandler(composeUserControlHandler(options.onUserControl, bridge));
   bridge.setPendingTaskQuestionsProvider(() => pendingQuestions());
+  bridge.setExtensionReadyHandler(
+    createStrandedUserControlSweep({ liveSessionIds: options.sessionRoster }),
+  );
   try {
     await restorePendingQuestions();
   } catch (error) {

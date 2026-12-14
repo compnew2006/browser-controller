@@ -7,6 +7,7 @@ import { ipcAnswers } from './ipc-probe.js';
 import { pidAlive, reclaimLock, type LockIdentity, type ReclaimHooks } from './lock-file.js';
 import { ERROR_CODES, formatError } from './core/error-codes.js';
 import type { ToolActivityFrame } from './protocol/frames.js';
+import type { UserControlIpcEvent } from './bridge-user-control.js';
 
 /**
  * App version, single-sourced from package.json (extension/manifest.json and
@@ -333,6 +334,7 @@ export type IpcDaemonMessage =
   | { kind: 'result'; id: string; cid?: string; success: boolean; result?: unknown; error?: string }
   | MemoryAdminResult
   | { kind: 'status'; connectionState: string; connectedSince: number | null }
+  | UserControlIpcEvent // user took/returned control of a tab; owning session only, best-effort
   | { kind: 'ping' }; // heartbeat probe — client must reply with { kind: 'pong' }
 
 const MEMORY_ADMIN_ORIGIN = /^https?:\/\/[^/?#\s]+$/;
