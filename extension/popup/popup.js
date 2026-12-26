@@ -5,13 +5,14 @@
 // / unlockAll / returnUserControl + daemon /pair /status /kill).
 import { escapeHtml, agentLabelFor, controlBadgeParts, openTabsSignature, renderOpenTabRows } from './open-tabs-view.js';
 import { bindVaultOpenButton } from './popup-vault.js';
+import { bindTabsShell } from './tabs-shell.js';
 import { bindProfileLabel, updateProfileLabel } from './profile-label.js';
 import { bindBooleanSetting, bindDebouncedInput } from './settings-input.js';
 import { AGENT_MOUSE_MOVEMENT_LOCK_KEY } from '../lib/overlay.js';
 import { authenticatedDaemonFetch, daemonFailureKind } from '../lib/daemon-auth.js';
 import { bindActionActivity } from './activity-view.js';
 import { bindTaskQuestions } from './question-view.js'; // Design §5: the question card, outside the shielded tab
-import { renderEvidenceRows, renderTaskRows, taskPanelsSignature, tasksFromQuestions, tasksFromUserControls } from './task-panels-view.js'; // Task 9: Tasks/Evidence panels
+import { renderEvidenceRows, renderTaskRows, taskPanelsSignature, tasksFromUserControls } from './task-panels-view.js'; // Task 9: Tasks/Evidence panels (FR-018: taskStatus list + report; held tasks keep return-control)
 
 const dot = document.getElementById('dot');
 const statusEl = document.getElementById('status');
@@ -60,10 +61,15 @@ versionEl.textContent = `v${manifest.version}`;
 let lastAgents = [];      // [{sessionId, name, connectedAt}]
 let lastTabs = [];        // [{id, url, title, active, lockedBy, controlledBy, otherWindow?}]
 let lastUserControls = []; // [{tabId, sessionId, agentName, taskId, phase, takeoverId}] live takeovers
-// Task panels (Design §7): the panel sees tasks while they wait on a
-// question or while the user holds their tab; confirmed answers are recorded here, in
-// this panel session only, for the Evidence panel — see task-panels-view.js.
+// Task panels (Design §7 / FR-018): the panel renders the daemon's latest
+// task list (state.taskStatus) with state AND steps, and the Evidence panel
+// shows the selected task's persisted report. Confirmed answers are recorded
+// here, in this panel session only, as the Evidence panel's secondary view —
+// see task-panels-view.js. The selected task defaults to the most recent
+// task with a report (the view decides); tapping a task row selects it.
 let lastTaskQuestions = [];
+let lastTaskStatus = [];
+let selectedEvidenceTaskId = null;
 // Question id -> task id, captured when a poll arrives (see updateUI):
 // by answer time the next poll may already have refreshed
 // lastTaskQuestions, so the id must be captured, not looked up then.
@@ -71,50 +77,7 @@ const questionTaskById = new Map();
 const confirmedAnswers = [];
 let lastTaskPanelsSig = '';
 
-// ── Tabs shell ─────────────────────────────────────────────────────────────
-const tabBar = document.querySelector('.tabbar');
-const tabButtons = Array.from(tabBar.querySelectorAll('button[data-tab]'));
-const widePanel = window.matchMedia('(min-width: 560px)');
-const panels = {};
-for (const p of document.querySelectorAll('[data-panel]')) panels[p.dataset.panel] = p;
-
-function updateTabOrientation() {
-  tabBar.setAttribute('aria-orientation', widePanel.matches ? 'vertical' : 'horizontal');
-}
-updateTabOrientation();
-widePanel.addEventListener('change', updateTabOrientation);
-
-function switchTab(name, persist = true) {
-  for (const b of tabButtons) {
-    const on = b.dataset.tab === name;
-    b.setAttribute('aria-selected', on ? 'true' : 'false');
-    b.tabIndex = on ? 0 : -1;
-  }
-  for (const [k, p] of Object.entries(panels)) p.hidden = k !== name;
-  if (persist) chrome.storage.local.set({ popupTab: name });
-  if (name === 'activity') actionActivity.refresh();
-}
-tabButtons.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
-tabBar.addEventListener('keydown', (e) => {
-  const idx = tabButtons.indexOf(document.activeElement);
-  if (idx === -1) return;
-  const forward = widePanel.matches ? 'ArrowDown' : 'ArrowRight';
-  const backward = widePanel.matches ? 'ArrowUp' : 'ArrowLeft';
-  let nextIndex;
-  if (e.key === 'Home') nextIndex = 0;
-  else if (e.key === 'End') nextIndex = tabButtons.length - 1;
-  else if (e.key === forward) nextIndex = (idx + 1) % tabButtons.length;
-  else if (e.key === backward) nextIndex = (idx + tabButtons.length - 1) % tabButtons.length;
-  else return;
-  e.preventDefault();
-  const next = tabButtons[nextIndex];
-  next.focus();
-  switchTab(next.dataset.tab);
-});
-// Restore the last-used tab (daily use: reopen where you left off).
-chrome.storage.local.get('popupTab', (s) => {
-  if (s.popupTab && panels[s.popupTab]) switchTab(s.popupTab, false);
-});
+bindTabsShell((name) => { if (name === 'activity') actionActivity.refresh(); });
 
 /** First-run hint: the Settings tab glows amber until enrollment is set. */
 function setNeedsSetup() {
@@ -329,23 +292,26 @@ function patchControlBadges(tabs) {
 }
 
 // ── Tasks / Evidence panels ──────────────────────────────────────────────
-// Rendered from the status payload's pending questions + live takeovers, plus the answers
-// confirmed in this panel session; signature-guarded like the tabs list so
-// the 2s poll does not rebuild the DOM when nothing changed.
-function renderTaskPanels(questions, userControls = []) {
-  const list = Array.isArray(questions) ? questions : [];
-  const waitingIds = new Set([
-    ...tasksFromQuestions(list).map((t) => t.taskId),
+// Rendered from the status payload's task list plus the pending questions,
+// the live takeovers (held tasks keep their return-control row), and the
+// answers confirmed in this panel session; signature-guarded like the tabs
+// list so the 2s poll does not rebuild the DOM when nothing changed. The
+// selection is part of the signature, so tapping a task row re-renders the
+// Evidence panel for that task.
+function renderTaskPanels(tasks, questions, userControls = []) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const counted = new Set([
+    ...list.map((task) => task.id),
     ...tasksFromUserControls(userControls).map((t) => t.taskId),
   ]);
-  tasksCountEl.textContent = waitingIds.size ? String(waitingIds.size) : '';
-  const sig = taskPanelsSignature(list, confirmedAnswers, userControls);
+  tasksCountEl.textContent = counted.size ? String(counted.size) : '';
+  const sig = taskPanelsSignature(questions, confirmedAnswers, list, selectedEvidenceTaskId, userControls);
   if (sig === lastTaskPanelsSig) return;
   lastTaskPanelsSig = sig;
-  const taskRows = renderTaskRows(list, userControls);
-  taskListEl.innerHTML = taskRows || '<div class="empty">Nothing waiting on you</div>';
-  const evidenceRows = renderEvidenceRows(list, confirmedAnswers);
-  evidenceListEl.innerHTML = evidenceRows || '<div class="empty">No questions or answers in this session</div>';
+  const taskRows = renderTaskRows(list, selectedEvidenceTaskId, userControls);
+  taskListEl.innerHTML = taskRows || '<div class="empty">No tasks yet</div>';
+  const evidenceRows = renderEvidenceRows(list, selectedEvidenceTaskId, questions, confirmedAnswers);
+  evidenceListEl.innerHTML = evidenceRows || '<div class="empty">No report yet</div>';
 }
 
 // ── Status rendering ───────────────────────────────────────────────────────
@@ -398,7 +364,11 @@ function updateUI(state) {
       questionTaskById.set(question.id, question.taskId);
     }
   }
-  renderTaskPanels(lastTaskQuestions, lastUserControls);
+  // Tasks / Evidence panels (FR-018): the daemon's latest task list, the
+  // pending questions, the live takeovers, and the answers confirmed in
+  // this panel session.
+  lastTaskStatus = Array.isArray(state.taskStatus) ? state.taskStatus : [];
+  renderTaskPanels(lastTaskStatus, lastTaskQuestions, lastUserControls);
 }
 
 /** Fetch connection + tabs + locks state from the background worker. */
@@ -537,6 +507,14 @@ document.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-action]');
   if (!btn) return;
   const action = btn.dataset.action;
+
+  if (action === 'selectTask') {
+    // Show this task's report in the Evidence panel (FR-018). The
+    // signature guard re-renders because the selection is part of it.
+    selectedEvidenceTaskId = btn.dataset.taskId || null;
+    renderTaskPanels(lastTaskStatus, lastTaskQuestions, lastUserControls);
+    return;
+  }
 
   if (action === 'disconnect') {
     const sid = btn.dataset.sid;

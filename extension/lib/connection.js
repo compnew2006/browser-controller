@@ -28,6 +28,7 @@ import {
 } from './daemon-auth.js';
 import { closeAllApprovalCards, closeStaleApprovalCards, restoreVaultRuntimeState } from './vault-actions.js';
 import { pendingTaskQuestions } from './task-questions.js';
+import { taskStatusList } from './task-status.js';
 import { VaultConnectionChannel } from './vault-connection.js';
 import {
   DEFAULT_WS_PORT,
@@ -498,6 +499,7 @@ export function buildStatusPayload(message, tabs) {
     // Live takeovers: the popup's return-control fallback renders from this.
     userControls: serializeUserControlState().records.map(publicUserControl),
     taskQuestions: pendingTaskQuestions(), // questions a task waits on (Design §5): the popup renders them as cards outside the shielded tab
+    taskStatus: taskStatusList(), // the daemon's latest task list (FR-018): the popup renders Tasks/Evidence from it
     statusMessage: message || null,
   };
 }

@@ -344,7 +344,9 @@ describe('handleUserControlEvent', () => {
     // Through the production composition: it injects the bridge resume.
     const handler = composeUserControlHandler(() => undefined, bridge, { tasksDir: dir });
     await handler(event({ phase: 'finished', finishedAt: 2_000 }));
-    await vi.waitFor(() => expect(order).toEqual(['browser_tabs:undefined:sess-1', 'browser_snapshot:7:sess-1', 'run:task-1', 'taskLockRelease:task-1:sess-1']));
+    // The settled resume also re-pushes the task list (Gap C), so the
+    // popup Tasks/Evidence panels show the outcome without a reconnect.
+    await vi.waitFor(() => expect(order).toEqual(['browser_tabs:undefined:sess-1', 'browser_snapshot:7:sess-1', 'run:task-1', 'taskLockRelease:task-1:sess-1', 'taskStatus:undefined:undefined']));
   });
 });
 

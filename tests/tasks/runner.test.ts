@@ -1,18 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { loadTask, saveTask } from '../../mcp-server/src/tasks/store.js';
 import { saveTaskWithReport } from '../../mcp-server/src/tasks/reporting.js';
-import { askQuestion } from '../../mcp-server/src/tasks/questions.js';
+import { answerQuestion, askQuestion, type QuestionContext } from '../../mcp-server/src/tasks/questions.js';
+import { resumeAfterUserControl } from '../../mcp-server/src/tasks/user-control-resume.js';
 import { listPendingQuestions, loadPendingQuestion } from '../../mcp-server/src/tasks/question-store.js';
 import { runTaskWithReport, configureTaskRunner } from '../../mcp-server/src/tasks/wiring.js';
 import { planTask } from '../../mcp-server/src/tasks/planner.js';
 import { isMutatingTool, runTask } from '../../mcp-server/src/tasks/runner.js';
 import type { Task } from '../../mcp-server/src/tasks/types.js';
 import type { ToolDefinition, ToolHost, ToolResult } from '../../mcp-server/src/tools/types.js';
-import { failureResult, textResult } from '../../mcp-server/src/tools/types.js';
+import { failureResult, outcomeOf, textResult } from '../../mcp-server/src/tools/types.js';
 import { toolMap } from '../../mcp-server/src/tools/registry.js';
 
 let dir: string;
@@ -1037,6 +1039,548 @@ describe('zero-step tasks', () => {
   });
 });
 
+describe('prepare-element-before-click (Gap A)', () => {
+  const repoRoot = path.join(import.meta.dirname, '..', '..');
+  const FIXTURE_PATH = path.join(repoRoot, 'scripts', 'pages', 'prepare-fixture.html');
+
+  const clickSchema = z
+    .object({ tabId: z.number().optional(), target: z.string().optional(), hover: z.boolean().optional() })
+    .strict();
+  const scrollSchema = z.object({ tabId: z.number().optional(), target: z.string().optional() }).strict();
+  const typeSchema = z
+    .object({ tabId: z.number().optional(), target: z.string().optional(), text: z.string().optional() })
+    .strict();
+
+  /** A tool whose answers are consumed in call order (a fixed result, or a thrown error). */
+  function scriptedTool(
+    name: string,
+    calls: string[],
+    seen: Array<Record<string, unknown>>,
+    answers: Array<ToolResult | Error>,
+    inputSchema: z.ZodObject<z.ZodRawShape>,
+  ): ToolDefinition {
+    let next = 0;
+    return {
+      name,
+      summary: `Fake ${name} for prepare tests`,
+      description: `Test-only stand-in for ${name}.`,
+      inputSchema,
+      handler: async (_host, params) => {
+        calls.push(name);
+        seen.push(params);
+        const answer = answers[Math.min(next, answers.length - 1)]!;
+        next += 1;
+        if (answer instanceof Error) throw answer;
+        return answer;
+      },
+    };
+  }
+
+  function prepareTask(steps: Task['steps']): Task {
+    return {
+      id: 'task-1',
+      goal: 'Click the prepared element',
+      constraints: ['allow-mutations'],
+      steps,
+      state: 'planned',
+      evidence: [],
+    };
+  }
+
+  it('clicks a covered button from one step: scroll-into-view, then one retry, no hover', async () => {
+    const calls: string[] = [];
+    const seenClick: Array<Record<string, unknown>> = [];
+    const seenScroll: Array<Record<string, unknown>> = [];
+    const tools = new Map<string, ToolDefinition>([
+      [
+        'browser_click',
+        scriptedTool(
+          'browser_click',
+          calls,
+          seenClick,
+          [
+            failureResult('ELEMENT_COVERED: the click point of button "Covered action" is covered by the fixed header; the click would land there instead.'),
+            textResult('clicked'),
+          ],
+          clickSchema,
+        ),
+      ],
+      ['browser_scroll', scriptedTool('browser_scroll', calls, seenScroll, [textResult('scrolled into view')], scrollSchema)],
+      ['browser_snapshot', snapshotTool(calls, 'covered button clicked')],
+    ]);
+    await saveTask(
+      prepareTask([
+        {
+          tool: 'browser_click',
+          params: { target: 'e7' },
+          verify: [{ kind: 'text-present', value: 'covered button clicked' }],
+        },
+      ]),
+      dir,
+    );
+
+    const done = await runTask('task-1', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      verify: () => ({ ok: true, evidence: 'checked' }),
+    });
+
+    expect(done.state).toBe('done');
+    // Prepare adds no top-level steps: the task still has the one planned step.
+    expect(done.steps).toHaveLength(1);
+    expect(done.steps[0]?.result?.status).toBe('ok');
+    expect(calls).toEqual(['browser_click', 'browser_scroll', 'browser_click', 'browser_snapshot']);
+    expect(seenScroll).toEqual([{ target: 'e7' }]);
+    // The retry is a plain click, not a hover: nothing hovered on this path.
+    expect(seenClick).toEqual([{ target: 'e7' }, { target: 'e7' }]);
+    expect(done.evidence.join('\n')).toMatch(/prepare step 1 \(browser_click\)/);
+    expect(done.evidence.join('\n')).toContain('ELEMENT_COVERED');
+  });
+
+  it('clicks a hover-menu item from one step: scroll fails hidden, hover reveals, scroll, retry', async () => {
+    const calls: string[] = [];
+    const seenClick: Array<Record<string, unknown>> = [];
+    const seenScroll: Array<Record<string, unknown>> = [];
+    const tools = new Map<string, ToolDefinition>([
+      [
+        'browser_click',
+        scriptedTool(
+          'browser_click',
+          calls,
+          seenClick,
+          [
+            failureResult('ELEMENT_HIDDEN: button "Menu item" is not displayed (display:none, visibility:hidden or zero size); nothing was clicked.'),
+            textResult('hovered Menu item'),
+            textResult('clicked'),
+          ],
+          clickSchema,
+        ),
+      ],
+      [
+        'browser_scroll',
+        scriptedTool(
+          'browser_scroll',
+          calls,
+          seenScroll,
+          [
+            failureResult('ELEMENT_HIDDEN: button "Menu item" is not displayed; it cannot be scrolled to'),
+            textResult('scrolled into view'),
+          ],
+          scrollSchema,
+        ),
+      ],
+      ['browser_snapshot', snapshotTool(calls, 'menu item clicked')],
+    ]);
+    await saveTask(
+      prepareTask([
+        {
+          tool: 'browser_click',
+          params: { target: 'e8' },
+          verify: [{ kind: 'text-present', value: 'menu item clicked' }],
+        },
+      ]),
+      dir,
+    );
+
+    const done = await runTask('task-1', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      verify: () => ({ ok: true, evidence: 'checked' }),
+    });
+
+    expect(done.state).toBe('done');
+    expect(done.steps).toHaveLength(1);
+    expect(done.steps[0]?.result?.status).toBe('ok');
+    expect(calls).toEqual([
+      'browser_click',
+      'browser_scroll',
+      'browser_click',
+      'browser_scroll',
+      'browser_click',
+      'browser_snapshot',
+    ]);
+    // Only the middle click is a hover; the first attempt and the retry are plain clicks.
+    expect(seenClick).toEqual([{ target: 'e8' }, { target: 'e8', hover: true }, { target: 'e8' }]);
+    expect(seenScroll).toEqual([{ target: 'e8' }, { target: 'e8' }]);
+    expect(done.evidence.join('\n')).toMatch(/prepare step 1 \(browser_click\)/);
+    expect(done.evidence.join('\n')).toContain('hover');
+    expect(done.evidence.join('\n')).toContain('ELEMENT_HIDDEN');
+  });
+
+  it('a failed scroll means no retry: the click ran once and the step fails with the prepare reason', async () => {
+    const calls: string[] = [];
+    const seenClick: Array<Record<string, unknown>> = [];
+    const tools = new Map<string, ToolDefinition>([
+      [
+        'browser_click',
+        scriptedTool(
+          'browser_click',
+          calls,
+          seenClick,
+          [failureResult('ELEMENT_COVERED: the click point of button "Covered action" is covered by the fixed header; the click would land there instead.')],
+          clickSchema,
+        ),
+      ],
+      [
+        'browser_scroll',
+        scriptedTool('browser_scroll', calls, [], [failureResult('NOT_SCROLLABLE: nothing moved and the element is still out of view')], scrollSchema),
+      ],
+      ['browser_snapshot', snapshotTool(calls, 'page text')],
+    ]);
+    await saveTask(
+      prepareTask([{ tool: 'browser_click', params: { target: 'e7' }, verify: [{ kind: 'no-error-text', value: "isn't working" }] }]),
+      dir,
+    );
+
+    const done = await runTask('task-1', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      verify: () => ({ ok: true, evidence: 'checked' }),
+    });
+
+    expect(done.state).toBe('failed');
+    expect(done.steps[0]?.result?.status).toBe('failed');
+    expect(done.steps[0]?.result?.detail).toContain('ELEMENT_COVERED');
+    expect(done.steps[0]?.result?.detail).toContain('prepare');
+    expect(done.steps[0]?.result?.detail).toContain('NOT_SCROLLABLE');
+    expect(calls).toEqual(['browser_click', 'browser_scroll']);
+    expect(seenClick).toHaveLength(1);
+  });
+
+  it('a failure no prepare can fix runs no prepare at all', async () => {
+    const calls: string[] = [];
+    const tools = new Map<string, ToolDefinition>([
+      [
+        'browser_click',
+        scriptedTool(
+          'browser_click',
+          calls,
+          [],
+          [failureResult('ELEMENT_DISABLED: button "Covered action" is disabled; nothing was clicked.')],
+          clickSchema,
+        ),
+      ],
+      ['browser_snapshot', snapshotTool(calls, 'page text')],
+    ]);
+    await saveTask(
+      prepareTask([{ tool: 'browser_click', params: { target: 'e7' }, verify: [{ kind: 'no-error-text', value: "isn't working" }] }]),
+      dir,
+    );
+
+    const done = await runTask('task-1', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      verify: () => ({ ok: true, evidence: 'checked' }),
+    });
+
+    expect(done.state).toBe('failed');
+    expect(done.steps[0]?.result?.detail).toContain('ELEMENT_DISABLED');
+    expect(calls).toEqual(['browser_click']);
+    expect(done.evidence.join('\n')).not.toContain('prepare');
+  });
+
+  it('a click that succeeds first try runs no prepare at all', async () => {
+    const calls: string[] = [];
+    const seenScroll: Array<Record<string, unknown>> = [];
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_click', scriptedTool('browser_click', calls, [], [textResult('clicked')], clickSchema)],
+      ['browser_scroll', scriptedTool('browser_scroll', calls, seenScroll, [textResult('scrolled into view')], scrollSchema)],
+      ['browser_snapshot', snapshotTool(calls, 'clicked')],
+    ]);
+    await saveTask(
+      prepareTask([{ tool: 'browser_click', params: { target: 'e7' }, verify: [{ kind: 'no-error-text', value: "isn't working" }] }]),
+      dir,
+    );
+
+    const done = await runTask('task-1', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      verify: () => ({ ok: true, evidence: 'checked' }),
+    });
+
+    expect(done.state).toBe('done');
+    expect(calls).toEqual(['browser_click', 'browser_snapshot']);
+    expect(seenScroll).toEqual([]);
+    expect(done.evidence.join('\n')).not.toContain('prepare');
+  });
+
+  it('a retry that fails again stops: one prepare, one retry, no loop', async () => {
+    const calls: string[] = [];
+    const seenClick: Array<Record<string, unknown>> = [];
+    const seenScroll: Array<Record<string, unknown>> = [];
+    const tools = new Map<string, ToolDefinition>([
+      [
+        'browser_click',
+        scriptedTool(
+          'browser_click',
+          calls,
+          seenClick,
+          [
+            failureResult('ELEMENT_COVERED: the click point of button "Covered action" is covered by the fixed header; the click would land there instead.'),
+            failureResult('ELEMENT_COVERED: the click point of button "Covered action" is still covered by the fixed header; the click would land there instead.'),
+          ],
+          clickSchema,
+        ),
+      ],
+      ['browser_scroll', scriptedTool('browser_scroll', calls, seenScroll, [textResult('scrolled into view')], scrollSchema)],
+      ['browser_snapshot', snapshotTool(calls, 'page text')],
+    ]);
+    await saveTask(
+      prepareTask([{ tool: 'browser_click', params: { target: 'e7' }, verify: [{ kind: 'no-error-text', value: "isn't working" }] }]),
+      dir,
+    );
+
+    const done = await runTask('task-1', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      verify: () => ({ ok: true, evidence: 'checked' }),
+    });
+
+    expect(done.state).toBe('failed');
+    expect(done.steps[0]?.result?.status).toBe('failed');
+    expect(done.steps[0]?.result?.detail).toContain('prepare');
+    expect(calls).toEqual(['browser_click', 'browser_scroll', 'browser_click']);
+    expect(seenClick).toHaveLength(2);
+    expect(seenScroll).toHaveLength(1);
+  });
+
+  it('a covered field is typed from one step: scroll-into-view, then one retry', async () => {
+    const calls: string[] = [];
+    const seenScroll: Array<Record<string, unknown>> = [];
+    const tools = new Map<string, ToolDefinition>([
+      [
+        'browser_type',
+        scriptedTool(
+          'browser_type',
+          calls,
+          [],
+          [
+            failureResult('ELEMENT_COVERED: the click point of textbox "Name" is covered by the fixed header; nothing was typed.'),
+            textResult('typed'),
+          ],
+          typeSchema,
+        ),
+      ],
+      ['browser_scroll', scriptedTool('browser_scroll', calls, seenScroll, [textResult('scrolled into view')], scrollSchema)],
+      ['browser_snapshot', snapshotTool(calls, 'typed')],
+    ]);
+    await saveTask(
+      prepareTask([
+        {
+          tool: 'browser_type',
+          params: { target: 'e9', text: 'hello' },
+          verify: [{ kind: 'no-error-text', value: "isn't working" }],
+        },
+      ]),
+      dir,
+    );
+
+    const done = await runTask('task-1', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      verify: () => ({ ok: true, evidence: 'checked' }),
+    });
+
+    expect(done.state).toBe('done');
+    expect(done.steps).toHaveLength(1);
+    expect(calls).toEqual(['browser_type', 'browser_scroll', 'browser_type', 'browser_snapshot']);
+    expect(seenScroll).toEqual([{ target: 'e9' }]);
+    expect(done.evidence.join('\n')).toMatch(/prepare step 1 \(browser_type\)/);
+  });
+
+  it('a hover step that fails covered is prepared like any click: scroll, then retry the hover', async () => {
+    const calls: string[] = [];
+    const seenClick: Array<Record<string, unknown>> = [];
+    const tools = new Map<string, ToolDefinition>([
+      [
+        'browser_click',
+        scriptedTool(
+          'browser_click',
+          calls,
+          seenClick,
+          [
+            failureResult('ELEMENT_COVERED: the hover point of button "Menu" is covered by the fixed header; nothing was hovered.'),
+            textResult('hovered Menu'),
+          ],
+          clickSchema,
+        ),
+      ],
+      ['browser_scroll', scriptedTool('browser_scroll', calls, [], [textResult('scrolled into view')], scrollSchema)],
+      ['browser_snapshot', snapshotTool(calls, 'hovered')],
+    ]);
+    await saveTask(
+      prepareTask([
+        {
+          tool: 'browser_click',
+          params: { target: 'e8', hover: true },
+          verify: [{ kind: 'no-error-text', value: "isn't working" }],
+        },
+      ]),
+      dir,
+    );
+
+    const done = await runTask('task-1', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      verify: () => ({ ok: true, evidence: 'checked' }),
+    });
+
+    expect(done.state).toBe('done');
+    expect(done.steps).toHaveLength(1);
+    expect(calls).toEqual(['browser_click', 'browser_scroll', 'browser_click', 'browser_snapshot']);
+    expect(seenClick).toEqual([
+      { target: 'e8', hover: true },
+      { target: 'e8', hover: true },
+    ]);
+    expect(done.evidence.join('\n')).toMatch(/prepare step 1 \(browser_click\)/);
+  });
+
+  it('a point target cannot be prepared: the scroll refuses it and the click is not retried', async () => {
+    const calls: string[] = [];
+    const seenClick: Array<Record<string, unknown>> = [];
+    const tools = new Map<string, ToolDefinition>([
+      [
+        'browser_click',
+        scriptedTool(
+          'browser_click',
+          calls,
+          seenClick,
+          [failureResult('CLICK_MISSED: the click at 120,300 landed on the fixed header, not on the target: the target moved after it was measured. Take a new snapshot before acting again.')],
+          clickSchema,
+        ),
+      ],
+      [
+        'browser_scroll',
+        scriptedTool('browser_scroll', calls, [], [failureResult('INVALID_ARGUMENT: a point target needs dx or dy to scroll')], scrollSchema),
+      ],
+      ['browser_snapshot', snapshotTool(calls, 'page text')],
+    ]);
+    await saveTask(
+      prepareTask([{ tool: 'browser_click', params: { target: '120,300' }, verify: [{ kind: 'no-error-text', value: "isn't working" }] }]),
+      dir,
+    );
+
+    const done = await runTask('task-1', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      verify: () => ({ ok: true, evidence: 'checked' }),
+    });
+
+    expect(done.state).toBe('failed');
+    expect(done.steps[0]?.result?.detail).toContain('CLICK_MISSED');
+    expect(done.steps[0]?.result?.detail).toContain('prepare');
+    expect(calls).toEqual(['browser_click', 'browser_scroll']);
+    expect(seenClick).toHaveLength(1);
+  });
+
+  it('the prepare fixture serves both views the fakes mirror, and the menu case runs on it', async () => {
+    const server = http.createServer((req, res) => {
+      const url = req.url ?? '';
+      if (url === '/prepare-fixture/covered' || url === '/prepare-fixture/menu') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(fs.readFileSync(FIXTURE_PATH, 'utf8'));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('fixture server did not bind');
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    try {
+      const covered = await (await fetch(`${baseUrl}/prepare-fixture/covered`)).text();
+      expect(covered).toContain('Prepare fixture — Covered button');
+      expect(covered).toContain('id="covered-action"');
+      expect(covered).toContain('covered button clicked');
+      const menu = await (await fetch(`${baseUrl}/prepare-fixture/menu`)).text();
+      expect(menu).toContain('Prepare fixture — Hover menu');
+      expect(menu).toContain('id="menu-item"');
+      // The menu item keeps its box while hidden (visibility, not display):
+      // that is what a hover can land on to reveal it.
+      expect(menu).toContain('visibility:hidden');
+      expect(menu).toContain('menu item clicked');
+
+      // The menu case, driven by fakes whose snapshot text mirrors the
+      // fixture's menu view line for line — the same seam the audit e2e
+      // test uses (tests/tasks/e2e-audit-task.test.ts).
+      const calls: string[] = [];
+      const tools = new Map<string, ToolDefinition>([
+        [
+          'browser_click',
+          scriptedTool(
+            'browser_click',
+            calls,
+            [],
+            [
+              failureResult('ELEMENT_HIDDEN: button "Menu item" is not displayed (display:none, visibility:hidden or zero size); nothing was clicked.'),
+              textResult('hovered Menu item'),
+              textResult('clicked'),
+            ],
+            clickSchema,
+          ),
+        ],
+        [
+          'browser_scroll',
+          scriptedTool(
+            'browser_scroll',
+            calls,
+            [],
+            [
+              failureResult('ELEMENT_HIDDEN: button "Menu item" is not displayed; it cannot be scrolled to'),
+              textResult('scrolled into view'),
+            ],
+            scrollSchema,
+          ),
+        ],
+        [
+          'browser_snapshot',
+          snapshotTool(
+            calls,
+            'heading "Prepare fixture — Hover menu"\n- button "Menu" [ref=e8]\n- button "Menu item" [ref=e9]\n- text "menu item clicked"',
+          ),
+        ],
+      ]);
+      await saveTask(
+        prepareTask([
+          {
+            tool: 'browser_click',
+            params: { target: 'e9' },
+            verify: [{ kind: 'text-present', value: 'menu item clicked' }],
+          },
+        ]),
+        dir,
+      );
+      const done = await runTask('task-1', {
+        tasksDir: dir,
+        tools,
+        host: dummyHost,
+        verify: () => ({ ok: true, evidence: 'checked' }),
+      });
+      expect(done.state).toBe('done');
+      expect(calls).toEqual([
+        'browser_click',
+        'browser_scroll',
+        'browser_click',
+        'browser_scroll',
+        'browser_click',
+        'browser_snapshot',
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
 describe('runner user-control pause (Task 5)', () => {
   it('pauses instead of failing when a step is refused before dispatch', async () => {
     const { outcomeOf } = await import('../../mcp-server/src/tools/types.js');
@@ -1070,5 +1614,493 @@ describe('runner user-control pause (Task 5)', () => {
     expect(paused.state).toBe('paused-user-control');
     expect(paused.steps[0]?.result).toBeUndefined();
     expect((await loadTask('task-uc', dir))?.userControl?.takeoverId).toBe('take-1');
+  });
+
+  // Gap B gate reads (login-gates.ts) meet the same freeze as step reads:
+  // a USER_IN_CONTROL refusal there must pause for Done, never fail the
+  // task terminally or ask a question while the user holds the tab.
+  const ucLine =
+    'USER_IN_CONTROL: The user is controlling tab 7. Wait with browser_wait {tabId:7, until:"user-done"}; then take a fresh snapshot before acting.';
+  const ucOutcome = () =>
+    outcomeOf({
+      success: false,
+      error: ucLine,
+      code: 'USER_IN_CONTROL',
+      userControl: {
+        code: 'USER_IN_CONTROL', tabId: 7, takeoverId: 'take-1', epoch: 1,
+        sessionId: 'sess-1', taskId: 'task-uc-gate', phase: 'user',
+        dispatchState: 'not-started', started: false,
+      },
+    });
+  const gateVaultSchema = z
+    .object({
+      action: z.enum(['fill', 'save_login', 'list']),
+      tabId: z.number().optional(),
+      handle: z.string().optional(),
+    })
+    .strict();
+  const gateTypeSchema = z.object({ tabId: z.number().optional(), key: z.string().optional() }).strict();
+  const filledRightText =
+    '- textbox "Email" [ref=e1] value="owner@example.com"\n' +
+    '- textbox "Password" [ref=e2] value="••••"\n' +
+    '- button "Sign in" [ref=e3]';
+  const filledSnapshot = () =>
+    outcomeOf({ success: true, text: filledRightText, url: 'https://example.com/login', tabId: 7 });
+
+  function gateTask(id: string, steps: Task['steps']): Task {
+    return {
+      id,
+      goal: 'Log in as the owner',
+      constraints: ['allow-mutations'],
+      steps,
+      state: 'planned',
+      evidence: [],
+      sessionId: 'sess-1',
+    };
+  }
+  const fillStep = (result?: Task['steps'][number]['result']): Task['steps'][number] => ({
+    tool: 'browser_vault',
+    params: { action: 'fill', handle: 'cred_handle', tabId: 7, expectedAccount: 'owner@example.com' },
+    verify: [{ kind: 'text-present', value: 'Sign in' }],
+    ...(result ? { result } : {}),
+  });
+  const submitStep: Task['steps'][number] = {
+    tool: 'browser_type',
+    params: { key: 'Enter', tabId: 7 },
+    verify: [{ kind: 'no-error-text', value: "isn't working" }],
+  };
+
+  it('pauses instead of failing when the submit-gate snapshot is refused USER_IN_CONTROL', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_type', fakeTool('browser_type', calls, textResult('submitted'), false, gateTypeSchema)],
+      ['browser_snapshot', fakeTool('browser_snapshot', calls, ucOutcome(), true, tabSchema)],
+    ]);
+    // Fill already verified ok; the submit is next and has not run. No
+    // stored pause exists yet — the gate refusal is the first sign.
+    const task = gateTask('task-uc-gate', [fillStep({ status: 'ok', detail: 'filled' }), submitStep]);
+    task.constraints.push('login-verified:step:0');
+    await saveTask(task, dir);
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      questions: {
+        ask: async (input) => {
+          asked.push(input.text);
+          throw new Error('no question while the user holds the tab');
+        },
+      },
+    });
+
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('ok');
+    expect(paused.steps[1]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_type');
+    expect(asked).toEqual([]);
+    const stored = await loadTask('task-uc-gate', dir);
+    expect(stored?.state).toBe('paused-user-control');
+    expect(stored?.userControl?.tabId).toBe(7);
+    expect(stored?.userControl?.phase).toBe('user');
+  });
+
+  it('a fast Done before the submit-gate refusal settles re-reads, re-runs the gate, and submits once', async () => {
+    const calls: string[] = [];
+    let snapshotCalls = 0;
+    const snapshot: ToolDefinition = {
+      name: 'browser_snapshot',
+      summary: 'Scripted snapshot for the gate fast-Done test',
+      description: 'Refuses USER_IN_CONTROL once, then reads the filled form.',
+      inputSchema: tabSchema,
+      idempotent: true,
+      handler: async () => {
+        snapshotCalls += 1;
+        return snapshotCalls === 1 ? ucOutcome() : filledSnapshot();
+      },
+    };
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_type', fakeTool('browser_type', calls, textResult('submitted'), false, gateTypeSchema)],
+      ['browser_snapshot', snapshot],
+    ]);
+    const task = gateTask('task-uc-gate', [fillStep({ status: 'ok', detail: 'filled' }), submitStep]);
+    task.constraints.push('login-verified:step:0');
+    // Done already recorded before the gate refusal settles.
+    task.userControl = {
+      takeoverId: 'take-1',
+      tabId: 7,
+      sessionId: 'sess-1',
+      phase: 'finished',
+      startedAt: Date.now() - 1000,
+      finishedAt: Date.now(),
+    };
+    await saveTask(task, dir);
+
+    const done = await runTask('task-uc-gate', { tasksDir: dir, tools, host: dummyHost });
+
+    expect(done.state).toBe('done');
+    expect(calls.filter((call) => call === 'browser_type')).toHaveLength(1);
+    // Gate refusal, settle re-read, gate re-read, verification read: the
+    // submit was checked against a fresh snapshot, not waved through.
+    expect(snapshotCalls).toBe(4);
+  });
+
+  it('pauses instead of failing when the reconciled-fill check snapshot is refused USER_IN_CONTROL', async () => {
+    const calls: string[] = [];
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_type', fakeTool('browser_type', calls, textResult('submitted'), false, gateTypeSchema)],
+      ['browser_snapshot', fakeTool('browser_snapshot', calls, ucOutcome(), true, tabSchema)],
+    ]);
+    await saveTask(
+      gateTask('task-uc-gate', [
+        fillStep({ status: 'unknown', tabId: 7, detail: 'interrupted in flight by user control on tab 7' }),
+        submitStep,
+      ]),
+      dir,
+    );
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      // Reconciliation confirms the fill from this read; the username
+      // check that follows it is the read the takeover refuses.
+      recovery: { readPage: async () => ({ url: 'https://example.com/login', text: filledRightText }) },
+    });
+
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('ok');
+    expect(paused.steps[1]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_type');
+    expect((await loadTask('task-uc-gate', dir))?.userControl?.tabId).toBe(7);
+  });
+
+  // The reconciled-fill pause must not lose the username check: the fill
+  // step is already `ok` when the gate snapshot is refused, so a resume
+  // that merely skips ok steps would finish (last-step fill) or save the
+  // login (fill -> save_login) with the filled account never checked.
+  // The pending check is recorded on the task, and the resume re-runs it
+  // before anything proceeds or completes.
+  const filledWrongText =
+    '- textbox "Email" [ref=e1] value="wrong@example.com"\n' +
+    '- textbox "Password" [ref=e2] value="••••"\n' +
+    '- button "Sign in" [ref=e3]';
+  const saveLoginStep: Task['steps'][number] = {
+    tool: 'browser_vault',
+    params: { action: 'save_login', tabId: 7 },
+    verify: [{ kind: 'text-present', value: 'Sign in' }],
+  };
+
+  /** Tools whose snapshot refuses USER_IN_CONTROL until `mode` flips to a filled form. */
+  function pendingCheckTools(calls: string[], page: { mode: 'uc' | 'right' | 'wrong' }) {
+    const vault: ToolDefinition = {
+      name: 'browser_vault',
+      summary: 'Fake browser_vault for pending-check tests',
+      description: 'Records the vault action it was called with.',
+      inputSchema: gateVaultSchema,
+      handler: async (_host, params) => {
+        calls.push(`browser_vault:${String(params.action)}`);
+        return textResult('vault ok');
+      },
+    };
+    const snapshot: ToolDefinition = {
+      name: 'browser_snapshot',
+      summary: 'Scripted snapshot for pending-check tests',
+      description: 'Refuses USER_IN_CONTROL, then reads the filled form the mode names.',
+      inputSchema: tabSchema,
+      idempotent: true,
+      handler: async () => {
+        calls.push('browser_snapshot');
+        if (page.mode === 'uc') return ucOutcome();
+        return outcomeOf({
+          success: true,
+          text: page.mode === 'right' ? filledRightText : filledWrongText,
+          url: 'https://example.com/login',
+          tabId: 7,
+        });
+      },
+    };
+    return new Map<string, ToolDefinition>([
+      ['browser_vault', vault],
+      ['browser_snapshot', snapshot],
+    ]);
+  }
+
+  /** The real question protocol, recording the asked texts. */
+  function pendingCheckQuestions(asked: string[]) {
+    return {
+      ask: async (input: {
+        taskId: string;
+        text: string;
+        options?: string[];
+        kind: 'confirm' | 'choice' | 'text';
+        context?: QuestionContext;
+      }) =>
+        askQuestion(input.taskId, input.text, input.options, {
+          tasksDir: dir,
+          kind: input.kind,
+          context: input.context,
+          send: async () => {
+            asked.push(input.text);
+          },
+        }),
+    };
+  }
+
+  /**
+   * Run a task whose unknown fill reconciles ok, then whose username-check
+   * snapshot is refused USER_IN_CONTROL: the pause under test. Returns the
+   * paused task; the caller flips `page.mode`, marks Done, and resumes.
+   */
+  async function pauseOnReconciledFillCheck(
+    steps: Task['steps'],
+    tools: Map<string, ToolDefinition>,
+    asked: string[],
+  ): Promise<Task> {
+    await saveTask(gateTask('task-uc-gate', steps), dir);
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      questions: pendingCheckQuestions(asked),
+      recovery: { readPage: async () => ({ url: 'https://example.com/login', text: filledRightText }) },
+    });
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('ok');
+    expect(asked).toEqual([]);
+    return paused;
+  }
+
+  /** Press Done on the stored pause and resume through the single resume entry. */
+  async function resumeAfterDone(
+    tools: Map<string, ToolDefinition>,
+    asked: string[],
+    pageText: string,
+  ): Promise<Task> {
+    const stored = await loadTask('task-uc-gate', dir);
+    if (!stored?.userControl) throw new Error('expected a stored user-control pause');
+    stored.userControl = {
+      ...stored.userControl,
+      phase: 'finished',
+      finishedAt: Math.max(Date.now(), stored.userControl.startedAt),
+    };
+    await saveTask(stored, dir);
+    return resumeAfterUserControl('task-uc-gate', {
+      tasksDir: dir,
+      readPage: async () => ({ url: 'https://example.com/login', text: pageText }),
+      continueWith: (task, claim) =>
+        runTask(task.id, {
+          tasksDir: dir,
+          tools,
+          host: dummyHost,
+          questions: pendingCheckQuestions(asked),
+          vault: { listAccounts: async () => [] },
+          resumeClaim: claim,
+        }),
+    });
+  }
+
+  it('re-runs the pending username check after Done when the reconciled fill is the last step', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const page = { mode: 'uc' as 'uc' | 'right' | 'wrong' };
+    const tools = pendingCheckTools(calls, page);
+    const paused = await pauseOnReconciledFillCheck(
+      [fillStep({ status: 'unknown', tabId: 7, detail: 'interrupted in flight by user control on tab 7' })],
+      tools,
+      asked,
+    );
+    const pausedConstraints = [...paused.constraints];
+
+    // While the user held the tab the filled account changed: the resume
+    // must check it and stop, never finish `done` unverified.
+    page.mode = 'wrong';
+    const resumed = await resumeAfterDone(tools, asked, filledWrongText);
+
+    expect(resumed.state).toBe('paused-question');
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('wrong@example.com');
+    expect(asked[0]).toContain('owner@example.com');
+    // The pending check was durable on the paused record itself, so it
+    // survives the pause and a daemon restart alike.
+    expect(pausedConstraints).toContain('login-check-pending:step:0');
+    expect((await loadTask('task-uc-gate', dir))?.constraints).toContain('login-check-pending:step:0');
+
+    // A `proceed` answer approves that account, clears the pending check,
+    // and only then may the task complete — without re-asking.
+    const pending = await listPendingQuestions(dir);
+    expect(pending).toHaveLength(1);
+    const done = await answerQuestion(pending[0]!.id, 'proceed', {
+      tasksDir: dir,
+      continueWith: (task) =>
+        runTask(task.id, { tasksDir: dir, tools, host: dummyHost, questions: pendingCheckQuestions(asked) }),
+    });
+    expect(done.state).toBe('done');
+    expect(asked).toHaveLength(1);
+    expect(done.constraints).toContain('login-approved:step:0');
+    expect(done.constraints).not.toContain('login-check-pending:step:0');
+  });
+
+  it('re-runs the pending username check after Done before a save_login following the reconciled fill', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const page = { mode: 'uc' as 'uc' | 'right' | 'wrong' };
+    const tools = pendingCheckTools(calls, page);
+    const paused = await pauseOnReconciledFillCheck(
+      [
+        fillStep({ status: 'unknown', tabId: 7, detail: 'interrupted in flight by user control on tab 7' }),
+        saveLoginStep,
+      ],
+      tools,
+      asked,
+    );
+    const pausedConstraints = [...paused.constraints];
+    expect(calls).not.toContain('browser_vault:save_login');
+
+    page.mode = 'wrong';
+    const resumed = await resumeAfterDone(tools, asked, filledWrongText);
+
+    // The check stops the task before save_login: the wrong account's
+    // login is never saved unchecked.
+    expect(resumed.state).toBe('paused-question');
+    expect(resumed.steps[1]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_vault:save_login');
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('wrong@example.com');
+    expect(pausedConstraints).toContain('login-check-pending:step:0');
+  });
+
+  it('completes after Done when the pending check passes, then saves the login once', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const page = { mode: 'uc' as 'uc' | 'right' | 'wrong' };
+    const tools = pendingCheckTools(calls, page);
+    const paused = await pauseOnReconciledFillCheck(
+      [
+        fillStep({ status: 'unknown', tabId: 7, detail: 'interrupted in flight by user control on tab 7' }),
+        saveLoginStep,
+      ],
+      tools,
+      asked,
+    );
+    const pausedConstraints = [...paused.constraints];
+
+    page.mode = 'right';
+    const done = await resumeAfterDone(tools, asked, filledRightText);
+
+    expect(done.state).toBe('done');
+    expect(asked).toEqual([]);
+    expect(calls.filter((call) => call === 'browser_vault:save_login')).toHaveLength(1);
+    expect(pausedConstraints).toContain('login-check-pending:step:0');
+    expect(done.constraints).toContain('login-verified:step:0');
+    expect(done.constraints).not.toContain('login-check-pending:step:0');
+  });
+
+  it('checks an ok fill with no verification or approval on record before completing', async () => {
+    // No pending marker either: a record left by a crash between the fill
+    // being saved ok and its check (or by the pre-fix pause) must still
+    // not complete unchecked — the absence of a recorded check is itself
+    // the pending state.
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const page = { mode: 'wrong' as 'uc' | 'right' | 'wrong' };
+    const tools = pendingCheckTools(calls, page);
+    await saveTask(gateTask('task-uc-gate', [fillStep({ status: 'ok', detail: 'filled' })]), dir);
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      questions: pendingCheckQuestions(asked),
+    });
+
+    expect(paused.state).toBe('paused-question');
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('wrong@example.com');
+    expect(paused.constraints).toContain('login-check-pending:step:0');
+  });
+
+  it('pauses instead of failing when the save_login gate snapshot is refused USER_IN_CONTROL', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_snapshot', fakeTool('browser_snapshot', calls, ucOutcome(), true, tabSchema)],
+    ]);
+    await saveTask(
+      gateTask('task-uc-gate', [
+        {
+          tool: 'browser_vault',
+          params: { action: 'save_login', tabId: 7 },
+          verify: [{ kind: 'text-present', value: 'Sign in' }],
+        },
+      ]),
+      dir,
+    );
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      questions: {
+        ask: async (input) => {
+          asked.push(input.text);
+          throw new Error('no question while the user holds the tab');
+        },
+      },
+    });
+
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_vault');
+    expect(asked).toEqual([]);
+    expect((await loadTask('task-uc-gate', dir))?.userControl?.tabId).toBe(7);
+  });
+
+  it('pauses instead of asking replace-login when listing saved logins is refused USER_IN_CONTROL', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_snapshot', fakeTool('browser_snapshot', calls, filledSnapshot(), true, tabSchema)],
+    ]);
+    await saveTask(
+      gateTask('task-uc-gate', [
+        {
+          tool: 'browser_vault',
+          params: { action: 'save_login', tabId: 7 },
+          verify: [{ kind: 'text-present', value: 'Sign in' }],
+        },
+      ]),
+      dir,
+    );
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      vault: {
+        listAccounts: async () => {
+          throw new Error(ucLine);
+        },
+      },
+      questions: {
+        ask: async (input) => {
+          asked.push(input.text);
+          throw new Error('no question while the user holds the tab');
+        },
+      },
+    });
+
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_vault');
+    expect(asked).toEqual([]);
+    expect(paused.evidence.join('\n')).not.toContain('could not list the saved logins');
+    expect((await loadTask('task-uc-gate', dir))?.userControl?.tabId).toBe(7);
   });
 });

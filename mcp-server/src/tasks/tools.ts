@@ -57,6 +57,8 @@ import { pinHostToTakeoverBrowser } from './browser-pin.js';
 import type { ResumeClaim } from './resume-claim.js';
 import { pageSnapshotFromResult, resultText } from './verify.js';
 import { isTaskRunning, resumeTaskInBackground, taskRunOptions, wireQuestionSend } from './wiring.js';
+import { disableTaskCursorIfSettled } from './task-cursor.js';
+import { TASK_CURSOR_WIRE_ACTION } from '../protocol/wire-tools.js';
 import type { Task } from './types.js';
 
 /** The task as an agent reads it: state, step outcomes, evidence, pending questions, and the report when one exists. */
@@ -132,7 +134,7 @@ export const taskStartTool: ToolDefinition = {
     const task = planTask(args.goal, args.constraints ?? []);
     if (typeof host.sessionId === 'string' && host.sessionId !== '') task.sessionId = host.sessionId;
     await saveTask(task, tasksDir);
-    resumeTaskInBackground(task.id, taskRunOptions(host, wireQuestionSend(host), tasksDir, task.id));
+    void resumeTaskInBackground(task.id, taskRunOptions(host, wireQuestionSend(host), tasksDir, task.id));
     return textResult(
       JSON.stringify({ taskId: task.id, state: task.state, goal: task.goal, steps: task.steps.length, constraints: task.constraints }),
     );
@@ -165,7 +167,13 @@ export const taskStatusTool: ToolDefinition = {
  * aborts at its next save instead of overwriting the cancellation
  * (`tasks/cancel-guard.ts`). A finished task cannot be cancelled, and
  * a task this process is currently running cannot be either — wait for
- * it to pause or finish, then cancel.
+ * it to pause or finish, then cancel. A paused task keeps the
+ * task-mode cursor on, so cancel is the settle that turns it off: the
+ * disable goes out here, best-effort, because the runner's settle
+ * paths never run for a task cancelled from pause. The input lock
+ * needs no release here — the pause already released it
+ * (`runTaskWithReport`'s finally runs on every return from `runTask`,
+ * pause included).
  */
 export const taskCancelTool: ToolDefinition = {
   name: 'browser_task_cancel',
@@ -173,7 +181,7 @@ export const taskCancelTool: ToolDefinition = {
   description: 'Cancel a planned or paused task and save its report. A finished task, or one currently running, cannot be cancelled.',
   inputSchema: taskIdSchema,
   timeoutMs: 10_000,
-  handler: async (_host: ToolHost, params: Record<string, unknown>): Promise<ToolResult> => {
+  handler: async (host: ToolHost, params: Record<string, unknown>): Promise<ToolResult> => {
     const args = parseParams(taskIdSchema, params, 'browser_task_cancel');
     const tasksDir = defaultTasksDir();
     const task = await requireTask(args.taskId, tasksDir);
@@ -207,6 +215,14 @@ export const taskCancelTool: ToolDefinition = {
       }
     }
     await saveTaskWithReport(task, tasksDir);
+    // The cursor disable is best-effort and swallowed inside: the
+    // cancel stands even if the extension is gone, and the extension
+    // drops a disable for a task it never enabled, so cancelling a
+    // planned (never-run) task is a harmless no-op.
+    await disableTaskCursorIfSettled(
+      (cursorTaskId, enabled) => host.callTool(TASK_CURSOR_WIRE_ACTION, { taskId: cursorTaskId, enabled }),
+      task,
+    );
     return textResult(JSON.stringify(taskSummary(task, [])));
   },
 };
@@ -230,7 +246,7 @@ export const taskAnswerTool: ToolDefinition = {
     const task = await answerQuestion(args.questionId, args.answer, {
       tasksDir,
       continueWith: (answered) => {
-        resumeTaskInBackground(answered.id, taskRunOptions(host, wireQuestionSend(host), tasksDir, answered.id));
+        void resumeTaskInBackground(answered.id, taskRunOptions(host, wireQuestionSend(host), tasksDir, answered.id));
         return Promise.resolve(answered);
       },
     });

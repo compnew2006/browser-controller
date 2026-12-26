@@ -6,8 +6,12 @@
  * frame. A tab lock draws no frame alone.
  * The agent cursor (drawn by the shared page runtime, lib/page-dom.js) is opt-in
  * (popup setting, see agentCursorEnabled) and only needs hiding from screenshots.
+ * A running task turns it on for its own calls when the setting was never
+ * touched (lib/task-cursor.js) — an explicit opt-out is never overridden.
  */
 import { persistSessionState, tabControl, taskLockShields } from './state.js';
+import { disableTaskCursor, enableTaskCursor } from './task-cursor.js';
+export { AGENT_CURSOR_KEY, agentCursorEnabled, beginTaskCursorCall, endTaskCursorCall, isTaskCursorEnabled } from './task-cursor.js';
 import { serializeUserControlState, userControlFor } from './user-control.js';
 import { isInputRelease, userControlCdpGate } from './user-control-gate.js';
 import {
@@ -21,8 +25,6 @@ import {
   releaseTaskLockShields, retainTaskLockShield as retainTaskLockLease,
 } from './task-locks.js';
 
-/** chrome.storage.local key of the popup's "Show agent cursor" switch. */
-export const AGENT_CURSOR_KEY = 'agentCursor';
 export const AGENT_MOUSE_MOVEMENT_LOCK_KEY = 'agentMouseMovementLock';
 
 const activeShields = new Map();
@@ -117,16 +119,24 @@ export async function restoreUserControlShields() {
 }
 
 /**
- * The agent cursor is opt-in (popup → Settings): its glide holds mouse
- * actions up to 150 ms on a visible tab. Read per action, so the switch applies
- * at once; off when the setting can't be read.
+ * Task-mode cursor override (Gap D): the runner enables the cursor when a
+ * task starts and disables it only when the task settles (done/failed) or is
+ * cancelled — a pause (taskLockRelease) never reaches here, so the cursor
+ * stays visible while the task waits for the user. Disabling removes the
+ * cursor element from every tab the task drove, at once, instead of leaving
+ * it to the page's 30 s idle fade. It never fights the linger timer: after a
+ * step the linger path may hide the cursor, and the next task step re-shows it.
  */
-export async function agentCursorEnabled() {
-  try {
-    return (await chrome.storage.local.get(AGENT_CURSOR_KEY))?.[AGENT_CURSOR_KEY] === true;
-  } catch {
-    return false;
+export async function setTaskCursorEnabled(taskId, enabled) {
+  if (typeof taskId !== 'string' || typeof enabled !== 'boolean') return false;
+  if (enabled) return enableTaskCursor(taskId);
+  const tabIds = disableTaskCursor(taskId);
+  for (const tabId of tabIds) {
+    // Never throws (clearAgentCursor swallows page errors); awaited so a
+    // settle that follows immediately sees the cursor gone.
+    await clearAgentCursor(tabId);
   }
+  return true;
 }
 
 /** The optional pointer-movement shield, read once when each tool call starts. */

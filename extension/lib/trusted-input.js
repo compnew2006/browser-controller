@@ -295,7 +295,7 @@ function pagePointInfo(x, y, effect, count) {
  * input lands under it.
  */
 export async function pointInfo(tabId, x, y, effect = 'move', count = 1) {
-  const cursor = (await agentCursorEnabled()) ? effect : null;
+  const cursor = (await agentCursorEnabled(tabId)) ? effect : null;
   let info = {};
   try { info = (await execDom(tabId, pagePointInfo, [x, y, cursor, count])) || {}; } catch { /* protected page: input still works */ }
   if (info.cursorMs > 0) await sleep(info.cursorMs);
@@ -374,7 +374,7 @@ export async function locateTarget(tabId, { target, mode = 'none', cursor = null
  */
 export async function locatePointer(tabId, target, effect, count = 1) {
   const aim = pointerAim(target, effect);
-  if (!(await agentCursorEnabled())) return locateTarget(tabId, aim);
+  if (!(await agentCursorEnabled(tabId))) return locateTarget(tabId, aim);
   return await locateTarget(tabId, { ...aim, cursor: { effect, count } });
 }
 
@@ -413,7 +413,7 @@ export async function stablePoint(tabId, target, effect, prev, loc) {
   // A throw here (the target changed) must not leave the press watch armed.
   const measure = () => locateTarget(tabId, { ...aim, cursor: { effect: 'track' } })
     .catch(async (err) => { await releaseShield(tabId); throw err; });
-  return stablePlace(measure, prev, loc, { cursorOn: await agentCursorEnabled() });
+  return stablePlace(measure, prev, loc, { cursorOn: await agentCursorEnabled(tabId) });
 }
 
 /**
@@ -579,6 +579,6 @@ function pageCursor(x, y, effect, count) {
  * Cosmetic, never throws.
  */
 export async function cursorTo(tabId, x, y, effect = 'move', count = 1) {
-  if (!(await agentCursorEnabled())) return 0;
+  if (!(await agentCursorEnabled(tabId))) return 0;
   try { return (await execDom(tabId, pageCursor, [x, y, effect, count]))?.ms || 0; } catch { return 0; }
 }

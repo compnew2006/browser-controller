@@ -26,17 +26,24 @@
  * without executing. Every save re-reads the stored record
  * (`user-control.ts` guard): a cancel marker aborts, a stored
  * `paused-user-control` pause wins over a stale save (progress merges).
- * A `USER_IN_CONTROL` refusal pauses step not-run (`not-started`) or
- * `unknown` (in flight / verification snapshot); a fast Done recorded
- * before the refusal settles reconciles/re-reads and continues once.
+ * A `USER_IN_CONTROL` refusal — step, verification, or Gap B gate read
+ * (`login-gates.ts` throws the same signal) — pauses step not-run
+ * (`not-started`) or `unknown` (in flight); a fast Done recorded before
+ * the refusal settles reconciles/re-reads and continues once.
+ * Post-fill username check (Gap B): `login-check.ts` / `login-gates.ts`;
+ * an `ok` fill still owing it (pending, or no verification/approval on
+ * record) is checked before the run proceeds past it or completes.
+ * Prepare-element-before-click (Gap A): `prepare.ts` — one scroll
+ * (+hover when hidden) and one retry, as sub-evidence, never a new step.
+ * Task-scoped agent cursor (Gap D): `task-cursor.ts` — enabled at run
+ * start, disabled only at settle; a pause (incl. user-control) keeps it.
  */
 import type { ToolDefinition, ToolHost } from '../tools/types.js';
 import { NO_DEFAULT_TAB, TAB_OR_ORIGIN } from '../tools/batch-limits.js';
 import { prepareToolParams } from '../tools/params.js';
 import { loadTask } from './store.js';
 import { boundTabFromCompletedSteps, tabIdFromResult } from './step-tab.js';
-import { acquireResumeClaim, type ResumeClaim } from './resume-claim.js';
-import { TaskCancelledExternally } from './cancel-guard.js';
+import { acquireResumeClaim } from './resume-claim.js';
 import {
   TaskPausedForUserControl,
   UserControlInterruption,
@@ -49,74 +56,24 @@ import {
 import type { Task, TaskStep } from './types.js';
 import type { PageSnapshot, VerifyOutcome } from './verify.js';
 import { readFreshSnapshot, readSnapshotAfterStep, verifyStep } from './verify.js';
-import type { DetectSessionFn, SessionPage, SessionState } from './session.js';
+import type { SessionPage, SessionState } from './session.js';
 import { detectSession, lastKnownUrl, originOf, pauseForLogin } from './session.js';
-import { mutationApprovalQuestionText, redactParamsForQuestion, type Question, type QuestionContext, type QuestionKind } from './questions.js';
-import type { RetryPolicy } from './recovery.js';
+import { mutationApprovalQuestionText, redactParamsForQuestion } from './questions.js';
 import { executeStepWithRecovery, reconcileUnknownStep } from './recovery.js';
 import { ERROR_CODES, formatError } from '../core/error-codes.js';
+import { isVaultFillStep } from './login-check.js';
+import { checkFillAndMaybePause, checkFillGate, runPreStepGates } from './login-gates.js';
+import { failStep } from './fail.js';
+import { disableTaskCursorIfSettled, enableTaskCursor, settleCursorOnAbort } from './task-cursor.js';
+import { withElementPrepare } from './prepare.js';
 
-/** Verify one step against the page snapshot taken after it. */
-export type VerifyStepFn = (step: TaskStep, snapshot: PageSnapshot) => VerifyOutcome | Promise<VerifyOutcome>;
-
-/** Ask the user a question, pausing the task in `paused-question` — the question protocol (`questions.ts`). */
-export type AskQuestionFn = (input: {
-  taskId: string;
-  text: string;
-  options?: string[];
-  kind: QuestionKind;
-  context?: QuestionContext;
-}) => Promise<Question>;
-
-export interface RunTaskOptions {
-  tasksDir?: string;
-  host?: ToolHost;
-  /** Release the extension's task-scoped input lock after this run settles. */
-  releaseTaskLock?: (taskId: string) => Promise<unknown>;
-  /** Tool definitions to resolve steps against; defaults to the registry's `toolMap`. */
-  tools?: ReadonlyMap<string, ToolDefinition>;
-  /** Verifier to apply after each step; defaults to `verifyStep`. */
-  verify?: VerifyStepFn;
-  /** Question protocol (Design §5): ask instead of refusing a mutating step outright; never weakens the gate. */
-  questions?: {
-    ask?: AskQuestionFn;
-  };
-  /** Session checking (Design §2); `detectSession` injectable for tests. */
-  session?: {
-    profile?: string;
-    knownLoginUrls?: readonly string[];
-    detectSession?: DetectSessionFn;
-  };
-  /** Claim transferred from `resumeAfterUserControl`; this run owns and releases it. */
-  resumeClaim?: ResumeClaim;
-  /** Bound on waiting for another run/resume claim; tests shrink it. */
-  claimWaitMs?: number;
-  /** Recovery policy (Design §6); `policy` overrides are tests-only. */
-  recovery?: {
-    policy?: RetryPolicy;
-    readPage?: () => Promise<PageSnapshot>;
-    sleep?: (ms: number) => Promise<void>;
-  };
-}
+import type { RunTaskOptions, VerifyStepFn } from './runner-options.js';
+export type { AskQuestionFn, RunTaskOptions, VerifyStepFn } from './runner-options.js';
 
 import { ALLOW_MUTATIONS, NAVIGATE_HISTORY_ACTIONS, isMutatingTool, taskAllowsMutations } from './mutations.js';
 // Re-exported so existing importers (`tests/tasks/runner.test.ts`) keep
 // importing the classification from the runner, where it used to live.
 export { ALLOW_MUTATIONS, isMutatingTool, taskAllowsMutations };
-
-async function failStep(
-  task: Task,
-  step: TaskStep,
-  index: number,
-  status: 'failed' | 'verify-failed',
-  detail: string,
-  tasksDir?: string,
-): Promise<void> {
-  step.result = { status, detail };
-  task.evidence.push(`step ${index + 1} (${step.tool}): ${status} — ${detail}`);
-  task.state = 'failed';
-  await saveTaskUnlessCancelled(task, tasksDir);
-}
 
 /** Run a saved task from its first unfinished step; throws for a missing or directly-unresumable paused task. */
 export async function runTask(id: string, options: RunTaskOptions = {}): Promise<Task> {
@@ -162,7 +119,8 @@ export async function runTask(id: string, options: RunTaskOptions = {}): Promise
   try {
     // Re-load under the claim: a contender that waited may find the task
     // settled, cancelled, or paused by the winner — return that record
-    // without executing anything.
+    // without executing anything. A settled record also settles the
+    // task cursor (Gap D); a paused one keeps it.
     const current = await loadTask(id, options.tasksDir);
     if (!current) throw new Error(`task not found: ${id}`);
     if (
@@ -173,6 +131,7 @@ export async function runTask(id: string, options: RunTaskOptions = {}): Promise
       current.state === 'paused-question' ||
       current.state === 'paused-user-control'
     ) {
+      await disableTaskCursorIfSettled(options.setTaskCursor, current);
       return current;
     }
     // A zero-step task cannot complete with no evidence: fail it visibly.
@@ -180,25 +139,24 @@ export async function runTask(id: string, options: RunTaskOptions = {}): Promise
       current.state = 'failed';
       current.evidence.push('failed: the task has no steps — a zero-step task cannot run and completes with no evidence');
       await saveTaskUnlessCancelled(current, options.tasksDir);
+      await disableTaskCursorIfSettled(options.setTaskCursor, current);
       return current;
     }
-    return await runTaskSteps(current, id, tools, verify, hostRequired, options);
+    const settled = await runTaskSteps(current, id, tools, verify, hostRequired, options);
+    await disableTaskCursorIfSettled(options.setTaskCursor, settled);
+    return settled;
   } catch (error) {
     if (error instanceof TaskPausedForUserControl) {
       // Another process paused the task for user control while this run
       // was in flight: the stored paused record (progress merged) is the
       // run's outcome, and no further step executed on the user's tab.
+      // A pause keeps the task cursor (Gap D), like the other pauses.
       return error.stored;
     }
-    if (error instanceof TaskCancelledExternally) {
-      // Another process cancelled the task while this run was in
-      // flight: the run stopped at its next save instead of
-      // overwriting the cancellation, so the stored cancelled
-      // record is the run's outcome — return it, not the run's own
-      // in-memory task.
-      return error.stored;
-    }
-    throw error;
+    // A throw after the cursor enable must still disable it; an external
+    // cancel returns the stored cancelled record as the run's outcome
+    // (`settleCursorOnAbort`, task-cursor.ts).
+    return settleCursorOnAbort(options.setTaskCursor, id, error);
   } finally {
     claim.release();
   }
@@ -220,6 +178,10 @@ async function runTaskSteps(
   // the task is still paused (or done) when it is running.
   delete task.report;
   await saveTaskUnlessCancelled(task, options.tasksDir);
+  // Task-mode cursor (Gap D): on from the first step. It is disabled only
+  // when the run settles — `runTask` above disables on done/failed — so a
+  // pause keeps it visible while the user watches the live task.
+  await enableTaskCursor(options.setTaskCursor, id);
 
   // The tab the completed steps already bound (a resumed run rebinds to it).
   let boundTabId = boundTabFromCompletedSteps(task);
@@ -264,14 +226,31 @@ async function runTaskSteps(
       forcePause: count > 1,
     });
   };
+  // Gap B gate UC refusal (`login-gates.ts` throws): pause step not-run,
+  // or — fast Done recorded — retry (pre-step gate via `index -= 1`; the
+  // fill check in place, its step already ok, pending check persisted).
+  const runGate = async (step: TaskStep, index: number, gate: () => Promise<Task | null>): Promise<{ held: Task | null } | { retry: true }> => {
+    try {
+      return { held: await gate() };
+    } catch (error) {
+      if (!(error instanceof UserControlInterruption)) throw error;
+      const settled = await settle(step, index, error.evidence);
+      return settled.kind === 'paused' ? { held: settled.task } : { retry: true };
+    }
+  };
 
   for (let index = 0; index < task.steps.length; index++) {
     const step = task.steps[index];
     // A pause recorded by another process stops the run between steps,
     // before anything else executes on the tab the user holds.
     await assertNotPausedForUserControl(task, options.tasksDir);
-    // Resume: a step that already verified keeps its result and never re-runs.
-    if (step.result?.status === 'ok') continue;
+    // Resume: an ok step never re-runs — but an ok fill still owing its
+    // username check is checked first, never skipped (Gap B pending).
+    if (step.result?.status === 'ok') {
+      const held = await checkFillGate(task, step, index, typeof step.params.tabId === 'number' ? step.params.tabId : boundTabId, options, tools, (gate) => runGate(step, index, gate));
+      if (held) return held;
+      continue;
+    }
 
     // Resume after a pause left this step's outcome unknown: reconcile
     // it (`recovery.ts`) before running it again — never blindly
@@ -302,6 +281,9 @@ async function runTaskSteps(
       if (resumed.url !== undefined) lastUrl = resumed.url;
       if (resumed.outcome === 'confirmed') {
         if (unknownTabId !== undefined) boundTabId = unknownTabId;
+        // A reconciled fill was never username-checked: check it now.
+        const held = await checkFillGate(task, step, index, typeof step.params.tabId === 'number' ? step.params.tabId : boundTabId, options, tools, (gate) => runGate(step, index, gate));
+        if (held) return held;
         continue;
       }
       if (resumed.outcome === 'unknown') return task;
@@ -329,6 +311,8 @@ async function runTaskSteps(
     }
 
     // Validate against the tool's own schema before anything executes.
+    // A fill step's declared account is read by the login check, never sent to the strict vault schema.
+    if (isVaultFillStep(step)) delete effectiveParams.expectedAccount;
     let validated: Record<string, unknown>;
     let notes: string[];
     try {
@@ -387,11 +371,27 @@ async function runTaskSteps(
       return task;
     }
 
+    // The pre-step gates (Gap B): submit gate + replace-login warning.
+    const gateBeforeStep = await runGate(step, index, () =>
+      runPreStepGates(task, step, index, validated, boundTabId, lastUrl, options, tools));
+    if ('retry' in gateBeforeStep) {
+      index -= 1;
+      continue;
+    }
+    if (gateBeforeStep.held) return gateBeforeStep.held;
+
     // The tool call runs under the recovery policy (`recovery.ts`):
     // attempts share the one validation and the one approval above, so a
     // retry runs under the same approval the first attempt had — it
     // neither re-asks for approval nor executes without it — and a
-    // TIMEOUT on a mutating step is reconciled before any retry.
+    // TIMEOUT on a mutating step is reconciled before any retry. The
+    // invoke is wrapped with the Gap A prepare policy (`prepare.ts`):
+    // a click/type that fails covered, hidden, offscreen or missed gets
+    // one scroll (+hover when hidden) and one retry, as sub-evidence.
+    // A USER_IN_CONTROL refusal is not prepare-eligible, so it passes
+    // through unchanged; the evidence is captured on every handler call
+    // (first attempt and prepare retry alike) before prepare can
+    // augment the failure text.
     let ucEvidence: UserControlEvidence | undefined;
     ucReadEvidence = undefined;
     let attempt;
@@ -400,7 +400,7 @@ async function runTaskSteps(
         task,
         step,
         // Registry tools need the host (checked above); injected tools ignore it.
-        async () => {
+        withElementPrepare(task, step, validated, async () => {
           try {
             const result = await def.handler(options.host as ToolHost, validated);
             if (result.isError) ucEvidence ??= userControlEvidenceOf(result);
@@ -409,7 +409,11 @@ async function runTaskSteps(
             ucEvidence ??= userControlEvidenceOf(error);
             throw error;
           }
-        },
+        }, {
+          tools,
+          host: options.host,
+          tabId: typeof validated.tabId === 'number' ? validated.tabId : boundTabId,
+        }),
         {
           policy: options.recovery?.policy,
           mutating: isMutatingTool(def, validated),
@@ -437,7 +441,10 @@ async function runTaskSteps(
     if (attempt.kind === 'reconciled') {
       // Reconciliation confirmed the step after an uncoded failure: its
       // result is already ok — verification already ran, against the fresh
-      // read, inside the reconciliation — so the step is done.
+      // read, inside the reconciliation — so the step is done. A
+      // reconciled fill was never username-checked: check it now.
+      const held = await checkFillGate(task, step, index, typeof validated.tabId === 'number' ? validated.tabId : boundTabId, options, tools, (gate) => runGate(step, index, gate));
+      if (held) return held;
       await saveTaskUnlessCancelled(task, options.tasksDir);
       continue;
     }
@@ -577,6 +584,12 @@ async function runTaskSteps(
     if (verifyTabId !== undefined) boundTabId = verifyTabId;
     task.evidence.push(`step ${index + 1} (${step.tool}): ok — ${detail}`);
     await saveTaskUnlessCancelled(task, options.tasksDir);
+
+    // The post-fill username check (Gap B): the fill ran and verified — check it before the next step can submit.
+    if (isVaultFillStep(step)) {
+      const held = await checkFillAndMaybePause(task, step, index, snapshot, index + 1 < task.steps.length ? index + 1 : index, options);
+      if (held) return held;
+    }
   }
 
   task.state = 'done';

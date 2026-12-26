@@ -13,6 +13,7 @@ const openTabsViewPath = join(repoRoot, 'extension', 'popup', 'open-tabs-view.js
 
 const popupHtml = readFileSync(popupHtmlPath, 'utf8');
 const popupJs = readFileSync(popupJsPath, 'utf8');
+const tabsShellJs = readFileSync(join(repoRoot, 'extension', 'popup', 'tabs-shell.js'), 'utf8');
 /** The extracted stylesheet; '' before Task 9 extracts it, so every rule assertion fails (RED) instead of throwing. */
 const popupCss = existsSync(popupCssPath) ? readFileSync(popupCssPath, 'utf8') : '';
 
@@ -154,7 +155,10 @@ describe('responsive popup layout', () => {
     expect(ruleBody(popupCss, '.tabbar')).toContain('repeat(5, minmax(0, 1fr))');
     const wide = mediaBlocks(popupCss, 'min-width: 560px');
     expect(ruleBody(wide, '.tabbar')).toContain('flex-direction: column');
-    expect(popupJs).toContain("matchMedia('(min-width: 560px)')");
+    // The tab shell lives in tabs-shell.js (extracted from popup.js at the
+    // 600-line boundary); popup.js binds it.
+    expect(tabsShellJs).toContain("matchMedia('(min-width: 560px)')");
+    expect(popupJs).toContain('bindTabsShell');
   });
 
   it('test_css_extracted_to_popup_css', () => {

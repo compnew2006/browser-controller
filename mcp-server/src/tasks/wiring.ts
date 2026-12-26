@@ -50,7 +50,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { createLogger } from '../core/logger.js';
-import { TASK_LOCK_RELEASE_WIRE_ACTION, TASK_QUESTION_WIRE_ACTION } from '../protocol/wire-tools.js';
+import { TASK_CURSOR_WIRE_ACTION, TASK_LOCK_RELEASE_WIRE_ACTION, TASK_QUESTION_WIRE_ACTION } from '../protocol/wire-tools.js';
 import type { ActivityContextFrame } from '../protocol/frames.js';
 import type { TaskAnswerHandler } from '../bridge-task-answers.js';
 import { createActivityContext, outcomeOf, rawResultOf, type ToolActivity, type ToolHost } from '../tools/types.js';
@@ -58,6 +58,7 @@ import { answerQuestion, askQuestion, type QuestionSendFn } from './questions.js
 import { runTask, type RunTaskOptions } from './runner.js';
 import { loadTask } from './store.js';
 import { saveTaskWithReport } from './reporting.js';
+import { pushTaskStatus } from './task-status.js';
 import { resumeAfterUserControl } from './user-control-resume.js';
 import { pinHostToTakeoverBrowser } from './browser-pin.js';
 import type { ResumeClaim } from './resume-claim.js';
@@ -122,7 +123,7 @@ export function taskRunOptions(
     ...(tasksDir !== undefined ? { tasksDir } : {}),
     ...(resumeClaim !== undefined ? { resumeClaim } : {}),
     host: taskHost,
-    ...(taskId ? { releaseTaskLock: (settledTaskId: string) => host.callTool(TASK_LOCK_RELEASE_WIRE_ACTION, { taskId: settledTaskId }) } : {}),
+    ...(taskId ? { releaseTaskLock: (settledTaskId: string) => host.callTool(TASK_LOCK_RELEASE_WIRE_ACTION, { taskId: settledTaskId }), setTaskCursor: (cursorTaskId: string, enabled: boolean) => host.callTool(TASK_CURSOR_WIRE_ACTION, { taskId: cursorTaskId, enabled }) } : {}),
     questions: {
       ask: (input) =>
         askQuestion(input.taskId, input.text, input.options, {
@@ -233,12 +234,15 @@ export async function runTaskWithReport(id: string, options: RunTaskOptions = {}
   }
 }
 
-/** Drive a task in the background: the caller returns at once, and a failed resume is logged, never thrown. */
-export function resumeTaskInBackground(id: string, options: RunTaskOptions): void {
-  void runTaskWithReport(id, options).catch((error: unknown) => {
-    const detail = error instanceof Error ? error.message : String(error);
-    log.warn(`background run of task ${id} failed: ${detail}`);
-  });
+/** Drive a task in the background: the caller returns at once, and a failed resume is logged, never thrown. Resolves when the run settles. */
+export function resumeTaskInBackground(id: string, options: RunTaskOptions): Promise<void> {
+  return runTaskWithReport(id, options).then(
+    () => undefined,
+    (error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      log.warn(`background run of task ${id} failed: ${detail}`);
+    },
+  );
 }
 
 /**
@@ -249,18 +253,54 @@ export function resumeTaskInBackground(id: string, options: RunTaskOptions): voi
  * answer is recorded, so the popup's `taskAnswerAck` is not held behind
  * the whole resumed run. Questions a resumed run asks go straight to
  * `bridge.sendControl`, which is the daemon's own channel.
+ *
+ * The task list is pushed at both moments the daemon owns here: the
+ * resume push is awaited inside the continuation — strictly before the
+ * background run starts, so the popup never sees the settle first — and
+ * the settle push rides the background run's promise, so a task that
+ * settles after the resume push is reflected in the next push. A declined
+ * answer never runs the continuation (the task fails instead), so the
+ * settled `failed` state is pushed after `answerQuestion` returns.
  */
-export function createTaskAnswerContinuation(bridge: TaskBridge): TaskAnswerHandler {
+export function createTaskAnswerContinuation(bridge: TaskBridge, tasksDir?: string): TaskAnswerHandler {
   return (questionId, answer) =>
     answerQuestion(questionId, answer, {
-      continueWith: (task) => {
+      ...(tasksDir !== undefined ? { tasksDir } : {}),
+      continueWith: async (task) => {
+        await pushTaskStatus(bridge, tasksDir);
         const host = daemonToolHost(bridge, task.sessionId);
         const send: QuestionSendFn = (message) => {
           bridge.sendControl(message.type, { question: message.question });
         };
-        resumeTaskInBackground(task.id, taskRunOptions(host, send, undefined, task.id));
-        return Promise.resolve(task);
+        const runOptions = taskRunOptions(host, send, tasksDir, task.id);
+        // The daemon has no IPC routeCall to intercept the internal wire
+        // actions, so a daemon-side resume sends them straight over the
+        // control channel instead of out as unknown tool calls (which
+        // the bridge would reject). The cursor first: `routeCall`
+        // interception exists only for IPC clients, and a daemon-side
+        // resume drives the run through `bridge.callTool` directly. The
+        // lock release takes the same path for the same reason — before
+        // this it went out as an unknown tool call, was rejected by the
+        // extension, and was swallowed by `runTaskWithReport`'s finally,
+        // so the task input shield never released at settle on the
+        // popup-answer path. The MCP-side path is untouched: it still
+        // goes through the wire actions and `routeCall` interception.
+        runOptions.setTaskCursor = async (cursorTaskId, enabled) => {
+          bridge.sendControl('taskCursor', { sessionId: task.sessionId, taskId: cursorTaskId, enabled });
+        };
+        runOptions.releaseTaskLock = async (settledTaskId) => {
+          bridge.sendControl('taskLockRelease', { sessionId: task.sessionId, taskId: settledTaskId });
+        };
+        const run = resumeTaskInBackground(task.id, runOptions);
+        run.then(
+          () => pushTaskStatus(bridge, tasksDir),
+          () => pushTaskStatus(bridge, tasksDir),
+        );
+        return task;
       },
+    }).then(async (task) => {
+      if (task.state === 'failed') await pushTaskStatus(bridge, tasksDir);
+      return task;
     });
 }
 
@@ -337,7 +377,18 @@ export function createUserControlTaskResume(
         runOptions.releaseTaskLock = async (settledTaskId: string) => {
           bridge.sendControl('taskLockRelease', { sessionId: toContinue.sessionId ?? task.sessionId, taskId: settledTaskId });
         };
-        resumeTaskInBackground(toContinue.id, runOptions);
+        // Same daemon-side routing as the answer continuation: the task
+        // cursor wire action has no IPC routeCall here, so it goes over
+        // the control channel directly, and the settled run re-pushes
+        // the task list so the popup panels show the outcome.
+        runOptions.setTaskCursor = async (cursorTaskId, enabled) => {
+          bridge.sendControl('taskCursor', { sessionId: toContinue.sessionId ?? task.sessionId, taskId: cursorTaskId, enabled });
+        };
+        const run = resumeTaskInBackground(toContinue.id, runOptions);
+        run.then(
+          () => pushTaskStatus(bridge, tasksDir),
+          () => pushTaskStatus(bridge, tasksDir),
+        );
         return Promise.resolve(toContinue);
       },
     });
