@@ -748,7 +748,7 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
     }
     if (t.kind === 'selector') {
       let all = queryAll(t.selector, false);
-      if (all === null) return { error: `INVALID_SELECTOR: ${t.selector}` };
+      if (all === null) return { error: `INVALID_SELECTOR: ${JSON.stringify(t.selector)} is not a valid CSS selector; fix the selector syntax, or target by ref, text=<words>, or {role, name}` };
       let el = firstVisible(all);
       if (!el) {
         all = queryAll(t.selector, true) || [];

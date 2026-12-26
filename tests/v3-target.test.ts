@@ -227,7 +227,7 @@ describe('resolveTarget (page side)', () => {
 
   it('selector: an invalid selector is INVALID_SELECTOR with the selector', () => {
     doc.body.append(doc.el('button', {}, 'Save'));
-    expect(resolve('div[')).toEqual({ error: 'INVALID_SELECTOR: div[' });
+    expect(resolve('div[')).toEqual({ error: 'INVALID_SELECTOR: "div[" is not a valid CSS selector; fix the selector syntax, or target by ref, text=<words>, or {role, name}' });
   });
 
   it('selector: matches only hidden elements is ELEMENT_HIDDEN', () => {

@@ -404,7 +404,9 @@ export async function connect() {
         if (vaultChannel.handleMessage(msg)) return;
         if (messageHandler) await messageHandler(msg);
       } catch (err) {
-        console.error('[BrowserController] Message error:', err);
+        // Name + message explicitly: Chrome's extension-errors UI renders a
+        // DOMException object as "[object DOMException]", losing both.
+        console.error(`[BrowserController] Message error: ${err?.name || 'Error'}: ${err?.message || String(err)}`);
         // Audit C4/6d: a throw inside handleMessage (e.g. bad params, a handler
         // bug) used to leave the daemon hanging until its timeout. Reply with
         // an explicit error so the agent gets an actionable message fast.
