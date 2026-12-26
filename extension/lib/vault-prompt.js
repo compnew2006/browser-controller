@@ -2,6 +2,7 @@ import { cardOnTab, cardsReady, dropAllCards, dropCard, recordCard } from './vau
 import {
   executeVaultScript, getMainDocument, isPrivateVaultTab, isPrivateVaultUrl, safeFailure,
 } from './vault-exec.js';
+import { userControlFor } from './user-control.js';
 
 /**
  * The vault approval card's browser actions (specs/006-vault-site-approval D4): drawing the card on
@@ -38,6 +39,8 @@ export async function promptAction(params) {
   if (!validPrompt(params)) return safeFailure('INVALID_ARGUMENT');
   if (params.expiresAt <= Date.now()) return safeFailure('VAULT_PERMISSION_DENIED');
   const { tab, frame, origin } = await getMainDocument(params.tabId);
+  // A zombie prompt must not draw a card on, or focus, the user's tab.
+  if (userControlFor(params.tabId)) return safeFailure('VAULT_PERMISSION_DENIED');
   if (isPrivateVaultTab(tab.id) || isPrivateVaultUrl(tab.url)) return safeFailure('VAULT_CONTEXT_PROTECTED');
   if (frame.documentId !== params.documentId) return safeFailure('VAULT_DOCUMENT_CHANGED');
   if (origin !== params.origin) return safeFailure('VAULT_ORIGIN_MISMATCH');
@@ -64,6 +67,7 @@ export async function promptAction(params) {
     if (!shown) dropCard(params.tabId, params.requestId);
   }
   if (!shown) return safeFailure('VAULT_TARGET_UNSAFE');
+  if (userControlFor(params.tabId)) return safeFailure('VAULT_PERMISSION_DENIED');
   await chrome.tabs.update(params.tabId, { active: true }).catch(() => {});
   if (Number.isInteger(tab.windowId)) await chrome.windows?.update(tab.windowId, { focused: true }).catch(() => {});
   return { success: true, shown: true };

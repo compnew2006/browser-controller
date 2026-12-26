@@ -72,7 +72,7 @@ export const snapshotTool: ToolDefinition = {
     target: targetParam.optional(),
     query: z.string().optional(),
     maxChars: z.number().int().min(200).max(50_000).optional().describe('Default 8000'),
-    delta: z.boolean().optional().describe('Request incremental snapshot'),
+    delta: z.boolean().optional(),
     since: z.string().min(1).max(100).optional().describe('Prior revision'),
   }).strict(),
   // Read-only (refs are deterministic given a stable DOM): safe to retry.

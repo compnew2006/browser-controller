@@ -224,13 +224,6 @@ export function addMapTombstone(policy: MapPolicy, tombstone: MapTombstone): Map
   return { ...policy, deletions, updatedAt: tombstone.at };
 }
 
-/** Delete-all for every profile: the default policy keeps nothing, not even disabled profiles. */
-export function forgetMapProfile(policy: MapPolicy, profile: string, now: string): MapPolicy {
-  const profiles = { ...policy.profiles };
-  delete profiles[profile];
-  return { ...policy, profiles, updatedAt: now };
-}
-
 /**
  * Drop tombstones the queue has drained past and that are older than the retention. Reads apply tombstones too
  * (MapService.applyPolicy), and every commit rewrites its file through them, so a delete whose rewrite failed is

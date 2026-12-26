@@ -22,7 +22,7 @@
  * evidence anywhere in these gates: see `login-check.ts`.
  */
 import { loadTask } from './store.js';
-import { saveTaskUnlessCancelled } from './cancel-guard.js';
+import { saveTaskUnlessPausedOrCancelled } from './user-control.js';
 import { failStep, failTask } from './fail.js';
 import { originOf } from './session.js';
 import { readFreshSnapshot, type PageSnapshot } from './verify.js';
@@ -41,17 +41,16 @@ import {
   isVaultSaveLoginStep,
   latestFillIndex,
   loginCheckQuestionText,
-  loginVerifiedConstraint,
-  replaceApprovedConstraint,
   replaceQuestionText,
   replaceUnknownQuestionText,
   usernamesMatch,
   type LoginCheckOutcome,
   type SavedLogin,
 } from './login-check.js';
+import { loginVerifiedConstraint, replaceApprovedConstraint } from './login-constraints.js';
 import type { Task, TaskStep } from './types.js';
 import type { ToolDefinition } from '../tools/types.js';
-import type { RunTaskOptions } from './runner.js';
+import type { RunTaskOptions } from './runner-options.js';
 
 /**
  * The post-fill username check, run against a snapshot taken after a
@@ -85,7 +84,7 @@ export async function checkFillAndMaybePause(
     task.evidence.push(
       `login check passed after step ${fillIndex + 1} (browser_vault fill): the filled account ${outcome.filled} matches the expected account ${outcome.expected} — submitting may proceed`,
     );
-    await saveTaskUnlessCancelled(task, options.tasksDir);
+    await saveTaskUnlessPausedOrCancelled(task, options.tasksDir);
     return null;
   }
   const known =
@@ -95,7 +94,7 @@ export async function checkFillAndMaybePause(
         ? `the filled account ${outcome.filled} could not be confirmed against the expected account ${outcome.expected ?? '(no expected account declared)'}`
         : `the filled username could not be read from the page (expected account ${outcome.expected ?? '(no expected account declared)'})`;
   task.evidence.push(`login check after step ${fillIndex + 1} (browser_vault fill): ${known} — stopping before submit`);
-  await saveTaskUnlessCancelled(task, options.tasksDir);
+  await saveTaskUnlessPausedOrCancelled(task, options.tasksDir);
   if (!options.questions?.ask) {
     await failTask(task, `login check failed: ${known} — no question channel is wired to ask the user, so the task stops before submit`, options.tasksDir);
     return task;
@@ -282,7 +281,7 @@ export async function runPreStepGates(
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       task.evidence.push(`step ${index + 1} (browser_vault): could not list the saved logins for ${origin} before save_login (${detail}) — asking before saving`);
-      await saveTaskUnlessCancelled(task, options.tasksDir);
+      await saveTaskUnlessPausedOrCancelled(task, options.tasksDir);
       if (!options.questions?.ask) {
         await failTask(task, `save_login refused: could not list the saved logins for ${origin}, and no question channel is wired to ask before saving over an unseen account`, options.tasksDir);
         return task;
@@ -308,7 +307,7 @@ export async function runPreStepGates(
       task.evidence.push(
         `step ${index + 1} (browser_vault): save_login would replace the saved login for ${different} on ${origin}${filled !== undefined ? ` (the filled account is ${filled})` : ''} — asking before saving`,
       );
-      await saveTaskUnlessCancelled(task, options.tasksDir);
+      await saveTaskUnlessPausedOrCancelled(task, options.tasksDir);
       if (!options.questions?.ask) {
         await failTask(task, `save_login refused: a login is already saved for ${different} on ${origin}, and no question channel is wired to ask before replacing it`, options.tasksDir);
         return task;

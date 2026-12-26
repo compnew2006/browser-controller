@@ -7,7 +7,7 @@ import { SITE_CONTEXT_CAPABILITY } from '../protocol/capabilities.js';
 import { errorCode, type AdminContext } from './admin.js';
 import { knowledgeAdminContext, runKnowledgeAdminLine, runKnowledgeAdminRequest } from './knowledge-admin.js';
 import { drainKnowledge } from './knowledge-coordinator.js';
-import { ALLOWLIST, DEFAULT_SHAPE_GATE, shapePath, type CommitMode, type ShapeGate } from './allowlist.js';
+import { DEFAULT_SHAPE_GATE, shapePath, type ShapeGate } from './allowlist.js';
 import { collectFacts, extractSnapshotFacts, MAX_CANDIDATES } from './facts.js';
 import { MapService, type MapLookupResult } from './map-service.js';
 import type { JsonMapStore } from './map-store.js';
@@ -112,13 +112,6 @@ function parseSiteContext(raw: unknown): ParsedSiteContext | null {
     passwordField: raw.passwordField === true,
     ...(isRecord(raw.formShape) ? { formShape: raw.formShape } : {}),
   };
-}
-
-/** The code of a failed call: the text before the first colon, as the tools report it (`ELEMENT_HIDDEN: …`). */
-function failureCode(error: string | undefined): string | null {
-  if (typeof error !== 'string' || error === '') return null;
-  const code = error.split(':', 1)[0].trim().toUpperCase();
-  return code === '' ? null : code;
 }
 
 /** Same document ignoring userinfo and fragment (R-05: the navigate result and the tab must agree). */

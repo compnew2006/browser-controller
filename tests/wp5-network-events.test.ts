@@ -55,14 +55,16 @@ const onAdd = (name: string) => ({
 };
 
 const { registerEventListeners } = await import('../extension/events.js');
-const { networkByTab, tabLocks } = await import('../extension/lib/state.js');
+const { networkByTab, tabLocks, loadSessionState } = await import('../extension/lib/state.js');
 
 const webRequest = (name: string, d: Record<string, unknown>) => (registered.get(name)![0].fn as (x: unknown) => void)(d);
 
 describe('events wiring', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     networkByTab.clear();
     registerEventListeners();
+    // Boot order: listeners first, then the session load capture waits for.
+    await loadSessionState();
   });
 
   it('listens for request bodies (requestBody extraInfoSpec)', () => {

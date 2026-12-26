@@ -28,7 +28,7 @@ export const navigateTool: ToolDefinition = {
   summary: 'Go to a URL, or back, forward or reload a tab',
   description: 'Load a URL (scheme optional), or go back/forward/reload. Without tabId, opens a background tab; incognito:true is private. Returns after drawing.',
   inputSchema: z.object({
-    url: z.string().describe('URL, or back / forward / reload'),
+    url: z.string(),
     tabId: tabIdParam.optional(),
     snapshot: z.boolean().optional().describe('Append a compact snapshot'),
     incognito: z.boolean().optional().describe('New tab only: open it in a private window'),

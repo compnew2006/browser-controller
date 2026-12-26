@@ -66,20 +66,55 @@ export async function interceptDrags(tabId, send) {
 }
 
 /**
+ * Whether the tab draws frames of its own. The page's own answer is
+ * `document.visibilityState`, read inside the page (the extension has no
+ * document for the tab). Anything but a clear 'visible' means the frames come
+ * from the screencast: a page that cannot be read keeps it, because a
+ * background drag without frames is far worse than an extra screencast in a
+ * visible tab.
+ */
+async function pageNeedsFrames(tabId) {
+  try {
+    return (await safeExec(tabId, () => document.visibilityState, [])) !== 'visible';
+  } catch {
+    return true;
+  }
+}
+
+/**
  * A background tab draws no frames, and Chrome holds each mouse move for the next
  * frame: about 1 s per move once the tab has been hidden a few seconds, so a drag
  * took 7 s or timed out. A screencast keeps frames coming (the way a background
  * screenshot does) while `fn` runs; tiny frames, each acknowledged, nothing kept.
+ *
+ * Only a tab that draws no frames of its own needs that: a visible tab paints on
+ * its own, and a screencast there asks Chrome to encode a frame per move for
+ * nothing. `fn` gets a way to ask again (`keepFrames`), for a tab that turns
+ * hidden while the gesture runs: only the page knows, and the frames are needed
+ * from then on.
  */
 export async function withFrames(tabId, send, fn) {
-  const off = subscribeCdpEvents(tabId, (method, params) => {
-    if (method === 'Page.screencastFrame') send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
-  });
-  const started = await send('Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 32, maxHeight: 32 }).then(() => true, () => false);
+  let running = false;
+  // The listener is registered inside the try, so a failure while starting the
+  // screencast cannot leave it behind.
+  let off = () => {};
   try {
-    return await fn();
+    off = subscribeCdpEvents(tabId, (method, params) => {
+      if (method === 'Page.screencastFrame') send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+    });
+    const start = async () => {
+      if (running) return;
+      running = await send('Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 32, maxHeight: 32 }).then(() => true, () => false);
+    };
+    const keepFrames = async () => {
+      if (running) return;
+      if (await pageNeedsFrames(tabId)) await start();
+    };
+    if (await pageNeedsFrames(tabId)) await start();
+    return await fn(keepFrames);
   } finally {
     off();
-    if (started) await send('Page.stopScreencast').catch(() => {});
+    if (running) await send('Page.stopScreencast').catch(() => {});
   }
 }
+

@@ -82,7 +82,9 @@ describe('a page function that throws is a failure for its caller (was: bare nul
   it('an error recorded before this call does not fail a later call', async () => {
     g.__bcPageError = { message: 'old one', at: Date.now() - 60_000 };
     expect(await safeExec(1, () => null, [])).toBeNull();
-    expect(g.__bcPageError).toBeNull(); // the stale record was taken and cleared
+    // The stale record is not taken: it belongs to the call that caused it, and
+    // that call may still have to read it (a later read would clear it).
+    expect(g.__bcPageError).toMatchObject({ message: 'old one' });
   });
 
   it('the page runtime records uncaught errors in the isolated world (when the page exposes a listener)', () => {

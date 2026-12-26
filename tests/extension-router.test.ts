@@ -419,6 +419,44 @@ describe("extension router (handleMessage)", () => {
   });
 });
 
+describe('the router and user control (Task 3)', () => {
+  it('passes the shield context explicitly to showLockShield', async () => {
+    vi.mocked(overlay.showLockShield).mockClear();
+    await handleMessage({
+      id: 'uc-ctx', tool: 'browser_wait', params: { tabId: 3, ms: 1 },
+      sessionId: 's1', agentName: 'Vitest',
+      activityContext: { taskId: 'task-ctx' },
+    });
+    await flush();
+    expect(overlay.showLockShield).toHaveBeenCalledWith(
+      3, 'agent Vitest controlling the tab', false, false,
+      { sessionId: 's1', agentName: 'Vitest', taskId: 'task-ctx' },
+    );
+    expect(lastFrame()).toMatchObject({ id: 'uc-ctx', success: true });
+  });
+
+  it('refuses the owning agent with USER_IN_CONTROL and lets the user-done wait through', async () => {
+    const { beginTakeover, markUserControl, forgetUserControl } = await import('../extension/lib/user-control.js');
+    const begun = beginTakeover(3, { sessionId: 's1', agentName: 'Vitest' })!;
+    markUserControl(3, begun.takeoverId);
+    try {
+      await handleMessage({ id: 'uc-gate', tool: 'browser_snapshot', params: { tabId: 3 }, sessionId: 's1' });
+      await handleMessage({
+        id: 'uc-wait', tool: 'browser_wait',
+        params: { tabId: 3, until: 'user-done', timeout: 20 }, sessionId: 's1',
+      });
+      await flush(80);
+      expect(sent.find((f) => f.id === 'uc-gate')).toMatchObject({
+        success: false,
+        error: 'USER_IN_CONTROL: The user is controlling tab 3. Wait with browser_wait {tabId:3, until:"user-done"}; then take a fresh snapshot before acting.',
+      });
+      expect(sent.find((f) => f.id === 'uc-wait')?.success).toBe(true);
+    } finally {
+      forgetUserControl(3);
+    }
+  });
+});
+
 describe('the router and task questions (Design §5)', () => {
   beforeEach(() => {
     clearTaskQuestions();

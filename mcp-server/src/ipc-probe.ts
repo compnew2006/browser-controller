@@ -5,6 +5,13 @@ import net from 'node:net';
  * frame back proves it (a non-hello first frame gets a `denied` reply), so a
  * recycled pid that owns no such socket is told apart from a real daemon.
  * Mirrors ipcAnswers in scripts/daemon.mjs.
+ *
+ * The probe frame must be one the daemon ANSWERS. The daemon destroys a
+ * connection that sends a frame its validation rejects, without replying — so
+ * a made-up kind ('probe') proved nothing: the socket of a live daemon looked
+ * dead, the runtime lock was judged stale, and every client spawned a
+ * competitor. 'pong' is a valid client frame, and the daemon answers any
+ * valid first frame that is not 'hello' with a 'denied' reply.
  */
 export function ipcAnswers(socketPath: string, timeoutMs = 1500): Promise<boolean> {
   return new Promise((resolve) => {
@@ -20,7 +27,7 @@ export function ipcAnswers(socketPath: string, timeoutMs = 1500): Promise<boolea
     const timer = setTimeout(() => finish(false), timeoutMs);
     let buf = '';
     sock.setEncoding('utf8');
-    sock.on('connect', () => sock.write(JSON.stringify({ kind: 'probe' }) + '\n'));
+    sock.on('connect', () => sock.write(JSON.stringify({ kind: 'pong' }) + '\n'));
     sock.on('data', (chunk: string) => {
       buf += chunk;
       try {

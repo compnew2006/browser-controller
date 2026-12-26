@@ -194,11 +194,18 @@ describe('browser_click', () => {
     const types = inputs().map((c) => c.params.type);
     const press = types.indexOf('mousePressed');
     const release = types.indexOf('mouseReleased');
-    expect(types.slice(press + 1, release).filter((t) => t === 'mouseMoved')).toHaveLength(10);
+    // Eleven moves between the press and the release: the one that starts the
+    // gesture inside the pressed element (specs/012 A1: a widget reads its
+    // direction from the element the pointer is on, so the gesture must start
+    // there), then the ten steps to the drop point.
+    expect(types.slice(press + 1, release).filter((t) => t === 'mouseMoved')).toHaveLength(11);
     expect(cdp.filter((c) => c.params.type === 'mouseReleased')[0].params).toMatchObject({ x: 250, y: 220 });
   });
 
   it('dragTo keeps the tab drawing frames for the whole drag: a screencast from before the press to after the release', async () => {
+    // A tab that draws no frames of its own (spec 012, FR-008): the screencast
+    // covers the whole gesture, from before the press to after the release.
+    doc.visibilityState = 'hidden';
     const src = doc.el('div', { id: 'src' }, 'Card');
     const dst = doc.el('div', { id: 'dst' }, 'Column');
     (dst as any).getBoundingClientRect = () => ({ x: 200, y: 200, left: 200, top: 200, width: 100, height: 40, right: 300, bottom: 240 });
@@ -213,6 +220,22 @@ describe('browser_click', () => {
     expect(start).toBeGreaterThanOrEqual(0);
     expect(start).toBeLessThan(order.indexOf('mousePressed'));
     expect(order.indexOf('Page.stopScreencast')).toBeGreaterThan(order.indexOf('mouseReleased'));
+  });
+
+  it('dragTo in a visible tab starts no screencast: the tab paints its own frames (spec 012, FR-008)', async () => {
+    doc.visibilityState = 'visible';
+    const src = doc.el('div', { id: 'src' }, 'Card');
+    const dst = doc.el('div', { id: 'dst' }, 'Column');
+    (dst as any).getBoundingClientRect = () => ({ x: 200, y: 200, left: 200, top: 200, width: 100, height: 40, right: 300, bottom: 240 });
+    doc.body.append(src, dst);
+    (doc as any).elementsFromPoint = (x: number, y: number) => [src, dst].filter((el) => {
+      const r = el.getBoundingClientRect();
+      return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
+    });
+    await handleClick({ tabId: 1, target: '#src', dragTo: '#dst' });
+    expect(cdp.filter((c) => c.method === 'Page.startScreencast')).toEqual([]);
+    // The gesture itself is unchanged: it still presses, moves and releases.
+    expect(cdp.filter((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseReleased')).toHaveLength(1);
   });
 
   it('dragTo clears the text selection before the press (a press on selected text starts Chrome\'s own text drag)', async () => {
@@ -273,7 +296,7 @@ describe('browser_click', () => {
     expect(res.text).toMatch(/^dragged #src → #dst\nhtml5: /);
     const steps = cdp.filter((c) => c.method === 'Input.dispatchMouseEvent' || c.method === 'Input.dispatchDragEvent')
       .map((c) => (c.method === 'Input.dispatchDragEvent' ? `drag:${c.params.type}` : c.params.type));
-    expect(steps.filter((t) => t === 'mouseMoved')).toHaveLength(2); // to the press point, and the first step
+    expect(steps.filter((t) => t === 'mouseMoved')).toHaveLength(3); // to the press point, the one inside it, the first step
     expect(steps.slice(steps.indexOf('drag:dragEnter'))).toEqual(['drag:dragEnter', ...Array(9).fill('drag:dragOver'), 'drag:drop']);
     expect(steps).not.toContain('mouseReleased');
     const drop = cdp.find((c) => c.method === 'Input.dispatchDragEvent' && c.params.type === 'drop')!;

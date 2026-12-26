@@ -208,6 +208,14 @@ export function withExpectedFingerprints(params: Record<string, unknown>, outcom
 
 export const actionOptionsShape = {
   observe: z.enum(['diff']).optional(),
+  // Short on purpose: this shape is published in three tools of tools/list,
+  // and the budget there is a hard contract (see docs/audit/09, F8-8:
+  // trim, not raise).
+  settle: z.enum(['fast', 'full', 'none']).optional().describe('Settle: fast/full/none'),
+  // The gesture result, shortened to its first line. Optional: without it the
+  // answer keeps every line it has today. The extension may still add a safety
+  // line after it (an open dialog, an intercepted file chooser).
+  brief: z.boolean().optional().describe('Brief: first line only'),
   expect: z.object({
     urlIncludes: z.string().optional(),
     textIncludes: z.string().optional(),
@@ -454,7 +462,7 @@ export function actionHandler(
     };
     if (tool === 'browser_click' && params.timings === true && raw.timings && typeof raw.timings === 'object') {
       const source = raw.timings as Record<string, unknown>;
-      const allowed = ['tab_lookup_ms', 'connection_ms', 'connection_state', 'target_resolution_ms', 'input_dispatch_ms', 'settle_ms', 'interaction_ms'];
+      const allowed = ['tab_lookup_ms', 'connection_ms', 'connection_state', 'target_resolution_ms', 'cursor_glide_ms', 'target_stability_ms', 'input_dispatch_ms', 'settle_ms', 'interaction_ms'];
       const timings = Object.fromEntries(allowed.flatMap((key) => {
         const value = source[key];
         if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return [];

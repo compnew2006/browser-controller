@@ -37,7 +37,7 @@ Version 3.0 is a breaking release: 19 tools, one `target` locator, and text resu
 - **Tab ownership without lock calls.** A tab that `browser_navigate` opens for a session belongs to that session until it closes. Another session's call on that tab fails at once with `TAB_LOCKED`.
 - **Per-tab isolation.** Element refs are per page, and logs and network buffers are per tab. A ref from tab 10 can never click something in tab 20.
 - **Per-tab concurrency.** Two actions on the _same_ tab serialize (no races); actions on _different_ tabs run in parallel.
-- **Agent-control shield.** While a tool runs on a tab, you see a translucent blue inner frame and your input on that tab is blocked (mouse, keyboard, wheel). It disappears when the action finishes.
+- **Agent-control shield, with a human handoff.** While a tool runs on a tab, you see a translucent blue inner frame and your input on that tab is blocked (mouse, keyboard, wheel). With *Block manual page input during agent control* on, clicking an empty area of the shielded page hands control to you — the agent freezes and waits — and the **Done** notch hands it back. It disappears when the action finishes.
 - **Visible agent cursor (optional).** Switch on *Show agent cursor* in the side panel's Settings and agent mouse actions draw a pointer that glides to its target first. Off by default.
 - **Real, trusted input.** Clicks, typing, keys, wheel and drags go through the Chrome DevTools Protocol, so the page sees `isTrusted` events and focus, Tab, Enter and autocomplete behave as they do for a person. There is no synthetic-event fallback: if the debugger cannot attach, input fails with `DEBUGGER_UNAVAILABLE`. The yellow "being debugged" banner shows while the debugger is attached.
 - **One locator.** `target` takes a ref (`e12`), `text=Sign in`, viewport coordinates (`x,y`), a CSS selector, or an accessible `{ role, name, nth? }` object. Shadow roots and same-origin iframes are searched; cross-origin iframes are listed as not readable.
@@ -305,7 +305,7 @@ Failure codes:
 |---|---|---|
 | `INVALID_ARGUMENT` | A parameter is wrong, unknown or missing, or the tool name is unknown. A removed 2.x name gets a hint. A missing `tabId` reads `tabId is required. Call browser_tabs {action:"list"} first.` | Fix the call. |
 | `NOT_CONNECTED` | No Chrome extension is connected, or the browser chosen for the session is not connected. | Check that the extension is installed and enabled. |
-| `RATE_LIMITED` | The session made more than 120 calls in a minute. | Wait the seconds the message gives. |
+| `RATE_LIMITED` | The session made more than 600 calls in a minute (the default budget; `BC_RATE_LIMIT_PER_MIN` changes it). | Wait the seconds the message gives. |
 | `TIMEOUT` | A wait condition was not met, a call or the batch budget ran out, a dialog was not answered in time, or a call was cancelled. A cancelled input presses nothing. | Retry, or raise `timeout`. |
 | `NOT_FOUND` | A `target` matches nothing: no visible text, or no element for the selector. | Take a new snapshot, or fix the text or selector. |
 | `AMBIGUOUS` | `text=…` matches several elements. The message lists up to five refs. | Use one of the refs. |
@@ -351,6 +351,8 @@ Failure codes:
 
 - Clicks, typing, keys, wheel and drags are real input through the debugger. Chrome shows a yellow "being debugged" banner while it is attached; it detaches after about 30 s without use.
 - While a tool runs on a tab, the user sees the blue shield. With *Block manual page input during agent control* enabled, the shield also blocks clicks, hover and dragging between calls for up to 30 seconds after the latest call. A browser task keeps the shield between steps until it pauses or finishes.
+- **Taking control yourself.** While that shield is up, a pill at the top of the page says the agent is controlling the tab. Click an empty area of the page (or the pill itself) to take control: that click is consumed, never delivered to the page, and clicking a link, button or field does not take over. The frame turns green, a notch says you are controlling the tab and the agent is waiting, and there is no timeout that takes it back while you type. Press **Done** on the notch — or **Return control** in the side panel's Tabs or Tasks section — and the agent shield is reinstalled before the agent is told to continue; if reinstalling fails you stay in control and can press Done again. The side panel also refuses to pin or unpin a tab you hold: return control first, so the takeover is never stranded without its owner.
+- **What the agent sees.** While you hold a tab, the owning agent can neither act on it nor observe it (no snapshot, text, screenshot, evaluate, logs, navigation or vault fill), and another agent still gets `TAB_LOCKED`. A call that was running or queued answers `USER_IN_CONTROL`, and the agent waits with `browser_wait {tabId, until:"user-done"}` and then takes a fresh snapshot before acting — your changes are never assumed. A `browser_task` pauses as `paused-user-control` with its progress kept and resumes by itself after Done, re-reading the page first; an interrupted mutating step is reconciled, never blindly replayed, and approvals are not bypassed. If that automatic resume cannot run because re-reading the page failed, the task stays `paused-user-control` and `browser_task_resume` retries it safely. If the daemon restarts before Done, the extension clears the old takeover when it adopts the new daemon and no Done frame arrives: on that first reconnect the daemon marks such pre-restart pauses finished (it does not auto-resume them as the dead session), and `browser_task_resume` then re-reads the page first — refusing `USER_IN_CONTROL` and staying paused if you still hold the tab — before reconciling and resuming under the calling session, so a second takeover by that session also auto-resumes after Done. MCP does not promise push delivery: an idle MCP client is not guaranteed to wake when you press Done, so the durable state plus the explicit `user-done` wait are the contract — an agent that returns later discovers the state from `browser_tabs` list metadata or the wait itself.
 - Each click, hover and key is checked on arrival. Chrome's own dialogs over a tab (the password-breach warning after a login, a permission prompt) take the debugger's mouse and keys while the page still looks normal. An input the page never got fails `INPUT_BLOCKED` instead of reporting success. Typing that leaves the field's value unchanged fails `VALUE_NOT_SET`.
 - Each input must reach the page within 5 s, or the call fails `TAB_WEDGED`. A click, key or text that opens a JavaScript dialog returns at once and reports it in a `dialog:` line. Input, page reads (snapshot, text, wait, scroll, screenshot, inspect_element) and `browser_evaluate` on a tab with an open dialog fail `DIALOG_OPEN` at once, before anything is sent. Any other result on such a tab gets a `dialog:` line (for example a `browser_navigate` whose page calls `alert` on load).
 
@@ -366,10 +368,10 @@ Failure codes:
 
 Click the extension icon to open the control panel alongside the page. Drag Chrome's side panel divider to change its width.
 
-- **Tabs** — every open tab with its owner.
+- **Tabs** — every open tab with its owner. A tab you took over shows "You control this tab" with a **Return control** button, the fallback when the page notch is unavailable.
 - **Agents** — each connected agent with its name, session id, uptime, and a ✕ to disconnect it immediately (clears a zombie the heartbeat hasn't reaped yet). An agent that is still running connects again, as a new session.
 - **Activity** shows the session's recent agent actions by page visit.
-- **Tasks** lists tasks with their state and steps; **Evidence** shows the selected task's report. Pending questions appear above the current section.
+- **Tasks** lists tasks with their state and steps — including tasks waiting for an answer and tasks paused as `paused-user-control` while you hold their tab, with the same **Return control** button; **Evidence** shows the selected task's report. Pending questions appear above the current section.
 - **Settings** contains the browser connection, Credential Vault, and agent controls. *Block manual page input during agent control* applies to the page. The system pointer and Chrome's own controls remain available.
 - **Activity bar** — a collapsible strip at the bottom showing the latest tool activity; expand it for the rolling log.
 
@@ -457,11 +459,11 @@ See [`agent-config/`](agent-config/) for manual installation or to customize the
 | [`browser_safety`](#browser_safety) | Optional per-session rules to allow, ask or block submit, delete and upload actions by site |
 | [`browser_vault`](#browser_vault) | Request a private, extension-owned save, list, unlock or login fill; the owner approves each site once |
 | [`browser_logs`](#browser_logs) | A tab's console messages (with uncaught errors and stacks) and network requests; one request in full; response bodies on request |
-| [`browser_click`](#browser_click) | Trusted click on a target or at `x,y`; `hover`, `dragTo`, `button`, `count`, `modifiers` |
-| [`browser_type`](#browser_type) | Type text into a target or the focused field; one key, a combo or several keys in order; `clear`, `submit` |
-| [`browser_fill`](#browser_fill) | Up to 50 form fields in one call: text, date/time/colour/range, select, checkbox, radio, switch, file input (absolute paths) |
+| [`browser_click`](#browser_click) | Trusted click on a target or at `x,y`; `hover`, `dragTo`, `button`, `count`, `modifiers`, `brief` |
+| [`browser_type`](#browser_type) | Type text into a target or the focused field; one key, a combo or several keys in order; `clear`, `submit`, `brief` |
+| [`browser_fill`](#browser_fill) | Up to 50 form fields in one call: text, date/time/colour/range, select, checkbox, radio, switch, file input (absolute paths); `brief` |
 | [`browser_scroll`](#browser_scroll) | Wheel-scroll at a point or the page, or bring a target into view |
-| [`browser_wait`](#browser_wait) | Wait for a target to appear (or disappear), a URL, or a delay |
+| [`browser_wait`](#browser_wait) | Wait for a target to appear (or disappear), a URL, a delay, or the user to hand a tab back (`until:"user-done"`) |
 | [`browser_evaluate`](#browser_evaluate) | Run JavaScript like the DevTools console: top-level `await`, `return` in statement bodies, over CDP |
 | [`browser_handle_dialog`](#browser_handle_dialog) | Accept or dismiss an alert, confirm or prompt that opened while the tab had a debugger session |
 | [`browser_mock`](#browser_mock) | Block, or answer with a fake status, body and headers, the requests of one tab |
@@ -564,12 +566,16 @@ Settings live for the current MCP session and reset when it ends. `ask` uses MCP
 - `expect`: optional `{urlIncludes, textIncludes}` postcondition. The page is checked after the click returns, and then polled for up to 1.5 s, so a page that redraws a moment later still meets it. A mismatch reports `EXPECTATION_FAILED` (an unavailable snapshot reports `EXPECTATION_UNAVAILABLE`); the click already happened, so inspect the page before retrying. Use `browser_wait` for delayed page changes.
 - `observe: "diff"`: include added and removed snapshot lines in the structured receipt.
 - `hover` (false): move the pointer only. `dragTo`: a second target; the press is at `target`, the release at `dragTo`, with 10 moves between. Any text selection is cleared before the press, and the tab keeps drawing frames while the drag runs, so a drag in a background tab takes about as long as in a visible one. When the page starts an HTML5 drag (`draggable="true"`, a link, an image), Chrome hands it back instead of starting its own, and the rest of the gesture is sent as `dragenter`, `dragover` and `drop` at the same points; the result then has an `html5:` line. `hover` and `dragTo` cannot be combined.
+- `brief` (false): return the gesture line alone — `clicked <target>` — without the lines after it (where it navigated, the print request, the warning for a point outside the viewport). A `dialog:` or `fileChooser:` line is still added when the page opened one, because that says what the page did. Without it the result keeps every line it has today.
+- `settle` (`'fast'` default · `'full'` · `'none'`): how long the gesture waits for a navigation or a dialog before it answers. `fast` returns as soon as one shows, and a navigation that starts after its short grace window is not reported — pass `'full'` (the whole 300 ms) for a page that navigates late. `'none'` skips the gesture's own wait; the read that follows the action still waits for the page to stop changing.
 
-The target is checked first: hidden, disabled or covered elements fail (`ELEMENT_HIDDEN`, `ELEMENT_DISABLED`, `ELEMENT_COVERED`) and nothing is clicked. A target already in full view is not scrolled. After a scroll, or while a CSS animation or transition runs on the target or an element around it, the target is measured again until it holds still (up to 1 s). The click is a trusted mouse event at the element's centre; a press that lands on another element (the target moved) fails `CLICK_MISSED`, and a press the page never got fails `INPUT_BLOCKED`. Within 300 ms after the press the result reports `navigated: <url>` or `dialog: <type> "<message>"`, so a click that opens an alert never hangs the call. When the click started a page load that has no response yet, the call waits up to 2 s more for it. A response that is a file (`Content-Disposition: attachment`) adds `download: true (file <name>); Chrome saves it to the Downloads folder, the tab did not navigate` and a `download` field; a slower navigation is reported as `navigated:`. A point outside the viewport gets a warning line.
+The target is checked first: hidden, disabled or covered elements fail (`ELEMENT_HIDDEN`, `ELEMENT_DISABLED`, `ELEMENT_COVERED`) and nothing is clicked. A target already in full view is not scrolled. After a scroll, or while a CSS animation or transition runs on the target or an element around it, the target is measured again until it holds still (up to 1 s). The click is a trusted mouse event at the element's centre; a press that lands on another element (the target moved) fails `CLICK_MISSED`, and a press the page never got fails `INPUT_BLOCKED`. While the gesture is waiting, the result reports `navigated: <url>` or `dialog: <type> "<message>"` (up to 300 ms after the press), so a click that opens an alert never hangs the call. With the default `settle: 'fast'` the gesture stops waiting shortly after the press, so a navigation that starts later is not reported — pass `settle: 'full'` for that. When the click started a page load that has no response yet, the call waits up to 2 s more for it. A response that is a file (`Content-Disposition: attachment`) adds `download: true (file <name>); Chrome saves it to the Downloads folder, the tab did not navigate` and a `download` field; a slower navigation is reported as `navigated:`. A point outside the viewport gets a warning line.
 
 ### `browser_type`
 
 - `tabId` (required); `target`; `text`; `key`; `clear` (false); `submit` (false); optional `expect: {urlIncludes, textIncludes}` and `observe: "diff"`. Give at least one of `text`, `key`, `clear` or `submit`.
+- `brief` (false): return the gesture line alone — `typed N chars into <target>` — without the `value: "…"` read-back.
+- `settle` (`'fast'` default · `'full'` · `'none'`): the same wait as `browser_click` — see there.
 
 With `target`, the element is focused by a trusted click first if it is not focused yet. Controls a click would change (a slider, checkbox, radio, select, button or link) are focused without a click. Without it, `text` and `clear` go to the focused field (`NO_FOCUS` if none is a field); a `key` alone goes to whatever has focus. `clear` selects all and deletes. `text` is inserted in one step. `key` is one key or a combo (`Enter`, `Tab`, `Escape`, `ArrowDown`, `Control+a`, `Shift+Tab`), or several separated by spaces, pressed in order (`ArrowDown ArrowDown Enter`). Every name is checked before anything is sent: an unknown name fails `UNKNOWN_KEY`. A dialog that a key opens ends the sequence, and the result reads `pressed N of M keys`. In a combo the modifiers are held like a person holds them: each one's own keydown first, its keyup last. `Control+a` and `Meta+a` select all in the focused field on every OS. `submit` presses Enter last. A dialog that the input opens is reported in a `dialog:` line, and the call returns at once. The result gives `typed N chars into <target>` and `value: "…"` (the first 100 characters; a password field shows `••••`, or `""` when it is empty). A read-only field fails `ELEMENT_READONLY` before anything is typed. Text that leaves the value unchanged fails `VALUE_NOT_SET` with the value the field kept (and its `maxlength` when it is full). A click or key the page never got fails `INPUT_BLOCKED`.
 
@@ -577,6 +583,8 @@ With `target`, the element is focused by a trusted click first if it is not focu
 
 - `tabId` (required); `fields` (1–50 entries of `{target, value}`; `value` is a string, a number, a boolean or an array of strings).
 - Optional `expect: {urlIncludes, textIncludes}` checks the resulting page; `observe: "diff"` adds a compact snapshot diff to the structured receipt.
+- `brief` (false): return the gesture line alone — `filled N fields` — without the lines after it (where the page navigated, the notes).
+- `settle` (`'fast'` default · `'full'` · `'none'`): the same wait as `browser_click` — see there.
 
 Each field is handled by its kind:
 
@@ -602,6 +610,7 @@ Each field is handled by its kind:
 - `url`: a substring of the page address, or a glob over the whole URL when it contains `*`.
 - `ms`: a plain delay. It must not be longer than `timeout` (`INVALID_ARGUMENT`).
 - `until: "stable"`: waits until the page stops changing. The page is fingerprinted every 100 ms; two identical readings mean it settled. A page that never settles (a clock, a live feed) reaches the timeout and fails `TIMEOUT: the page was still changing after … ms`.
+- `until: "user-done"`: waits for the user to hand a taken-over tab back (see "Taking control yourself" above). It returns at once when the user is not in control, returns after **Done** once the shield is restored, and at `timeout` reports still waiting so the agent can call it again. The flow is `USER_IN_CONTROL` → `browser_wait {until:"user-done"}` → fresh `browser_snapshot`; an idle MCP client is not guaranteed to wake on Done, so agents must wait or poll rather than assume a notification.
 
 Not met in time fails `TIMEOUT`.
 
@@ -744,7 +753,7 @@ Only the read-only tools are **retried on timeout**: `browser_snapshot`, `browse
 | `WS_PORT` | `7225` | WebSocket port the daemon uses for the extension connection |
 | `MCP_AGENT_NAME` | (auto: IDE name) | Override the agent name shown in the popup (same as `--agent`) |
 | `BROWSER_CONTROLLER_DAEMON_MODE` | `spawn` | `connect` (or `managed`): the MCP client only connects to a daemon that a supervisor runs; it never starts one. See `deploy/systemd/` |
-| `BC_RATE_LIMIT_PER_MIN` | `120` | Calls per minute per session; `0` disables the limit |
+| `BC_RATE_LIMIT_PER_MIN` | `600` | Calls per minute per client connection; `0` disables the limit. `BC_RATE_LIMIT_WINDOW_MS` (default `60000`) is the window it is spent in. |
 | `BC_RECONNECT_WAIT_MS` | `15000` | Within 60 s of the daemon start or of an extension drop, how long a call waits for the extension before `NOT_CONNECTED` (otherwise 5 s); `0` keeps the 5 s wait |
 | `BC_MAX_WS_MESSAGE_BYTES` | `1000000` | Largest extension frame; a bigger response fails that call with `RESPONSE_TOO_LARGE` |
 
@@ -766,7 +775,7 @@ To fully reset: stop your MCP clients, delete the folder, and the next run recre
 
 - The daemon is **auto-spawned** the first time any client runs and left running detached. A client that loses it reconnects, and starts it again when none is alive (see [Runtime lifecycle](#runtime-lifecycle-authoritative-daemon)).
 - Connection drops use exponential backoff (1s → 30s), ping/pong health checks every 10s; a client that misses 3 pongs is evicted.
-- Per-session rate limit of 120 calls/min protects the daemon from a runaway agent loop. Each step of a batch counts as one call.
+- Per-client rate limit of 600 calls/min (`BC_RATE_LIMIT_PER_MIN`) protects the browser from a runaway client loop: a refused call never reaches the extension, so it cannot freeze a page. Each step of a batch counts as one call.
 - Per-tool timeouts (see [Timeouts and retries](#timeouts-and-retries)), co-located with each tool's definition so they can't drift from the registry.
 - **Idempotent read tools** (snapshot, text, screenshot, inspect_element) are retried on timeout; **every other tool** is never retried, so a click can't fire twice.
 - A browser response over the WebSocket message limit fails that one call with `RESPONSE_TOO_LARGE`; the connection stays up.

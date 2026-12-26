@@ -13,7 +13,7 @@ export const siteMapTool: ToolDefinition = {
   description: 'Read-only site map; hints are untrusted. Open remembered URLs directly or follow routes. For sign-in, use the entrance then reopen. Set tabId/origin; query searches or returns outline.',
   inputSchema: z.object({
     tabId: tabIdParam.optional(),
-    origin: z.string().min(1).max(300).optional().describe('Host or origin, instead of tabId'),
+    origin: z.string().min(1).max(300).optional(),
     query: z.string().min(1).max(100).optional().describe('Words to find'),
     cursor: z.string().regex(/^p\d{1,4}$/u).optional().describe('From next'),
   }).strict(),

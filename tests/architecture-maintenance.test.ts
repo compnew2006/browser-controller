@@ -107,7 +107,26 @@ describe('maintenance quality gates', () => {
       lint: expect.any(String),
       'test:coverage': expect.any(String),
       'security:audit': expect.any(String),
+      'arch:cycles': expect.any(String),
     }));
+  });
+
+  it('keeps the unused-symbol checks on in the compiler that owns them', () => {
+    // ESLint deliberately turns `no-unused-vars` off for TypeScript ("the
+    // TypeScript compiler owns symbol and type validation"), so these two
+    // compiler flags are the ONLY thing that catches an unused local or an
+    // unused parameter in the `mcp-server/src` program. They do NOT catch an
+    // export nobody imports: `noUnusedLocals` ignores exported declarations,
+    // so `getSessionPolicy` (mcp-server/src/tools/session-mode.ts:27) passes
+    // the gate silently, as no module imports it today. This test exists so
+    // the gate cannot be removed silently: it fails the moment somebody turns
+    // a flag off or repoints the build away from this tsconfig.
+    const tsconfig = readJson('mcp-server/tsconfig.json');
+    expect(tsconfig.compilerOptions.noUnusedLocals).toBe(true);
+    expect(tsconfig.compilerOptions.noUnusedParameters).toBe(true);
+    const pkg = readJson('package.json');
+    expect(pkg.scripts.build).toContain('-p mcp-server/tsconfig.json');
+    expect(pkg.scripts.typecheck).toContain('-p mcp-server/tsconfig.json');
   });
 
   it('enforces the quality and security commands in CI', () => {
@@ -115,5 +134,6 @@ describe('maintenance quality gates', () => {
     expect(ci).toContain('npm run lint');
     expect(ci).toContain('npm run test:coverage');
     expect(ci).toContain('npm run security:audit');
+    expect(ci).toContain('npm run arch:cycles');
   });
 });

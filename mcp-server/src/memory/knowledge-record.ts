@@ -3,7 +3,7 @@ import { knowledgeEntrySchema, knowledgeTimestampSchema } from './knowledge-entr
 import { canonicalOrigin } from './policy.js';
 import { ERROR_CODES } from '../core/error-codes.js';
 
-export const relatedSiteSchema = z.object({
+const relatedSiteSchema = z.object({
   origin: z.string().max(2048).refine((value) => canonicalOrigin(value) === value),
   relationship: z.enum(['same_product', 'staging_for', 'production_for', 'other']),
   source: knowledgeEntrySchema.shape.source,
@@ -11,14 +11,6 @@ export const relatedSiteSchema = z.object({
   observedAt: knowledgeTimestampSchema.nullable(),
 }).strict();
 const relatedSitesSchema = z.array(relatedSiteSchema).max(20);
-
-const relatedSiteProposalSchema = relatedSiteSchema.omit({ attestation: true });
-
-export function createRelatedSiteProposal(value: unknown): z.infer<typeof relatedSiteSchema> {
-  const result = relatedSiteProposalSchema.safeParse(value);
-  if (!result.success || result.data.source === 'owner_statement') throw new Error('Invalid related site proposal');
-  return { ...result.data, attestation: 'declared' };
-}
 
 const recordSchema = z.object({
   schemaVersion: z.literal(1),

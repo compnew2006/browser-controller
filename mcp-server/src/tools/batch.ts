@@ -7,6 +7,7 @@ import { prepareToolParams } from './params.js';
 import { BATCH_BUDGET_MS, BATCH_MAX_DELAY_MS, BATCH_MAX_STEPS, BATCH_MAX_OUTPUT_CHARS, NOT_BATCHABLE, NO_DEFAULT_TAB, TAB_OR_ORIGIN } from './batch-limits.js';
 import { noteOwnedTab, sessionGate } from './session-mode.js';
 import { ERROR_CODES, formatError } from '../core/error-codes.js';
+import { RATE_LIMITED_PATTERN } from '../core/rate-limit.js';
 
 /**
  * Resolve a sibling tool by name. tools/registry.ts installs the map at load;
@@ -21,7 +22,6 @@ export function useToolRegistry(resolve: (name: string) => ToolDefinition | unde
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const RATE_LIMITED = /Rate limit exceeded.*Retry in ~(\d+)s/;
 const MAX_RATE_RETRIES = 3;
 
 /** What {@link untilDeadline} returns when the batch budget ends first. */
@@ -62,7 +62,7 @@ async function runStep(def: ToolDefinition, host: ToolHost, params: Record<strin
     try {
       return await def.handler(host, stepParams);
     } catch (err) {
-      const m = RATE_LIMITED.exec(err instanceof Error ? err.message : String(err));
+      const m = RATE_LIMITED_PATTERN.exec(err instanceof Error ? err.message : String(err));
       if (!m || attempt >= MAX_RATE_RETRIES) throw err;
       const waitMs = (Number(m[1]) + 1) * 1000;
       if (Date.now() + waitMs > deadline) throw err;
@@ -272,16 +272,20 @@ const freezePreflightSchema = z.object({
 export const batchTool: ToolDefinition = {
   name: 'browser_batch',
   summary: 'Run up to 50 browser actions in one call',
-  description: 'Run up to 50 {tool,params} calls in order. Stops on failure unless onError=continue; fills missing step tabIds except browser_tabs. Each step returns its result.',
+  description: 'Run up to 50 {tool,params} calls in order. Stops on failure unless onError=continue; fills missing step tabIds except browser_tabs. Each step returns its result; a step may pass settle:none.',
   inputSchema: z.object({
     tabId: tabIdParam.optional(),
-    maxChars: z.number().int().min(1_000).max(500_000).optional().describe('Cap on the batch\'s whole text; later steps are cut past it (default 120000)'),
-    onError: z.enum(['stop', 'continue']).optional().describe('What a failing step does: stop the batch (default) or run the rest and report every failure'),
-    timings: z.boolean().optional().describe('Include step and batch timings'),
+    maxChars: z.number().int().min(1_000).max(500_000).optional().describe('Cap on the batch\'s text; later steps are cut past it (default 120000)'),
+    onError: z.enum(['stop', 'continue']).optional().describe('stop the batch (default) or run the rest and report every failure'),
+    timings: z.boolean().optional(),
     preflight: z.record(z.string(), z.unknown()).optional().describe('Caller evidence: kind, frozenColumns, mergedColumns, evidence; not a live check.'),
     actions: z
       .array(z.object({
         tool: z.string(),
+        // The step's own params: the tool's own schema validates them, so a
+        // step takes the same parameters a direct call takes — `settle` among
+        // them (spec 012, FR-009). The extension applies the batch rule: the
+        // first step and a step that navigated keep the default settle.
         params: z.record(z.string(), z.unknown()).optional(),
       }).strict())
       .min(1)

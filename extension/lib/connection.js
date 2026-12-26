@@ -8,9 +8,13 @@
 import {
   tabLocks,
   tabControl,
-  loadSessionState,
+  whenSessionStateLoaded,
 } from './state.js';
-import { hideLockShield, clearAgentCursor, restoreTaskLockShields } from './overlay.js';
+import {
+  hideLockShield, clearAgentCursor, restoreTaskLockShields, restoreUserControlShields,
+} from './overlay.js';
+import { resendUserControlEvents } from './user-control-events.js';
+import { publicUserControl, serializeUserControlState, userControlFor } from './user-control.js';
 import { adoptDaemonInstance as resetDaemonInstanceState } from './daemon-instance.js';
 import { buildExtensionHelloAck, OLDER_DAEMON_REASON, validateDaemonHello } from './protocol.js';
 import { daemonWebSocketUrl, isDaemonListening, withTimeout } from './connection-transport.js';
@@ -47,10 +51,8 @@ let portFromUser = false;
 /** HTTP status of the last /pair call (0 = daemon unreachable). */
 let lastPairStatus = 0;
 // Zero-touch pairing (`npm run setup:pairing`): a native messaging host hands
-// over the enrollment secret from ~/.browser-controller. Chrome lets only the
-// extension IDs in the host manifest start it, so the secret stays
-// out-of-band (never over the daemon's HTTP channel). Spawning it costs a
-// process, so it is asked at most once per NATIVE_PAIR_RETRY_MS.
+// over the enrollment secret out-of-band (only manifest-listed extension IDs
+// can start it; never over the daemon's HTTP channel), at most once per retry window.
 const NATIVE_PAIRING_HOST = 'com.browser_controller.pairing';
 const NATIVE_PAIR_RETRY_MS = 30000;
 let nativePairAt = 0;
@@ -101,10 +103,8 @@ export function requestVaultUi(payload) {
 
 /**
  * Auto-pair: fetch the daemon's auth token over localhost. The background
- * service worker can fetch() (it has host_permissions for 127.0.0.1:7225), and
- * it MUST own this — the popup only exists while open, but the WS connection is
- * driven by the background at startup and via the keepalive alarm. Returns the
- * token, or '' if the daemon isn't up yet (caller retries via reconnect loop).
+ * worker MUST own this — the popup only exists while open. Returns the token,
+ * or '' if the daemon isn't up yet (caller retries via reconnect loop).
  */
 async function autoPairToken() {
   if (!enrollmentSecret) {
@@ -215,10 +215,13 @@ export async function initConnection() {
 
   // Restore lock ownership + fallbacks BEFORE connecting: lock routing must see
   // the real ownership when the first call arrives (architecture: MV3 state persistence).
-  await loadSessionState();
+  await whenSessionStateLoaded();
   // Task shield leases survive worker suspension. Reinstall their page overlays
   // before the daemon can send another step or the user can resume task control.
   await restoreTaskLockShields();
+  // Takeover records survive too, but their UI registry did not: rebuild the
+  // pill/notch in the correct phase so Done works and the gate stays honest.
+  await restoreUserControlShields();
 
   chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: KEEPALIVE_INTERVAL_MIN });
   chrome.alarms.onAlarm.addListener((alarm) => {
@@ -242,9 +245,10 @@ export async function initConnection() {
  * agent session of the old one is gone and its locks are stale: release them,
  * forget the control entries and take the shields down. The adopted instance is
  * persisted with the locks. A hello with no instance id changes nothing.
- * Returns how many locks were released.
+ * Returns how many locks were released (awaited: takeover clearing
+ * completes before the hello ack and resend).
  * @param {string|undefined} instanceId
- * @returns {number}
+ * @returns {Promise<number>}
  */
 export function adoptDaemonInstance(instanceId) {
   return resetDaemonInstanceState(instanceId, broadcastStatus);
@@ -335,14 +339,9 @@ export async function connect() {
 
     socket.onerror = () => {
       if (ws !== socket) return;
-      // Do NOT flip the badge to red ('error') here. ws.onerror fires on every
-      // transient connection failure — most commonly during daemon restart, MV3
-      // service-worker recycle, or the first attempt of an exponential-backoff
-      // reconnect sequence. Flagging it as a hard error makes a benign, self-
-      // healing retry look like the extension is broken (red "!" badge).
-      // `ws.onclose` fires right after this and owns the state transition:
-      // it sets the disconnected (grey) badge and schedules a reconnect. We only
-      // stash the reason so the popup can show "why" if the user inspects it.
+      // Do NOT flip the badge to red ('error') here: ws.onerror fires on every
+      // transient failure (daemon restart, worker recycle, backoff retry), and
+      // `ws.onclose` right after owns the state transition. Only stash the reason.
       connected = false;
       lastError = `Connection refused on port ${wsPort}`;
       // No updateBadge('error'), no broadcastStatus — onclose handles both.
@@ -368,6 +367,12 @@ export async function connect() {
             refuseDaemon(socket, 'Daemon authentication failed. Check the local pairing and restart the daemon.');
             return;
           }
+          // Only a proven daemon may cause adoption, completed BEFORE the
+          // ack: no old-daemon frames, no uncleared takeover record.
+          clearTimeout(handshakeTimeout);
+          handshakeTimeout = null;
+          await adoptDaemonInstance(msg.instanceId);
+          if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
           const acknowledgement = buildExtensionHelloAck(chrome.runtime.getManifest().version, browserIdentity, {
             clientNonce,
             instanceId: msg.instanceId,
@@ -380,11 +385,7 @@ export async function connect() {
           socket.send(JSON.stringify(acknowledgement));
           acknowledged = true;
           daemonAuthenticated = true;
-          // Only a proven daemon may cause state adoption or vault negotiation.
-          adoptDaemonInstance(msg.instanceId);
           vaultChannel.setSupported(msg.capabilities.includes('credential-vault-v1'));
-          clearTimeout(handshakeTimeout);
-          handshakeTimeout = null;
           connected = true;
           reconnectAttempts = 0;
           connectedSince = Date.now();
@@ -392,6 +393,8 @@ export async function connect() {
           updateBadge('connected');
           broadcastStatus('Connected');
           vaultChannel.sendProtectionState();
+          // Unacked userControl frames resend; live takeovers reconcile.
+          resendUserControlEvents();
           return;
         }
         if (!daemonAuthenticated) {
@@ -405,7 +408,9 @@ export async function connect() {
         if (vaultChannel.handleMessage(msg)) return;
         if (messageHandler) await messageHandler(msg);
       } catch (err) {
-        console.error('[BrowserController] Message error:', err);
+        // Name + message explicitly: Chrome's extension-errors UI renders a
+        // DOMException object as "[object DOMException]", losing both.
+        console.error(`[BrowserController] Message error: ${err?.name || 'Error'}: ${err?.message || String(err)}`);
         // Audit C4/6d: a throw inside handleMessage (e.g. bad params, a handler
         // bug) used to leave the daemon hanging until its timeout. Reply with
         // an explicit error so the agent gets an actionable message fast.
@@ -491,6 +496,8 @@ export function buildStatusPayload(message, tabs) {
     tabLocks: tabLocks.snapshot(),
     // Open-tab snapshot so the popup renders a Pin dropdown per tab without a second round-trip (undefined = empty; see updateUI).
     tabs: tabs || [],
+    // Live takeovers: the popup's return-control fallback renders from this.
+    userControls: serializeUserControlState().records.map(publicUserControl),
     taskQuestions: pendingTaskQuestions(), // questions a task waits on (Design §5): the popup renders them as cards outside the shielded tab
     taskStatus: taskStatusList(), // the daemon's latest task list (FR-018): the popup renders Tasks/Evidence from it
     statusMessage: message || null,
@@ -499,13 +506,10 @@ export function buildStatusPayload(message, tabs) {
 
 /**
  * Tabs for the popup's Open Tabs panel: every tab of the current window, then
- * any tab in ANOTHER window that is locked or agent-controlled (flagged
- * `otherWindow`) — an agent often works in a window the popup wasn't opened
- * from, and such a tab must not be invisible. Each tab carries its lock owner
- * (`lockedBy`) and the agent currently acting on it (`controlledBy`: session,
- * name, running/idle; no lock needed) so a driven tab is not shown as "free".
- * The agent-facing `browser_tabs list` (handleTabs) reports the same two facts
- * more compactly: bare session ids, controlledBy only for OTHER sessions.
+ * any tab in ANOTHER window that is locked, agent-controlled, or user-held
+ * (flagged `otherWindow`) — such a tab must not be invisible. Each tab carries
+ * `lockedBy`, `controlledBy` (session, name, running/idle) and `userControl`,
+ * so a driven or user-held tab is never shown as "free".
  */
 export async function getOpenTabs() {
   try {
@@ -514,19 +518,23 @@ export async function getOpenTabs() {
       chrome.tabs.query({}),
     ]);
     const here = new Set(current.map((t) => t.id));
-    const row = (t, otherWindow) => ({
-      id: t.id,
-      url: t.url,
-      title: t.title,
-      active: t.active,
-      lockedBy: tabLocks.owner(t.id) || null,
-      controlledBy: tabControl.controller(t.id) || null,
-      ...(otherWindow ? { otherWindow: true } : {}),
-    });
+    const row = (t, otherWindow) => {
+      const uc = userControlFor(t.id);
+      return {
+        id: t.id,
+        url: t.url,
+        title: t.title,
+        active: t.active,
+        lockedBy: tabLocks.owner(t.id) || null,
+        controlledBy: tabControl.controller(t.id) || null,
+        userControl: uc ? publicUserControl(uc) : null,
+        ...(otherWindow ? { otherWindow: true } : {}),
+      };
+    };
     const elsewhere = all
       .filter((t) => !here.has(t.id))
       .map((t) => row(t, true))
-      .filter((r) => r.lockedBy || r.controlledBy);
+      .filter((r) => r.lockedBy || r.controlledBy || r.userControl);
     return [...current.map((t) => row(t, false)), ...elsewhere];
   } catch {
     return [];

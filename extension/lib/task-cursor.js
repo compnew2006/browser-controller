@@ -78,3 +78,31 @@ export function taskCursorActiveForTab(tabId) {
   const taskId = taskCursorCallTabs.get(tabId);
   return taskId !== undefined && taskCursorTasks.has(taskId);
 }
+
+/** chrome.storage.local key of the popup's "Show agent cursor" switch. */
+export const AGENT_CURSOR_KEY = 'agentCursor';
+
+/**
+ * The agent cursor is opt-in (popup → Settings): its glide holds mouse
+ * actions up to 150 ms on a visible tab. Read per action, so the switch applies
+ * at once; off when the setting can't be read.
+ *
+ * The stored value is tri-state, and the three states mean different things.
+ * The popup switch is the only writer (it writes only on a change), so a
+ * stored `false` is an explicit opt-out and a missing key is "never touched":
+ * - `true`: on everywhere, as before.
+ * - `false`: the user turned it off — task mode must not override that.
+ * - missing: never set — a running task turns it on for its own calls only
+ *   (Gap D), through the router's per-call task context; a plain call stays off.
+ */
+export async function agentCursorEnabled(tabId) {
+  let stored;
+  try {
+    stored = (await chrome.storage.local.get(AGENT_CURSOR_KEY))?.[AGENT_CURSOR_KEY];
+  } catch {
+    return false;
+  }
+  if (stored === true) return true;
+  if (stored === false) return false;
+  return taskCursorActiveForTab(tabId);
+}

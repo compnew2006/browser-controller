@@ -34,6 +34,19 @@ let attachFails = false;
 const { handleLogs } = await import('../extension/handlers/logs.js');
 const { networkByTab, getTabBuffer, dropTabState } = await import('../extension/lib/state.js');
 const { detachCdp } = await import('../extension/lib/cdp-session.js');
+const { beginTakeover, markUserControl, beginResume, finishTakeover, forgetUserControl } =
+  await import('../extension/lib/user-control.js');
+
+function takeControl(tabId = TAB) {
+  const begun = beginTakeover(tabId, { sessionId: 's1' })!;
+  return markUserControl(tabId, begun.takeoverId)!;
+}
+function finishControl(tabId = TAB) {
+  const record = beginTakeover(tabId, { sessionId: 's1' })!;
+  beginResume(tabId, record.takeoverId);
+  return finishTakeover(tabId, record.takeoverId)!;
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const str = (value: string) => ({ type: 'string', value });
 const frame = (functionName: string, lineNumber: number) => ({ functionName, url: APP, lineNumber, columnNumber: 2 });
@@ -42,6 +55,7 @@ const push = (entry: Record<string, unknown>) => getTabBuffer(networkByTab, TAB)
 const lines = (text: string) => text.split('\n');
 
 beforeEach(async () => {
+  forgetUserControl(TAB);
   dropTabState(TAB);
   await detachCdp(TAB);
   sent.length = 0;
@@ -286,5 +300,89 @@ describe('browser_logs requestId detail', () => {
     await expect(handleLogs({ tabId: TAB, requestId: 'r1', clear: true })).rejects.toThrow(/^INVALID_ARGUMENT: clear/);
     await expect(handleLogs({ tabId: TAB, kind: 'console', bodies: true })).rejects.toThrow(/^INVALID_ARGUMENT: bodies/);
     await expect(handleLogs({ tabId: TAB, kind: 'console', requestId: 'r1' })).rejects.toThrow(/^INVALID_ARGUMENT: requestId/);
+  });
+});
+
+describe('browser_logs during user control (Task 3 fix I1)', () => {
+  it('body capture neither fetches nor stores bodies from the user-control window, and resumes after Done', async () => {
+    await handleLogs({ tabId: TAB, kind: 'network', bodies: true });
+    const now = Date.now();
+    // Completed strictly before the takeover begins: exclusion windows are
+    // inclusive at startedAt (fail closed), so an entry stamped in the same
+    // millisecond as the takeover is withheld at read time (NOT_FOUND).
+    push({ id: '50', method: 'POST', url: 'https://api.test/login', status: 200, type: 'xmlhttprequest', durationMs: 10, timestamp: now - 1_000 });
+    bodies.cUser = '{"session":"USER-WINDOW-SECRET"}';
+    takeControl();
+    emit({ tabId: TAB }, 'Network.requestWillBeSent', { requestId: 'cUser', request: { url: 'https://api.test/login', method: 'POST' }, wallTime: now / 1000, type: 'XHR' });
+    emit({ tabId: TAB }, 'Network.responseReceived', { requestId: 'cUser', response: { status: 200, mimeType: 'application/json' } });
+    emit({ tabId: TAB }, 'Network.loadingFinished', { requestId: 'cUser', encodedDataLength: 40 });
+    await sleep(20);
+    expect(sent.filter(([, m]) => m === 'Network.getResponseBody')).toEqual([]);
+    finishControl();
+    const during = await handleLogs({ tabId: TAB, requestId: 'r50' }) as any;
+    expect(during.text).not.toContain('USER-WINDOW-SECRET');
+    expect(during.request.responseBody?.text).toBeUndefined();
+    // Capture resumes cleanly after Done: a fresh request's body is kept again.
+    // Its start (timestamp - duration) must fall after Done, not inside the window.
+    const later = Date.now() + 100;
+    push({ id: '51', method: 'POST', url: 'https://api.test/after', status: 200, type: 'xmlhttprequest', durationMs: 10, timestamp: later });
+    bodies.cAfter = '{"ok":true}';
+    emit({ tabId: TAB }, 'Network.requestWillBeSent', { requestId: 'cAfter', request: { url: 'https://api.test/after', method: 'POST' }, wallTime: later / 1000, type: 'XHR' });
+    emit({ tabId: TAB }, 'Network.responseReceived', { requestId: 'cAfter', response: { status: 200, mimeType: 'application/json' } });
+    emit({ tabId: TAB }, 'Network.loadingFinished', { requestId: 'cAfter', encodedDataLength: 12 });
+    await sleep(20);
+    const after = await handleLogs({ tabId: TAB, requestId: 'r51' }) as any;
+    expect(after.request.responseBody).toMatchObject({ text: '{"ok":true}' });
+  });
+
+  it('refuses to start or stop body capture during user control (suspend, not teardown)', async () => {
+    takeControl();
+    await expect(handleLogs({ tabId: TAB, kind: 'network', bodies: true }))
+      .rejects.toThrow(/^USER_IN_CONTROL: The user is controlling tab 11\./);
+    finishControl();
+    const started = await handleLogs({ tabId: TAB, kind: 'network', bodies: true }) as any;
+    expect(started.bodyCapture.active).toBe(true);
+    takeControl();
+    await expect(handleLogs({ tabId: TAB, kind: 'network', bodies: false }))
+      .rejects.toThrow(/^USER_IN_CONTROL: The user is controlling tab 11\./);
+    finishControl();
+    const still = await handleLogs({ tabId: TAB, kind: 'network' }) as any;
+    expect(still.bodyCapture.active).toBe(true);
+    const stopped = await handleLogs({ tabId: TAB, kind: 'network', bodies: false }) as any;
+    expect(stopped.bodyCapture.active).toBe(false);
+  });
+
+  it('console replay after Done withholds entries logged during the user-control window', async () => {
+    const record = takeControl();
+    await sleep(5);
+    const finished = finishControl();
+    replay = [
+      ['Runtime.consoleAPICalled', { type: 'log', timestamp: record.startedAt - 5_000, args: [str('before')] }],
+      ['Runtime.consoleAPICalled', { type: 'log', timestamp: record.startedAt + 1, args: [str('during-secret')] }],
+      ['Runtime.consoleAPICalled', { type: 'error', timestamp: finished.finishedAt! - 1, args: [str('during-error')] }],
+      ['Runtime.consoleAPICalled', { type: 'log', timestamp: finished.finishedAt! + 5_000, args: [str('after')] }],
+    ];
+    const res = await handleLogs({ tabId: TAB, kind: 'console' }) as any;
+    expect(res.messages.map((m: any) => m.text)).toEqual(['before', 'after']);
+    expect(res.text).not.toContain('during');
+  });
+});
+
+describe('browser_logs network read-time exclusion (Fix 2 round 1)', () => {
+  it('withholds buffered entries that started/completed in a window or have no established start after it', async () => {
+    const record = takeControl();
+    await sleep(5);
+    const finished = finishControl();
+    // Entries as a pre-load capture race could have stored them.
+    push({ id: '60', method: 'GET', url: 'https://app.test/before', status: 200, type: 'xmlhttprequest', timestamp: record.startedAt - 4_000, durationMs: 10 });
+    push({ id: '61', method: 'POST', url: 'https://app.test/login-secret', status: 200, type: 'xmlhttprequest', timestamp: finished.finishedAt! + 4_000, durationMs: finished.finishedAt! + 4_000 - (record.startedAt + 1) });
+    push({ id: '62', method: 'GET', url: 'https://app.test/unknown-start-secret', status: 200, type: 'xmlhttprequest', timestamp: finished.finishedAt! + 5_000 });
+    push({ id: '63', method: 'GET', url: 'https://app.test/after', status: 200, type: 'xmlhttprequest', timestamp: finished.finishedAt! + 6_000, durationMs: 10 });
+    const res = await handleLogs({ tabId: TAB, kind: 'network', all: true }) as any;
+    expect(res.requests.map((r: any) => r.id)).toEqual(['60', '63']);
+    expect(res.text).not.toContain('secret');
+    await expect(handleLogs({ tabId: TAB, requestId: 'r61' })).rejects.toThrow(/^NOT_FOUND: request r61/);
+    await expect(handleLogs({ tabId: TAB, requestId: 'r62' })).rejects.toThrow(/^NOT_FOUND: request r62/);
+    expect((await handleLogs({ tabId: TAB, requestId: 'r63' }) as any).request.url).toContain('/after');
   });
 });

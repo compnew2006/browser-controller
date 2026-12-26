@@ -44,7 +44,11 @@ JS/Dialogs: browser_evaluate (CDP), browser_fetch_many (many pages of one site i
 Debug: browser_logs (console + network, per-tab buffers), browser_mock (tab-scoped Fetch rules)
 Safety: browser_safety (allow, ask or block for submit, delete and upload actions and for browser_evaluate; per site or as the default), browser_vault (private credential vault: status, list, unlock, save_login or fill; the owner approves a site once)
 Memory: browser_memory (read-only notes on the tab's site: language, search, login, common controls, a form's shape, visits), browser_memory_policy (owner-confirmed enable, disable, exclude, include, inspect, export, delete and map_* actions), browser_site_map (read-only map of one site in this profile: remembered pages and controls)
-Tasks: browser_task_start (plan a goal into verified steps and run it in the background), browser_task_status (state, step outcomes, evidence, pending questions and the evidence report), browser_task_cancel (fail a planned or paused task), browser_task_answer (answer a pending question and resume the task), browser_task_resume (resume a task paused for login: re-check the page, then continue from the same step)
+Tasks: browser_task_start (plan a goal into verified steps and run it in the background), browser_task_status (state, step outcomes, evidence, pending questions and the evidence report), browser_task_cancel (fail a planned or paused task), browser_task_answer (answer a pending question and resume the task), browser_task_resume (resume a task paused for login or paused-user-control: re-check the page, then continue from the same step)
+
+## User-control takeover
+
+With the manual-input shield on, the user clicks an empty area of the shielded page (or the pill) to take control; the owning agent is frozen and gets `USER_IN_CONTROL` for any act/observe call on that tab (other sessions: `TAB_LOCKED`). Wait with `browser_wait {tabId, until:"user-done"}`, then take a fresh snapshot — never assume what the user changed. Done is the page notch, or Return control in the side panel; the shield is restored before the agent continues. Tasks pause as `paused-user-control` and auto-resume after Done. Note that an idle MCP client is not guaranteed to wake on Done, so the wait/list metadata is the discovery path. Still 28 tools — no takeover tool.
 
 ## browser_evaluate
 

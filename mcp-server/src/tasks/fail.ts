@@ -19,11 +19,11 @@
  *   already ran `ok`, so rewriting the fill's result as a failure would
  *   claim the fill never happened.
  *
- * Both saves go through `saveTaskUnlessCancelled`: a cancel landing from
- * another process throws `TaskCancelledExternally` instead of letting the
- * failure overwrite the cancellation.
+ * Both saves go through `saveTaskUnlessPausedOrCancelled`: a cancel or a user-control
+ * pause landing from another process throws instead of letting the
+ * failure overwrite it.
  */
-import { saveTaskUnlessCancelled } from './cancel-guard.js';
+import { saveTaskUnlessPausedOrCancelled } from './user-control.js';
 import type { Task, TaskStep } from './types.js';
 
 /** Fail one step (and so the task) with the detail as evidence, and save the record. */
@@ -38,7 +38,7 @@ export async function failStep(
   step.result = { status, detail };
   task.evidence.push(`step ${index + 1} (${step.tool}): ${status} — ${detail}`);
   task.state = 'failed';
-  await saveTaskUnlessCancelled(task, tasksDir);
+  await saveTaskUnlessPausedOrCancelled(task, tasksDir);
 }
 
 /**
@@ -49,5 +49,5 @@ export async function failStep(
 export async function failTask(task: Task, detail: string, tasksDir?: string): Promise<void> {
   task.state = 'failed';
   task.evidence.push(`failed: ${detail}`);
-  await saveTaskUnlessCancelled(task, tasksDir);
+  await saveTaskUnlessPausedOrCancelled(task, tasksDir);
 }

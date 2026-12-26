@@ -548,14 +548,14 @@ Evidence column: `D` = purpose taken from the doc comment in the source; `R` = p
 
 | line | kind | symbol | purpose | ev |
 |---:|---|---|---|---|
-| 20 | function | agentCursorEnabled (exp, async) | The agent cursor is opt-in (popup → Settings): its glide holds every mouse action ~200–350 ms on a visible tab. … | D |
+| 20 | function | agentCursorEnabled (exp, async) | The agent cursor is opt-in (popup → Settings): its glide holds mouse actions up to 150 ms on a visible tab. … | D |
 | 43 | function | showLockShield (exp, async) | Lock-shield: a full-viewport translucent frame with a blue inner glow, shown // only while an agent tool call runs on … | D |
 | 47 | object-function | func | ~ func | N |
 | 63 | const-function | block | ~ block | N |
 | 128 | function | hideLockShield (exp, async) | ~ hide lock shield | N |
 | 132 | object-function | func | ~ func | N |
 | 159 | function | setAgentCursorHidden (exp, async) | Hide or restore the agent cursor (lib/page-DOM.js) around a screenshot, so it never covers what the agent is looking at. … | D |
-| 165 | object-function | func | `const el = document.getElementById('__bc-agent-cursor');` | B |
+| 165 | object-function | func | `const el = document.querySelector('[data-bc-cursor]');` | B |
 
 ## extension/lib/page-dom.js
 

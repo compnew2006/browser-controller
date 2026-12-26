@@ -160,7 +160,9 @@ describe('website memory in the real daemon', () => {
 
   it('survives a corrupt policy file: the call works and nothing is captured', async () => {
     fs.mkdirSync(path.join(stateDir, 'memory'), { recursive: true });
-    fs.writeFileSync(path.join(stateDir, 'memory', 'policy.json'), '{broken');
+    // Explicit mode: under a group-writable umask the file would be refused as
+    // unreadable, and the case would pass while testing something else.
+    fs.writeFileSync(path.join(stateDir, 'memory', 'policy.json'), '{broken', { mode: 0o600 });
     await boot(observingExtension(PUBLIC_SNAPSHOT));
     const reply = await client.call('browser_navigate', { url: URL_PUBLIC });
     expect(reply.success).toBe(true);

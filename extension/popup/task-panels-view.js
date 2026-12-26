@@ -14,6 +14,9 @@
  * (waiting/confirmed), never as the report. Nothing here invents steps,
  * numbers, or outcomes: a task with no report shows "No report yet", and
  * an empty list shows "No tasks yet".
+ * A task the user holds by takeover (paused-user-control) also carries
+ * the same return-control action as the Tabs panel, from the status
+ * payload's live userControls.
  */
 import { escapeHtml } from './open-tabs-view.js';
 
@@ -26,6 +29,7 @@ export function taskStateLabel(state) {
     case 'running': return 'Running';
     case 'paused-question': return 'Waiting for answer';
     case 'paused-login': return 'Waiting for login';
+    case 'paused-user-control': return 'Paused — you control the tab';
     case 'planned': return 'Planned';
     case 'done': return 'Done';
     case 'failed': return 'Failed';
@@ -52,28 +56,79 @@ export function tasksFromQuestions(questions) {
 }
 
 /**
+ * Tasks paused because the user holds their tab, from the status payload's
+ * userControls. A takeover without a taskId is a tab row only — no task is
+ * invented for it. One entry per task, first takeover wins.
+ */
+export function tasksFromUserControls(userControls) {
+  if (!Array.isArray(userControls)) return [];
+  const byTask = new Map();
+  for (const uc of userControls) {
+    if (!uc || typeof uc.taskId !== 'string' || !uc.taskId || byTask.has(uc.taskId)) continue;
+    byTask.set(uc.taskId, {
+      taskId: uc.taskId,
+      state: 'paused-user-control',
+      tabId: uc.tabId,
+      takeoverId: uc.takeoverId,
+      phase: uc.phase,
+      agentName: uc.agentName,
+    });
+  }
+  return [...byTask.values()];
+}
+
+function heldRow(task) {
+  const badge = task.phase === 'resuming' ? 'Returning control…'
+    : task.phase === 'takeover-pending' ? 'Handing control to you…'
+    : 'Paused — you control the tab';
+  const disabled = task.phase === 'resuming' ? ' disabled' : '';
+  return `<div class="task-row">
+        <span class="task-state" data-state="${escapeHtml(task.state)}">${escapeHtml(badge)}</span>
+        <span class="task-name">Task ${escapeHtml(task.taskId)}</span>
+        <span class="task-waiting">Paused on tab ${escapeHtml(task.tabId)} while you control it. Press Done on the page notch, or return control here; the task then resumes.</span>
+        <button class="btn-mini" data-action="returnUserControl" data-tab="${escapeHtml(task.tabId)}" data-takeover="${escapeHtml(task.takeoverId || '')}" title="Hand tab ${escapeHtml(task.tabId)} back to the agent"${disabled}>Return control</button>
+      </div>`;
+}
+
+/**
  * One selectable row per task from the `taskStatus` list: state badge,
  * goal, and its steps with per-step status. A running task is visible
  * with its steps, not only a task waiting on a question. Rows are
  * buttons: selecting one shows its report in the Evidence panel.
+ * A task held by user-control takeover additionally gets its
+ * return-control row (the same action as the Tabs panel) right after
+ * its selectable row; a held task missing from the list (e.g. the
+ * daemon has not pushed it yet) still renders its held row first, so
+ * the return action is never hidden. The second argument is the
+ * selected task id, or — the pre-taskStatus call shape — the
+ * userControls array directly.
  */
-export function renderTaskRows(tasks, selectedTaskId) {
+export function renderTaskRows(tasks, selectedTaskId, userControls = []) {
+  if (Array.isArray(selectedTaskId)) {
+    userControls = selectedTaskId;
+    selectedTaskId = null;
+  }
   const list = (Array.isArray(tasks) ? tasks : []).slice(0, TASK_PANELS_MAX_TASKS);
-  return list
-    .map((task) => {
-      const steps = (Array.isArray(task.steps) ? task.steps : [])
-        .map(
-          (step) => `<span class="task-step" data-status="${escapeHtml(step.status)}">${escapeHtml(String(step.step))} · ${escapeHtml(step.tool)} — ${escapeHtml(step.status)}</span>`,
-        )
-        .join('');
-      const selected = typeof selectedTaskId === 'string' && task.id === selectedTaskId;
-      return `<button type="button" class="task-row" data-action="selectTask" data-task-id="${escapeHtml(task.id)}"${selected ? ' aria-current="true"' : ''}>
+  const held = tasksFromUserControls(userControls);
+  const heldByTask = new Map(held.map((task) => [task.taskId, task]));
+  const listedIds = new Set(list.map((task) => task.id));
+  const heldOnly = held.filter((task) => !listedIds.has(task.taskId)).map(heldRow);
+  const rows = list.flatMap((task) => {
+    const steps = (Array.isArray(task.steps) ? task.steps : [])
+      .map(
+        (step) => `<span class="task-step" data-status="${escapeHtml(step.status)}">${escapeHtml(String(step.step))} · ${escapeHtml(step.tool)} — ${escapeHtml(step.status)}</span>`,
+      )
+      .join('');
+    const selected = typeof selectedTaskId === 'string' && task.id === selectedTaskId;
+    const row = `<button type="button" class="task-row" data-action="selectTask" data-task-id="${escapeHtml(task.id)}"${selected ? ' aria-current="true"' : ''}>
         <span class="task-state" data-state="${escapeHtml(task.state)}">${escapeHtml(taskStateLabel(task.state))}</span>
         <span class="task-name">${escapeHtml(task.goal)}</span>
         <span class="task-steps">${steps}</span>
       </button>`;
-    })
-    .join('');
+    const heldTask = heldByTask.get(task.id);
+    return heldTask ? [row, heldRow(heldTask)] : [row];
+  });
+  return [...heldOnly, ...rows].join('');
 }
 
 /**
@@ -148,11 +203,12 @@ export function renderEvidenceRows(tasks, selectedTaskId, questions, answers) {
 }
 
 /** Rebuild guard, like openTabsSignature: skip re-rendering when nothing changed. */
-export function taskPanelsSignature(questions, answers, tasks, selectedTaskId) {
+export function taskPanelsSignature(questions, answers, tasks, selectedTaskId, userControls = []) {
   return JSON.stringify([
     Array.isArray(questions) ? questions : [],
     Array.isArray(answers) ? answers : [],
     Array.isArray(tasks) ? tasks : [],
     typeof selectedTaskId === 'string' ? selectedTaskId : null,
+    tasksFromUserControls(userControls),
   ]);
 }

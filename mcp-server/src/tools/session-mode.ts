@@ -41,10 +41,6 @@ export function isIsolated(host: ToolHost): boolean {
   return getSessionPolicy(host).isolation === 'isolated';
 }
 
-export function isReadOnly(host: ToolHost): boolean {
-  return getSessionPolicy(host).access === 'read-only';
-}
-
 /**
  * The tools that change something: the page, its data, or the environment.
  *

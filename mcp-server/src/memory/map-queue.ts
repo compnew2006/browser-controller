@@ -20,7 +20,6 @@ import {
   DEDUPE_ENTRIES,
   MAX_GROUP_ENTRIES,
   MAX_PENDING_OPERATIONS,
-  QUEUE_DROP_REASONS,
   type QueueDropReason,
   type QueueGroup,
 } from '../core/bounded-queue.js';
@@ -32,12 +31,10 @@ export const MAP_DEDUPE_ENTRIES = DEDUPE_ENTRIES;
 export const MAP_COMMIT_TIMEOUT_MS = COMMIT_TIMEOUT_MS;
 const MAX_ESTIMATE_HOPS = 5;
 
-export const MAP_DROP_REASONS = QUEUE_DROP_REASONS;
 export type MapDropReason = QueueDropReason;
 
 /** The same bounds under the shared names, so both writers read as one engine. */
 export { MAX_PENDING_OPERATIONS, MAX_GROUP_ENTRIES, DEDUPE_ENTRIES, COMMIT_TIMEOUT_MS };
-export const DROP_REASONS = QUEUE_DROP_REASONS;
 
 /** An owner change (path exclusion, page delete) asks the writer to bring one map in line with the policy. */
 export interface MapSanitizeOp {

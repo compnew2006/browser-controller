@@ -5,9 +5,10 @@
  */
 
 /**
- * One batch step is one daemon call, and the daemon allows 120 calls per 60 s
- * per session (BC_RATE_LIMIT_PER_MIN). 50 steps fit in one window with room to
- * spare for the agent's other calls.
+ * One batch step is one daemon call, and the daemon spends a per-client
+ * budget of BC_RATE_LIMIT_PER_MIN calls per window (600/min by default — see
+ * core/rate-limit.ts). 50 steps fit in one window with room to spare for the
+ * agent's other calls.
  */
 export const BATCH_MAX_STEPS = 50;
 

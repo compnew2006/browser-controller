@@ -15,6 +15,7 @@ import {
   getLostEmulation, clearLostEmulation, clearCdpEmulation, isCdpInUse, ensureViewport,
 } from '../lib/cdp-session.js';
 import { emulationPlan, userAgentMetadataFrom } from '../lib/emulation.js';
+import { assertNotUserControlled } from '../lib/user-control-gate.js';
 
 /** Browser-internal pages refuse a debugger; about:blank is an ordinary page to emulate. */
 function isProtectedUrl(url) {
@@ -116,7 +117,14 @@ export async function clearEmulation(tabId) {
     const plan = emulationPlan(Object.fromEntries(Object.keys(active).map((key) => [key, CLEARED[key]])), active);
     try {
       await withCdp(tabId, async (send) => {
-        for (const [method, args] of plan.commands) await send(method, args);
+        for (const [method, args] of plan.commands) {
+          // Clearing throttling needs no Network.enable (the domain was
+          // enabled when the override was set, and enabling it is observing
+          // setup the user-control CDP gate refuses); the clear itself is
+          // cleanup and passes during user control, e.g. session release.
+          if (method === 'Network.enable') continue;
+          await send(method, args);
+        }
         // Clearing a viewport override on a background tab that was never laid out would leave it 0x0 again.
         if (active.viewport) await ensureViewport(tabId).catch(() => {});
       });
@@ -142,6 +150,8 @@ export async function handleEmulate(params) {
     throw new Error(`INVALID_ARGUMENT: Cannot access protected page (${tab.url}). Tab ${tabId} is a browser-internal page.`);
   }
   if (reset) return resetReport(await clearEmulation(tabId));
+  // Setting/reporting overrides is an agent act; reset above is cleanup.
+  assertNotUserControlled(tabId);
   const lost = getLostEmulation(tabId);
   const userAgentMetadata = params.userAgent ? await realUserAgentMetadata() : undefined;
   const plan = emulationPlan(params, getCdpEmulation(tabId), { userAgentMetadata }); // validates before attaching

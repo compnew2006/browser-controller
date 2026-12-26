@@ -54,62 +54,15 @@ import type { PageSnapshot } from './verify.js';
 import { resultText } from './verify.js';
 import { IDENTIFIER_NAMES, PASSWORD_NAMES } from './session.js';
 
-/** The per-step login-verified constraint the runner records after a matching fill. */
-export function loginVerifiedConstraint(stepIndex: number): string {
-  return `login-verified:step:${stepIndex}`;
-}
-
-/** The per-step login approval constraint a `proceed` answer records. */
-export function loginApprovedConstraint(stepIndex: number): string {
-  return `login-approved:step:${stepIndex}`;
-}
-
-/** The per-step replace approval constraint a `yes` answer records. */
-export function replaceApprovedConstraint(stepIndex: number): string {
-  return `replace-approved:step:${stepIndex}`;
-}
-
-/** Whether the task carries a passing login check for fill step `stepIndex` — verified by the runner, or approved by the user. */
-export function hasLoginCheck(task: Task, stepIndex: number): boolean {
-  return (
-    task.constraints.includes(loginVerifiedConstraint(stepIndex)) ||
-    task.constraints.includes(loginApprovedConstraint(stepIndex))
-  );
-}
-
-/** Whether the user approved proceeding after the check for fill step `stepIndex`. */
-export function hasLoginApproval(task: Task, stepIndex: number): boolean {
-  return task.constraints.includes(loginApprovedConstraint(stepIndex));
-}
-
-/**
- * The account a `proceed` answer approved proceeding as, for fill step
- * `stepIndex` — recorded next to the `login-approved` constraint when the
- * question is answered (`questions.ts`). An empty account means the
- * approval was given while the filled account was unreadable. The
- * approval covers this account only: if the field holds a different
- * account by submit time, the approval no longer applies.
- */
-export function loginApprovedAccountConstraint(stepIndex: number, filledAccount: string | undefined): string {
-  return `login-approved-account:step:${stepIndex}:${filledAccount ?? ''}`;
-}
-
-/**
- * The filled account a recorded `proceed` approval covered — the latest
- * one, when the user approved more than once for the same fill step — or
- * undefined when no approval recorded the account (an approval from
- * before this record existed). An empty string means the approval was
- * given while the filled account was unreadable.
- */
-export function approvedAccountOf(task: Task, stepIndex: number): string | undefined {
-  const prefix = `login-approved-account:step:${stepIndex}:`;
-  let found: string | undefined;
-  for (const constraint of task.constraints) {
-    if (constraint.startsWith(prefix)) found = constraint;
-  }
-  return found === undefined ? undefined : found.slice(prefix.length);
-}
-
+export {
+  approvedAccountOf,
+  hasLoginApproval,
+  hasLoginCheck,
+  loginApprovedAccountConstraint,
+  loginApprovedConstraint,
+  loginVerifiedConstraint,
+  replaceApprovedConstraint,
+} from './login-constraints.js';
 /** Whether this step is a vault fill (`browser_vault {fill}`). */
 export function isVaultFillStep(step: TaskStep): boolean {
   return step.tool === 'browser_vault' && step.params.action === 'fill';

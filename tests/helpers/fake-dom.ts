@@ -140,6 +140,12 @@ export class FakeDocument {
   nodeType = 9;
   title = 'Fixture';
   activeElement: FakeElement | null = null;
+  /**
+   * The page's own answer about its visibility (spec 012, B3): a tab that is
+   * not on screen draws no frames of its own. 'visible' unless a test says
+   * otherwise, the way a tab the user is looking at reports itself.
+   */
+  visibilityState: 'visible' | 'hidden' = 'visible';
   body: FakeElement;
   /** The <html> element: parent of body, so element paths reach the document like a real page. */
   documentElement: FakeElement;

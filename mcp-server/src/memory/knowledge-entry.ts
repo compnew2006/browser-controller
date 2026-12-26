@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { randomUUID } from 'node:crypto';
 
 /** Detection is best effort: passing validation does not prove text has no secret. */
 const suspicious = /(?:password|passwd|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|authorization|cookie|account[_ -]?id|user[_ -]?id|full[_ -]?name|اسم\s+(?:الموظف|الشخص|المستخدم))\s*[:=：]\s*\S+/iu;
@@ -75,48 +74,3 @@ export const knowledgeEntrySchema = z.object({
     context.addIssue({ code: 'custom', message: 'Verified result requires evidence and verification time' });
   }
 });
-
-export type KnowledgeEntry = z.infer<typeof knowledgeEntrySchema>;
-
-/**
- * Untrusted proposals cannot promote their own claims to independently verified evidence.
- * The caller must first assign the ID and system timestamps; this validator does not authenticate them.
- */
-export function validateKnowledgeProposal(value: unknown): KnowledgeEntry {
-  const result = knowledgeEntrySchema.safeParse(value);
-  if (!result.success || result.data.source === 'owner_statement' || result.data.attestation !== 'declared'
-      || result.data.status === 'verified_at_time' || result.data.lastVerifiedAt !== null
-      || result.data.testOutcome === 'passed' || result.data.testOutcome === 'failed') {
-    throw new Error('Invalid site knowledge proposal');
-  }
-  return result.data;
-}
-
-const proposalInputSchema = z.object({
-  category: knowledgeEntrySchema.shape.category,
-  subject: knowledgeEntrySchema.shape.subject,
-  body: knowledgeEntrySchema.shape.body,
-  source: knowledgeEntrySchema.shape.source,
-  sourceReference: knowledgeEntrySchema.shape.sourceReference,
-  observedAt: knowledgeTimestampSchema.nullable().optional(),
-}).strict();
-
-/** Build system-owned fields locally, then validate the normalized untrusted proposal. */
-export function createKnowledgeProposal(input: unknown): KnowledgeEntry {
-  const result = proposalInputSchema.safeParse(input);
-  if (!result.success) throw new Error('Invalid site knowledge proposal');
-  const now = new Date().toISOString();
-  return validateKnowledgeProposal({
-    ...result.data,
-    id: randomUUID(),
-    attestation: 'declared',
-    observedAt: result.data.observedAt ?? null,
-    lastVerifiedAt: null,
-    createdAt: now,
-    updatedAt: now,
-    status: result.data.source === 'historical_record' ? 'historical' : 'unverified',
-    execution: 'unknown',
-    testOutcome: 'not_applicable',
-    relatedIds: [],
-  });
-}

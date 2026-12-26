@@ -3,12 +3,14 @@
  * appends these to a successful tool result, and nothing else uses them.
  */
 import { getOpenDialog, dialogLabel, takeFileChooser } from '../lib/cdp-session.js';
+import { userControlFor } from '../lib/user-control.js';
 
 /**
  * A success on a tab whose JavaScript dialog is open gets the `dialog:` line the input tools
  * give (a navigate whose page calls alert on load, say), unless its text already names the dialog.
  */
 export function withDialogLine(tabId, result) {
+  if (tabId != null && userControlFor(tabId)) return result;
   const open = tabId == null ? null : getOpenDialog(tabId);
   const text = typeof result?.text === 'string' ? result.text : '';
   if (!open || !result || result.success === false || /^dialog: /m.test(text)) return result;
@@ -22,6 +24,7 @@ export function withDialogLine(tabId, result) {
  */
 export function withFileChooserLine(tabId, result) {
   if (tabId == null || !result || result.success === false) return result;
+  if (userControlFor(tabId)) return result; // do not consume the record mid-window
   const chooser = takeFileChooser(tabId);
   if (!chooser) return result;
   const files = chooser.mode === 'selectMultiple' ? 'several files' : 'one file';

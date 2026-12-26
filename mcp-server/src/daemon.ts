@@ -18,11 +18,10 @@
  */
 import net from 'node:net';
 import { ERROR_CODES, formatError } from './core/error-codes.js';
+import { DEFAULT_RATE_LIMIT_PER_MIN, DEFAULT_RATE_LIMIT_WINDOW_MS, rateLimitMessage } from './core/rate-limit.js';
 import { createLogger, newCorrelationId, runWithCorrelationId } from './core/logger.js';
 import http from 'node:http';
-import fs from 'node:fs';
 import path from 'node:path';
-import { WebSocket, WebSocketServer } from 'ws';
 import {
   APP_VERSION,
   DEFAULT_WS_HOST,
@@ -43,6 +42,14 @@ import {
   type IpcDaemonMessage,
 } from './daemon-config.js';
 import {
+  claimIpcSocketPath,
+  createOwnership,
+  markSocketOwned,
+  releaseOwnedInfo,
+  releaseOwnedSocket,
+  publishDaemonInfo,
+} from './daemon-ownership.js';
+import {
   DAEMON_INSTANCE_ID,
   OLDER_CLIENT_IPC_REASON,
   buildIpcWelcome,
@@ -51,6 +58,7 @@ import {
 } from './protocol/index.js';
 import { ExtensionBridge } from './bridge.js';
 import { createDaemonBridge } from './daemon-bridge.js';
+import { forwardUserControlToSession } from './bridge-user-control.js';
 import { isActivityContextFrame, isBatchFinishedFrame } from './protocol/frames.js';
 import { isKnownWireTool } from './protocol/wire-tools.js';
 import { checkPresentedToken } from './daemon-auth.js';
@@ -90,17 +98,15 @@ const HEARTBEAT_INTERVAL_MS = envInt('BC_HEARTBEAT_MS', 15_000);
 const HEARTBEAT_MAX_MISSED = envInt('BC_HEARTBEAT_MAX_MISSED', 3);
 
 /**
- * Per-session tool-call budget over a rolling 60s window. Protects the browser
- * from a runaway agent (an infinite click/type loop would otherwise peg the
- * extension's per-tab mutex and freeze the page). 120/min ≈ 2 calls/sec, which
- * is generous for normal agent use and stops runaway loops fast. Set to 0 via
- * BC_RATE_LIMIT_PER_MIN to disable. The window is fixed (not sliding) on
- * purpose: cheaper, and the boundary edge case (a burst straddling two windows)
- * is harmless for a local dev tool.
+ * Per-session tool-call budget. The number, the window, the refusal message
+ * and the pattern that reads it back live in core/rate-limit.ts, next to the
+ * measurement that chose them. The budget is spent per client connection —
+ * internal task actions are the daemon's own routes, not tool calls, and are
+ * not counted.
  */
-const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_WINDOW_MS = envInt('BC_RATE_LIMIT_WINDOW_MS', DEFAULT_RATE_LIMIT_WINDOW_MS, 1000);
 // min 0: 0 disables the limiter (documented opt-out for tests / power users).
-const RATE_LIMIT_PER_MIN = envInt('BC_RATE_LIMIT_PER_MIN', 120, 0);
+const RATE_LIMIT_PER_MIN = envInt('BC_RATE_LIMIT_PER_MIN', DEFAULT_RATE_LIMIT_PER_MIN, 0);
 // An IPC socket that sends no valid hello within this grace is destroyed (F1-2).
 const IPC_HELLO_GRACE_MS = envInt('BC_IPC_HELLO_MS', 10_000, 1);
 // How long a call waits for the extension right after the start or a drop (0: the plain 5 s wait).
@@ -128,6 +134,8 @@ class Daemon {
   private startedAt = Date.now();
   /** Heartbeat timer — evicts half-open IPC sockets (see startHeartbeat). */
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  /** What shared state this daemon owns — see daemon-ownership.ts. */
+  private ownership = createOwnership();
 
   private async initialize(): Promise<void> {
     this.token = loadOrCreateToken().token;
@@ -144,6 +152,7 @@ class Daemon {
       enrollmentSecret: this.enrollmentSecret,
       reconnectWaitMs: RECONNECT_WAIT_MS,
       sessionRoster: () => [...this.clients.values()].map((client) => client.sessionId),
+      onUserControl: (event) => forwardUserControlToSession(this.clients.values(), event, (client, msg) => this.sendToClient(client, msg)),
     });
     const vaultTransport: VaultTransport = {
       getBrowserContext: async (sessionId) => this.bridge.vaultTransport.getBrowserContext(sessionId),
@@ -174,11 +183,12 @@ class Daemon {
       this.bridge.registerHttpHandler((req, url) => this.handleHttp(req, url));
 
       // 2) IPC server for thin MCP clients.
+      // Claim the socket path first: a socket a live daemon is serving must not
+      // be taken over, and a leftover from a crashed daemon must be replaced.
+      await claimIpcSocketPath(IPC_SOCKET_PATH);
       this.ipcServer = this.createIpcServer();
       this.heartbeatTimer = this.startHeartbeat();
-      this.writeDaemonInfo();
 
-      log.info(`listening. WS=${DEFAULT_WS_HOST}:${DEFAULT_WS_PORT} IPC=${IPC_SOCKET_PATH}`);
       log.info(`auth token at ${TOKEN_FILE}`);
       log.info(`enrollment secret stored at ${ENROLLMENT_FILE}`);
 
@@ -198,14 +208,22 @@ class Daemon {
   private createIpcServer(): net.Server {
     const server = net.createServer((socket) => this.handleNewClient(socket));
 
-    // Re-bind: remove any stale socket file first (daemon previously killed).
-    if (process.platform !== 'win32') {
+    // The socket path was claimed in start() (a live daemon's socket is never
+    // taken over). This daemon owns the path from the moment it binds it — and
+    // it publishes its metadata only then: a daemon that fails to bind must
+    // not replace a live daemon's daemon.json.
+    server.on('listening', () => {
+      markSocketOwned(IPC_SOCKET_PATH, this.ownership);
       try {
-        fs.unlinkSync(IPC_SOCKET_PATH);
-      } catch {
-        // nonexistent is fine
+        this.writeDaemonInfo();
+      } catch (err) {
+        log.error('Fatal: could not publish daemon.json —', err);
+        this.stop();
+        process.exit(1);
       }
-    }
+      // Logged only now: the IPC socket is bound and the metadata published.
+      log.info(`listening. WS=${DEFAULT_WS_HOST}:${DEFAULT_WS_PORT} IPC=${IPC_SOCKET_PATH}`);
+    });
 
     server.listen(IPC_SOCKET_PATH);
     server.on('error', (err: NodeJS.ErrnoException) => {
@@ -411,7 +429,7 @@ class Daemon {
       return;
     }
 
-    // Rate limit (per-session, fixed 60s window). Refuse the call outright when
+    // Rate limit (per client connection, fixed window: BC_RATE_LIMIT_WINDOW_MS). Refuse the call outright when
     // the budget is exhausted — no AbortController, no bridge hop, no per-tab
     // mutex consumed. The agent reads the error (including seconds-to-reset) and
     // backs off. 0 budget => unlimited (lets tests / power users opt out).
@@ -427,7 +445,7 @@ class Daemon {
         this.sendToClient(client, {
           kind: 'result', id: msg.id, cid: msg.cid,
           success: false,
-          error: formatError(ERROR_CODES.RATE_LIMITED, `Rate limit exceeded (${RATE_LIMIT_PER_MIN} calls/min). Retry in ~${retryInSec}s.`),
+          error: formatError(ERROR_CODES.RATE_LIMITED, rateLimitMessage(RATE_LIMIT_PER_MIN, retryInSec)),
         });
         return;
       }
@@ -491,7 +509,7 @@ class Daemon {
    *   GET /status → { extension, agents }   (popup shows connection + agents)
    * Both are localhost-only (the bridge only listens on localhost).
    */
-  private handleHttp(req: http.IncomingMessage, url: URL): unknown {
+  private handleHttp(_req: http.IncomingMessage, url: URL): unknown {
     const path = url.pathname;
     if (path === '/pair') {
       return { token: this.token };
@@ -531,21 +549,9 @@ class Daemon {
   }
 
   private writeDaemonInfo(): void {
-    const info = {
-      pid: process.pid,
-      socket: IPC_SOCKET_PATH,
-      port: DEFAULT_WS_PORT,
-      host: DEFAULT_WS_HOST,
-      startedAt: this.startedAt,
-      version: APP_VERSION,
-    };
-    // Write-then-rename so a concurrent thin client never reads a partially
-    // written daemon.json: JSON.parse of a truncated file throws, the client's
-    // daemonLooksAlive() swallows it, returns false, and it spawns a COMPETING
-    // daemon — the exact kill-loop this file tries to prevent.
-    const tmp = `${DAEMON_INFO_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(info, null, 2));
-    fs.renameSync(tmp, DAEMON_INFO_FILE);
+    publishDaemonInfo(DAEMON_INFO_FILE, IPC_SOCKET_PATH, this.ownership, {
+      port: DEFAULT_WS_PORT, host: DEFAULT_WS_HOST, startedAt: this.startedAt, version: APP_VERSION,
+    });
   }
 
   /** @internal exposed for tests: number of connected MCP clients. */
@@ -556,6 +562,12 @@ class Daemon {
   stop(): void {
     this.vaultService?.lockAll();
     this.bridge?.stop();
+    // Shared state is removed only when this daemon owns it: a daemon that
+    // lost the start race must not delete a live daemon's socket or info file.
+    // The socket goes before the server closes, because Node removes the path
+    // itself on close — without an ownership check.
+    releaseOwnedSocket(IPC_SOCKET_PATH, this.ownership);
+    releaseOwnedInfo(DAEMON_INFO_FILE, this.ownership);
     this.ipcServer?.close();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -563,12 +575,6 @@ class Daemon {
     }
     this.clients.forEach((c) => c.socket.destroy());
     this.clients.clear();
-    try {
-      fs.unlinkSync(IPC_SOCKET_PATH);
-    } catch {}
-    try {
-      fs.unlinkSync(DAEMON_INFO_FILE);
-    } catch {}
     releaseDaemonLock();
   }
 }
