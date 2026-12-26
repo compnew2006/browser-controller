@@ -6,11 +6,12 @@
  * the runner sits exactly on the 600-line maintenance gate
  * (`tests/architecture-maintenance.test.ts`), so the gate logic lives here
  * and the runner calls it at four hook points — after a fill verifies,
- * after a fill is reconciled, before a submit step runs, and before a
- * save_login step runs. The pure check itself (username extraction,
- * comparison, question texts, submit detection, constraint names) lives
- * in `login-check.ts`; this module is the orchestration: snapshots,
- * questions, saves, and the returns that stop a run.
+ * after a fill is reconciled (or found `ok` on a resume still owing its
+ * check), before a submit step runs, and before a save_login step runs.
+ * The pure check itself (username extraction, comparison, question
+ * texts, submit detection, constraint names) lives in `login-check.ts`;
+ * this module is the orchestration: snapshots, questions, saves, and
+ * the returns that stop a run.
  *
  * A gate returns the task to return (paused in `paused-question`, or
  * failed) when it stops the run, or null to keep running. The runner's
@@ -43,6 +44,7 @@ import {
   extractFilledUsername,
   findDifferentSavedLogin,
   hasLoginApproval,
+  hasLoginCheck,
   hasUsernameField,
   isSubmitStep,
   isVaultFillStep,
@@ -55,7 +57,12 @@ import {
   type LoginCheckOutcome,
   type SavedLogin,
 } from './login-check.js';
-import { loginVerifiedConstraint, replaceApprovedConstraint } from './login-constraints.js';
+import {
+  clearLoginCheckPending,
+  loginVerifiedConstraint,
+  markLoginCheckPending,
+  replaceApprovedConstraint,
+} from './login-constraints.js';
 import type { Task, TaskStep } from './types.js';
 import type { ToolDefinition } from '../tools/types.js';
 import type { RunTaskOptions } from './runner-options.js';
@@ -67,8 +74,9 @@ import type { RunTaskOptions } from './runner-options.js';
  * question) while the user holds the tab — the pause-aware saves alone
  * only rescue the run when the daemon already persisted the pause, and
  * the gate refusal can be the first sign of the takeover. The gated
- * step has not dispatched (submit/save_login), and a reconciled fill is
- * already `ok`, so nothing is in flight: `dispatchState` is asserted
+ * step has not dispatched (submit/save_login), and a reconciled (or
+ * resumed `ok`) fill is already `ok` with its pending check recorded on
+ * the task, so nothing is in flight: `dispatchState` is asserted
  * `not-started` — the coded-line evidence a wrapped snapshot/list error
  * carries has none, and settle would otherwise read it as in-flight and
  * mark the step `unknown`.
@@ -86,9 +94,13 @@ function throwIfUserControl(error: unknown): void {
  * declared, and stop the task before anything submits when they do not
  * match — or when either side cannot be read.
  *
- * A match records the `login-verified` constraint for the fill step and
- * saves it, so a later submit step — in this run or a resumed one —
- * knows the fill was checked and does not ask again. A mismatch (or an
+ * The fill owes this check until it passes or the user approves: the
+ * `login-check-pending` constraint is recorded on entry (the saves below
+ * persist it with the evidence/question pause), so no pause or restart
+ * can lose the debt. A match records the `login-verified` constraint,
+ * clears the pending record, and saves both, so a later submit step —
+ * in this run or a resumed one — knows the fill was checked and does
+ * not ask again. A mismatch (or an
  * unreadable side) records the evidence naming what is known, then asks
  * the user through the question protocol — `proceed` resumes from the
  * held step (`heldStepIndex`: the submit step, or the fill itself when it
@@ -104,11 +116,13 @@ export async function checkFillAndMaybePause(
   heldStepIndex: number,
   options: RunTaskOptions,
 ): Promise<Task | null> {
+  markLoginCheckPending(task, fillIndex);
   const outcome: LoginCheckOutcome = checkFilledAccount(snapshot, expectedAccountOf(fillStep));
   if (outcome.status === 'match') {
     if (!task.constraints.includes(loginVerifiedConstraint(fillIndex))) {
       task.constraints.push(loginVerifiedConstraint(fillIndex));
     }
+    clearLoginCheckPending(task, fillIndex);
     task.evidence.push(
       `login check passed after step ${fillIndex + 1} (browser_vault fill): the filled account ${outcome.filled} matches the expected account ${outcome.expected} — submitting may proceed`,
     );
@@ -153,17 +167,24 @@ export async function checkFillAndMaybePause(
 }
 
 /**
- * The check for a fill that was reconciled rather than run in this pass
- * — confirmed after an unknown outcome, either by the retry policy's
- * reconciliation or by the resume's re-read of an `unknown` step. The
- * fill is confirmed to have happened, but its username was never
- * checked: check it now, against a fresh snapshot, before anything later
- * in the task can submit as that account. Not a fill step, nothing to
- * check: returns null. A snapshot that cannot be read fails the task
- * rather than submitting unchecked — unless the read was refused
- * `USER_IN_CONTROL`, which throws for the runner to pause on.
+ * The check for a fill that completed without one in this pass —
+ * reconciled after an unknown outcome (the retry policy's reconciliation
+ * or the resume's re-read of an `unknown` step), or found already `ok`
+ * when the runner walks past it on a resume. The fill is confirmed to
+ * have happened, but its username was never checked: check it now,
+ * against a fresh snapshot, before anything later in the task can submit
+ * or save as that account — and before the task can complete, when the
+ * fill is the last step. A fill whose check already passed or was
+ * approved owes nothing (a stale pending record beside that verdict is
+ * cleared and saved); not a fill step, nothing to check: both return
+ * null without a read. Otherwise the pending check is recorded BEFORE
+ * the snapshot read, so a read refused `USER_IN_CONTROL` pauses with the
+ * debt persisted on the task and the resume after Done re-runs this
+ * check instead of skipping the `ok` fill; a snapshot that cannot be
+ * read for any other reason fails the task rather than proceeding
+ * unchecked.
  */
-export async function checkFillAfterReconcile(
+export async function checkFillIfUnchecked(
   task: Task,
   step: TaskStep,
   index: number,
@@ -172,6 +193,13 @@ export async function checkFillAfterReconcile(
   tools: ReadonlyMap<string, ToolDefinition>,
 ): Promise<Task | null> {
   if (!isVaultFillStep(step)) return null;
+  if (hasLoginCheck(task, index)) {
+    if (clearLoginCheckPending(task, index)) {
+      await saveTaskUnlessPausedOrCancelled(task, options.tasksDir);
+    }
+    return null;
+  }
+  markLoginCheckPending(task, index);
   let snapshot: PageSnapshot;
   try {
     snapshot = await readFreshSnapshot(tools, options.host, tabId, 'to check the filled account after reconciling the step');
@@ -182,6 +210,27 @@ export async function checkFillAfterReconcile(
     return task;
   }
   return checkFillAndMaybePause(task, step, index, snapshot, index + 1 < task.steps.length ? index + 1 : index, options);
+}
+
+/**
+ * Run `checkFillIfUnchecked` under the runner's user-control gate
+ * wrapper: a refused check read pauses for Done, and a fast Done
+ * retries the check in place (the fill step is already `ok`, so there
+ * is no step to rewind to) until it settles held or passes.
+ */
+export async function checkFillGate(
+  task: Task,
+  step: TaskStep,
+  index: number,
+  tabId: number | undefined,
+  options: RunTaskOptions,
+  tools: ReadonlyMap<string, ToolDefinition>,
+  runGate: (gate: () => Promise<Task | null>) => Promise<{ held: Task | null } | { retry: true }>,
+): Promise<Task | null> {
+  const check = () => checkFillIfUnchecked(task, step, index, tabId, options, tools);
+  let gate = await runGate(check);
+  while ('retry' in gate) gate = await runGate(check);
+  return gate.held;
 }
 
 /**
@@ -204,10 +253,10 @@ export async function checkFillAfterReconcile(
  *   a username field the check runs and the click is held until the
  *   filled account is confirmed. A target the snapshot does not name,
  *   and an object target with no name, still fail safe as a submit. The normal
- *   path checks right after the fill, so this is the net for a fill
- *   that completed without a check (reconciled, or ok in an earlier
- *   run) and the re-check for a fill whose verification may since have
- *   gone stale. A recorded `proceed` approval is honoured only while
+ *   path checks right after the fill (and the runner re-checks an `ok`
+ *   fill still owing its check before proceeding past it), so this is
+ *   the re-check for a fill whose verification may since have gone
+ *   stale. A recorded `proceed` approval is honoured only while
  *   the account it was given for is still the filled one
  *   (`login-approved-account`): the user approved proceeding as that
  *   account, not as whatever the field holds now. A snapshot that

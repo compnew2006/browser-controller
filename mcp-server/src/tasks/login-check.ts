@@ -30,6 +30,15 @@
  *   check paused the task.
  * - `replace-approved:step:<n>` — the user approved saving over an
  *   already-saved login before save_login step <n>.
+ * - `login-check-pending:step:<n>` — fill step <n> completed but its
+ *   check has not passed or been approved yet (recorded before the check
+ *   reads the page, so a user-control pause at that read persists the
+ *   debt). The runner re-runs the check for an `ok` fill carrying it —
+ *   or lacking any verification/approval, e.g. a crash between the fill
+ *   being saved `ok` and its check — before proceeding or completing:
+ *   skipping `ok` steps must never skip an owed check (a last-step fill
+ *   would finish unverified, a following save_login would save
+ *   unchecked). Cleared on a match or a `proceed` approval.
  * A submit step that follows a fill is re-checked at the submit itself:
  * a runner verification (`login-verified`) is point-in-time — a step
  * between the fill and the submit may have rewritten the username field,
@@ -39,7 +48,9 @@
  * was asked, recorded alongside it as `login-approved-account:step:<n>`,
  * so the gate honours it only while that same account is still filled.
  * A fill that completed without a check — reconciled after an unknown
- * outcome, or ok in an earlier run — is caught the same way.
+ * outcome, or ok in an earlier run — is re-checked by the runner itself
+ * before it proceeds past the fill (the pending record above), and at
+ * the submit again.
  *
  * The replace-login warning is the same shape for the other direction:
  * before `browser_vault {save_login}` on an origin that already has a
@@ -56,11 +67,14 @@ import { IDENTIFIER_NAMES, PASSWORD_NAMES } from './session.js';
 
 export {
   approvedAccountOf,
+  clearLoginCheckPending,
   hasLoginApproval,
   hasLoginCheck,
   loginApprovedAccountConstraint,
   loginApprovedConstraint,
+  loginCheckPendingConstraint,
   loginVerifiedConstraint,
+  markLoginCheckPending,
   replaceApprovedConstraint,
 } from './login-constraints.js';
 /** Whether this step is a vault fill (`browser_vault {fill}`). */

@@ -6,7 +6,8 @@ import path from 'node:path';
 import { z } from 'zod';
 import { loadTask, saveTask } from '../../mcp-server/src/tasks/store.js';
 import { saveTaskWithReport } from '../../mcp-server/src/tasks/reporting.js';
-import { askQuestion } from '../../mcp-server/src/tasks/questions.js';
+import { answerQuestion, askQuestion, type QuestionContext } from '../../mcp-server/src/tasks/questions.js';
+import { resumeAfterUserControl } from '../../mcp-server/src/tasks/user-control-resume.js';
 import { listPendingQuestions, loadPendingQuestion } from '../../mcp-server/src/tasks/question-store.js';
 import { runTaskWithReport, configureTaskRunner } from '../../mcp-server/src/tasks/wiring.js';
 import { planTask } from '../../mcp-server/src/tasks/planner.js';
@@ -1679,7 +1680,9 @@ describe('runner user-control pause (Task 5)', () => {
     ]);
     // Fill already verified ok; the submit is next and has not run. No
     // stored pause exists yet — the gate refusal is the first sign.
-    await saveTask(gateTask('task-uc-gate', [fillStep({ status: 'ok', detail: 'filled' }), submitStep]), dir);
+    const task = gateTask('task-uc-gate', [fillStep({ status: 'ok', detail: 'filled' }), submitStep]);
+    task.constraints.push('login-verified:step:0');
+    await saveTask(task, dir);
 
     const paused = await runTask('task-uc-gate', {
       tasksDir: dir,
@@ -1724,6 +1727,7 @@ describe('runner user-control pause (Task 5)', () => {
       ['browser_snapshot', snapshot],
     ]);
     const task = gateTask('task-uc-gate', [fillStep({ status: 'ok', detail: 'filled' }), submitStep]);
+    task.constraints.push('login-verified:step:0');
     // Done already recorded before the gate refusal settles.
     task.userControl = {
       takeoverId: 'take-1',
@@ -1773,6 +1777,251 @@ describe('runner user-control pause (Task 5)', () => {
     expect(paused.steps[1]?.result).toBeUndefined();
     expect(calls).not.toContain('browser_type');
     expect((await loadTask('task-uc-gate', dir))?.userControl?.tabId).toBe(7);
+  });
+
+  // The reconciled-fill pause must not lose the username check: the fill
+  // step is already `ok` when the gate snapshot is refused, so a resume
+  // that merely skips ok steps would finish (last-step fill) or save the
+  // login (fill -> save_login) with the filled account never checked.
+  // The pending check is recorded on the task, and the resume re-runs it
+  // before anything proceeds or completes.
+  const filledWrongText =
+    '- textbox "Email" [ref=e1] value="wrong@example.com"\n' +
+    '- textbox "Password" [ref=e2] value="••••"\n' +
+    '- button "Sign in" [ref=e3]';
+  const saveLoginStep: Task['steps'][number] = {
+    tool: 'browser_vault',
+    params: { action: 'save_login', tabId: 7 },
+    verify: [{ kind: 'text-present', value: 'Sign in' }],
+  };
+
+  /** Tools whose snapshot refuses USER_IN_CONTROL until `mode` flips to a filled form. */
+  function pendingCheckTools(calls: string[], page: { mode: 'uc' | 'right' | 'wrong' }) {
+    const vault: ToolDefinition = {
+      name: 'browser_vault',
+      summary: 'Fake browser_vault for pending-check tests',
+      description: 'Records the vault action it was called with.',
+      inputSchema: gateVaultSchema,
+      handler: async (_host, params) => {
+        calls.push(`browser_vault:${String(params.action)}`);
+        return textResult('vault ok');
+      },
+    };
+    const snapshot: ToolDefinition = {
+      name: 'browser_snapshot',
+      summary: 'Scripted snapshot for pending-check tests',
+      description: 'Refuses USER_IN_CONTROL, then reads the filled form the mode names.',
+      inputSchema: tabSchema,
+      idempotent: true,
+      handler: async () => {
+        calls.push('browser_snapshot');
+        if (page.mode === 'uc') return ucOutcome();
+        return outcomeOf({
+          success: true,
+          text: page.mode === 'right' ? filledRightText : filledWrongText,
+          url: 'https://example.com/login',
+          tabId: 7,
+        });
+      },
+    };
+    return new Map<string, ToolDefinition>([
+      ['browser_vault', vault],
+      ['browser_snapshot', snapshot],
+    ]);
+  }
+
+  /** The real question protocol, recording the asked texts. */
+  function pendingCheckQuestions(asked: string[]) {
+    return {
+      ask: async (input: {
+        taskId: string;
+        text: string;
+        options?: string[];
+        kind: 'confirm' | 'choice' | 'text';
+        context?: QuestionContext;
+      }) =>
+        askQuestion(input.taskId, input.text, input.options, {
+          tasksDir: dir,
+          kind: input.kind,
+          context: input.context,
+          send: async () => {
+            asked.push(input.text);
+          },
+        }),
+    };
+  }
+
+  /**
+   * Run a task whose unknown fill reconciles ok, then whose username-check
+   * snapshot is refused USER_IN_CONTROL: the pause under test. Returns the
+   * paused task; the caller flips `page.mode`, marks Done, and resumes.
+   */
+  async function pauseOnReconciledFillCheck(
+    steps: Task['steps'],
+    tools: Map<string, ToolDefinition>,
+    asked: string[],
+  ): Promise<Task> {
+    await saveTask(gateTask('task-uc-gate', steps), dir);
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      questions: pendingCheckQuestions(asked),
+      recovery: { readPage: async () => ({ url: 'https://example.com/login', text: filledRightText }) },
+    });
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('ok');
+    expect(asked).toEqual([]);
+    return paused;
+  }
+
+  /** Press Done on the stored pause and resume through the single resume entry. */
+  async function resumeAfterDone(
+    tools: Map<string, ToolDefinition>,
+    asked: string[],
+    pageText: string,
+  ): Promise<Task> {
+    const stored = await loadTask('task-uc-gate', dir);
+    if (!stored?.userControl) throw new Error('expected a stored user-control pause');
+    stored.userControl = {
+      ...stored.userControl,
+      phase: 'finished',
+      finishedAt: Math.max(Date.now(), stored.userControl.startedAt),
+    };
+    await saveTask(stored, dir);
+    return resumeAfterUserControl('task-uc-gate', {
+      tasksDir: dir,
+      readPage: async () => ({ url: 'https://example.com/login', text: pageText }),
+      continueWith: (task, claim) =>
+        runTask(task.id, {
+          tasksDir: dir,
+          tools,
+          host: dummyHost,
+          questions: pendingCheckQuestions(asked),
+          vault: { listAccounts: async () => [] },
+          resumeClaim: claim,
+        }),
+    });
+  }
+
+  it('re-runs the pending username check after Done when the reconciled fill is the last step', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const page = { mode: 'uc' as 'uc' | 'right' | 'wrong' };
+    const tools = pendingCheckTools(calls, page);
+    const paused = await pauseOnReconciledFillCheck(
+      [fillStep({ status: 'unknown', tabId: 7, detail: 'interrupted in flight by user control on tab 7' })],
+      tools,
+      asked,
+    );
+    const pausedConstraints = [...paused.constraints];
+
+    // While the user held the tab the filled account changed: the resume
+    // must check it and stop, never finish `done` unverified.
+    page.mode = 'wrong';
+    const resumed = await resumeAfterDone(tools, asked, filledWrongText);
+
+    expect(resumed.state).toBe('paused-question');
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('wrong@example.com');
+    expect(asked[0]).toContain('owner@example.com');
+    // The pending check was durable on the paused record itself, so it
+    // survives the pause and a daemon restart alike.
+    expect(pausedConstraints).toContain('login-check-pending:step:0');
+    expect((await loadTask('task-uc-gate', dir))?.constraints).toContain('login-check-pending:step:0');
+
+    // A `proceed` answer approves that account, clears the pending check,
+    // and only then may the task complete — without re-asking.
+    const pending = await listPendingQuestions(dir);
+    expect(pending).toHaveLength(1);
+    const done = await answerQuestion(pending[0]!.id, 'proceed', {
+      tasksDir: dir,
+      continueWith: (task) =>
+        runTask(task.id, { tasksDir: dir, tools, host: dummyHost, questions: pendingCheckQuestions(asked) }),
+    });
+    expect(done.state).toBe('done');
+    expect(asked).toHaveLength(1);
+    expect(done.constraints).toContain('login-approved:step:0');
+    expect(done.constraints).not.toContain('login-check-pending:step:0');
+  });
+
+  it('re-runs the pending username check after Done before a save_login following the reconciled fill', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const page = { mode: 'uc' as 'uc' | 'right' | 'wrong' };
+    const tools = pendingCheckTools(calls, page);
+    const paused = await pauseOnReconciledFillCheck(
+      [
+        fillStep({ status: 'unknown', tabId: 7, detail: 'interrupted in flight by user control on tab 7' }),
+        saveLoginStep,
+      ],
+      tools,
+      asked,
+    );
+    const pausedConstraints = [...paused.constraints];
+    expect(calls).not.toContain('browser_vault:save_login');
+
+    page.mode = 'wrong';
+    const resumed = await resumeAfterDone(tools, asked, filledWrongText);
+
+    // The check stops the task before save_login: the wrong account's
+    // login is never saved unchecked.
+    expect(resumed.state).toBe('paused-question');
+    expect(resumed.steps[1]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_vault:save_login');
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('wrong@example.com');
+    expect(pausedConstraints).toContain('login-check-pending:step:0');
+  });
+
+  it('completes after Done when the pending check passes, then saves the login once', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const page = { mode: 'uc' as 'uc' | 'right' | 'wrong' };
+    const tools = pendingCheckTools(calls, page);
+    const paused = await pauseOnReconciledFillCheck(
+      [
+        fillStep({ status: 'unknown', tabId: 7, detail: 'interrupted in flight by user control on tab 7' }),
+        saveLoginStep,
+      ],
+      tools,
+      asked,
+    );
+    const pausedConstraints = [...paused.constraints];
+
+    page.mode = 'right';
+    const done = await resumeAfterDone(tools, asked, filledRightText);
+
+    expect(done.state).toBe('done');
+    expect(asked).toEqual([]);
+    expect(calls.filter((call) => call === 'browser_vault:save_login')).toHaveLength(1);
+    expect(pausedConstraints).toContain('login-check-pending:step:0');
+    expect(done.constraints).toContain('login-verified:step:0');
+    expect(done.constraints).not.toContain('login-check-pending:step:0');
+  });
+
+  it('checks an ok fill with no verification or approval on record before completing', async () => {
+    // No pending marker either: a record left by a crash between the fill
+    // being saved ok and its check (or by the pre-fix pause) must still
+    // not complete unchecked — the absence of a recorded check is itself
+    // the pending state.
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const page = { mode: 'wrong' as 'uc' | 'right' | 'wrong' };
+    const tools = pendingCheckTools(calls, page);
+    await saveTask(gateTask('task-uc-gate', [fillStep({ status: 'ok', detail: 'filled' })]), dir);
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      questions: pendingCheckQuestions(asked),
+    });
+
+    expect(paused.state).toBe('paused-question');
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('wrong@example.com');
+    expect(paused.constraints).toContain('login-check-pending:step:0');
   });
 
   it('pauses instead of failing when the save_login gate snapshot is refused USER_IN_CONTROL', async () => {

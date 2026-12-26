@@ -30,7 +30,9 @@
  * (`login-gates.ts` throws the same signal) — pauses step not-run
  * (`not-started`) or `unknown` (in flight); a fast Done recorded before
  * the refusal settles reconciles/re-reads and continues once.
- * Post-fill username check (Gap B): `login-check.ts` / `login-gates.ts`.
+ * Post-fill username check (Gap B): `login-check.ts` / `login-gates.ts`;
+ * an `ok` fill still owing it (pending, or no verification/approval on
+ * record) is checked before the run proceeds past it or completes.
  * Prepare-element-before-click (Gap A): `prepare.ts` — one scroll
  * (+hover when hidden) and one retry, as sub-evidence, never a new step.
  * Task-scoped agent cursor (Gap D): `task-cursor.ts` — enabled at run
@@ -60,7 +62,7 @@ import { mutationApprovalQuestionText, redactParamsForQuestion } from './questio
 import { executeStepWithRecovery, reconcileUnknownStep } from './recovery.js';
 import { ERROR_CODES, formatError } from '../core/error-codes.js';
 import { isVaultFillStep } from './login-check.js';
-import { checkFillAfterReconcile, checkFillAndMaybePause, runPreStepGates } from './login-gates.js';
+import { checkFillAndMaybePause, checkFillGate, runPreStepGates } from './login-gates.js';
 import { failStep } from './fail.js';
 import { disableTaskCursorIfSettled, enableTaskCursor, settleCursorOnAbort } from './task-cursor.js';
 import { withElementPrepare } from './prepare.js';
@@ -226,7 +228,7 @@ async function runTaskSteps(
   };
   // Gap B gate UC refusal (`login-gates.ts` throws): pause step not-run,
   // or — fast Done recorded — retry (pre-step gate via `index -= 1`; the
-  // reconciled-fill check in place, its step already ok).
+  // fill check in place, its step already ok, pending check persisted).
   const runGate = async (step: TaskStep, index: number, gate: () => Promise<Task | null>): Promise<{ held: Task | null } | { retry: true }> => {
     try {
       return { held: await gate() };
@@ -242,8 +244,13 @@ async function runTaskSteps(
     // A pause recorded by another process stops the run between steps,
     // before anything else executes on the tab the user holds.
     await assertNotPausedForUserControl(task, options.tasksDir);
-    // Resume: a step that already verified keeps its result and never re-runs.
-    if (step.result?.status === 'ok') continue;
+    // Resume: an ok step never re-runs — but an ok fill still owing its
+    // username check is checked first, never skipped (Gap B pending).
+    if (step.result?.status === 'ok') {
+      const held = await checkFillGate(task, step, index, typeof step.params.tabId === 'number' ? step.params.tabId : boundTabId, options, tools, (gate) => runGate(step, index, gate));
+      if (held) return held;
+      continue;
+    }
 
     // Resume after a pause left this step's outcome unknown: reconcile
     // it (`recovery.ts`) before running it again — never blindly
@@ -275,11 +282,8 @@ async function runTaskSteps(
       if (resumed.outcome === 'confirmed') {
         if (unknownTabId !== undefined) boundTabId = unknownTabId;
         // A reconciled fill was never username-checked: check it now.
-        const checkReconciled = () =>
-          checkFillAfterReconcile(task, step, index, typeof step.params.tabId === 'number' ? step.params.tabId : boundTabId, options, tools);
-        let gate = await runGate(step, index, checkReconciled);
-        while ('retry' in gate) gate = await runGate(step, index, checkReconciled);
-        if (gate.held) return gate.held;
+        const held = await checkFillGate(task, step, index, typeof step.params.tabId === 'number' ? step.params.tabId : boundTabId, options, tools, (gate) => runGate(step, index, gate));
+        if (held) return held;
         continue;
       }
       if (resumed.outcome === 'unknown') return task;
@@ -439,11 +443,8 @@ async function runTaskSteps(
       // result is already ok — verification already ran, against the fresh
       // read, inside the reconciliation — so the step is done. A
       // reconciled fill was never username-checked: check it now.
-      const checkReconciled = () =>
-        checkFillAfterReconcile(task, step, index, typeof validated.tabId === 'number' ? validated.tabId : boundTabId, options, tools);
-      let gate = await runGate(step, index, checkReconciled);
-      while ('retry' in gate) gate = await runGate(step, index, checkReconciled);
-      if (gate.held) return gate.held;
+      const held = await checkFillGate(task, step, index, typeof validated.tabId === 'number' ? validated.tabId : boundTabId, options, tools, (gate) => runGate(step, index, gate));
+      if (held) return held;
       await saveTaskUnlessCancelled(task, options.tasksDir);
       continue;
     }

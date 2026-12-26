@@ -23,6 +23,37 @@ export function replaceApprovedConstraint(stepIndex: number): string {
   return `replace-approved:step:${stepIndex}`;
 }
 
+/**
+ * The per-step pending-check constraint: fill step `stepIndex` completed
+ * (ran, or was reconciled `ok`) but its username check has not passed or
+ * been approved yet. Recorded before the check reads the page, so a
+ * user-control pause at that read — or a daemon restart with the pause
+ * persisted — keeps the debt on the task record; the runner re-runs the
+ * check for an `ok` fill carrying it (or lacking any verification /
+ * approval) before proceeding or completing, instead of skipping the
+ * `ok` step. Cleared when the check matches or the user approves.
+ */
+export function loginCheckPendingConstraint(stepIndex: number): string {
+  return `login-check-pending:step:${stepIndex}`;
+}
+
+/** Record that fill step `stepIndex` owes its username check; true when newly recorded. */
+export function markLoginCheckPending(task: Task, stepIndex: number): boolean {
+  const constraint = loginCheckPendingConstraint(stepIndex);
+  if (task.constraints.includes(constraint)) return false;
+  task.constraints.push(constraint);
+  return true;
+}
+
+/** Drop the pending-check record for fill step `stepIndex`; true when one was present. */
+export function clearLoginCheckPending(task: Task, stepIndex: number): boolean {
+  const constraint = loginCheckPendingConstraint(stepIndex);
+  const at = task.constraints.indexOf(constraint);
+  if (at === -1) return false;
+  task.constraints.splice(at, 1);
+  return true;
+}
+
 /** Whether the task carries a passing login check for fill step `stepIndex` — verified by the runner, or approved by the user. */
 export function hasLoginCheck(task: Task, stepIndex: number): boolean {
   return (

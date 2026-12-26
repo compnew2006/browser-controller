@@ -41,7 +41,12 @@ import { saveTaskWithReport } from './reporting.js';
 import { TaskCancelledExternally } from './cancel-guard.js';
 import { TaskPausedForUserControl, saveTaskUnlessPausedOrCancelled } from './user-control.js';
 import { deletePendingQuestion, listPendingQuestions, loadPendingQuestion, savePendingQuestion } from './question-store.js';
-import { loginApprovedAccountConstraint, loginApprovedConstraint, replaceApprovedConstraint } from './login-constraints.js';
+import {
+  clearLoginCheckPending,
+  loginApprovedAccountConstraint,
+  loginApprovedConstraint,
+  replaceApprovedConstraint,
+} from './login-constraints.js';
 import type { Task } from './types.js';
 
 /** The kind of a question: a choice between options, a yes/no confirmation, or a free-text answer. */
@@ -432,6 +437,9 @@ export async function answerQuestion(
       // different account through to submit.
       const accountConstraint = loginApprovedAccountConstraint(fillIndex, question.context.filledAccount);
       if (!task.constraints.includes(accountConstraint)) task.constraints.push(accountConstraint);
+      // The approval settles the check the fill owed: the pending record
+      // goes, so the resume does not re-ask what the user just approved.
+      clearLoginCheckPending(task, fillIndex);
       task.evidence.push(
         `user approved proceeding as ${question.context.filledAccount ?? '(unread filled account)'} at step ${index + 1} of ${task.steps.length} (question ${id}) — login approval recorded for fill step ${fillIndex + 1} only`,
       );
