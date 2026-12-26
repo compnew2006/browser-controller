@@ -10,6 +10,8 @@ import {
   tabControl,
   getTabBuffer,
   persistSessionState,
+  whenSessionStateLoaded,
+  isSessionStateLoaded,
   dropTabState,
   dropDocumentState,
   followReplacedTab,
@@ -43,11 +45,32 @@ import {
   removeProtectedTab,
 } from "./lib/vault-actions.js";
 import { dropCard, takeCardDecision } from "./lib/vault-card.js";
+import { handleUserControlMessage, returnUserControlFromPopup } from "./lib/user-control-ui.js";
+import { forgetUserControl, hasObservationExclusion, serializeUserControlState, userControlFor, wasUserControlledAt } from "./lib/user-control.js";
+import { moveActiveCalls } from "./lib/user-control-gate.js";
+import { queueUserControlEvent } from "./lib/user-control-events.js";
 import { getActivityLog } from "./lib/activity-log.js";
 import { peekTaskQuestion, recordTaskQuestion, takeTaskQuestion, waitForTaskAnswerAck } from "./lib/task-questions.js";
 
 function isPopupSender(sender) {
   return sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL("popup/popup.html");
+}
+
+const STATE_UNAVAILABLE_ERROR = "STATE_UNAVAILABLE: the saved tab-lock state could not be read yet, "
+  + "so tab ownership is unknown. Retry in a few seconds.";
+
+/**
+ * Run a popup control decision only once the stored session state is in
+ * memory. In the worker-recycle window before that read lands, the
+ * in-memory takeover map is empty even while a record sits in storage:
+ * deciding then let unlock-all/unpin drop the stored record and gate, and
+ * return-control answer a false success (Task 6 review I-1). When the
+ * read failed outright, refuse instead of deciding blind.
+ */
+function afterSessionStateLoaded(respond, decide) {
+  const unavailable = () => respond({ success: false, code: "STATE_UNAVAILABLE", error: STATE_UNAVAILABLE_ERROR });
+  whenSessionStateLoaded().then((loaded) => (loaded ? decide() : unavailable()), unavailable);
+  return true; // async: the stored-state read answers first
 }
 
 /** Tells the daemon an approval card went away with its document: its request is cancelled. */
@@ -206,25 +229,60 @@ export function registerEventListeners() {
       return true;
     }
     if (msg.type === "vaultCardDecision") return relayCardDecision(msg, sender, respond);
+    // User-control takeover/Done from the pill/notch page script: the UI
+    // module validates extension id, tab, frame, document, token and phase.
+    if (msg.type === "userControlTakeover" || msg.type === "userControlDone") {
+      return handleUserControlMessage(msg, sender, respond);
+    }
     if (msg.type === "openVault") {
       if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup/popup.html")) return false;
       openPrivateVault().then(() => respond({ success: true })).catch(() => respond({ success: false }));
       return true;
     }
+    // Popup fallback for the notch Done (Task 6): only the popup may return
+    // control this way, and it runs the same Done transition as the notch.
+    if (msg.type === "returnUserControl") {
+      if (!isPopupSender(sender)) return false;
+      return afterSessionStateLoaded(respond, () => {
+        returnUserControlFromPopup(msg.tabId, msg.takeoverId)
+          .then((result) => {
+            broadcastStatus(result.success
+              ? `Tab ${msg.tabId} returned to the agent`
+              : `Return control failed for tab ${msg.tabId} — you still control it`);
+            respond(result);
+          })
+          .catch(() => respond({ success: false, code: "USER_CONTROL_SHIELD_RESTORE_FAILED", phase: "user" }));
+      });
+    }
     if (msg.type === "unlockAll") {
-      // Snapshot BEFORE unlockAll() — unlockAll clears the map, so reading after
-      // would lose the list of tabs whose shields need removing.
-      const prev = tabLocks.snapshot();
-      tabLocks.unlockAll();
-      persistSessionState();
-      for (const { tabId } of prev) {
-        tabControl.settle(tabId); // handed back: free now, not "controlled" for the linger
-        hideLockShield(tabId);
-        clearAgentCursor(tabId);
-      }
-      broadcastStatus("All tab locks cleared");
-      respond({ success: true });
-      return false;
+      return afterSessionStateLoaded(respond, () => {
+        // A user-held tab is skipped, never unlocked under the takeover —
+        // clearing its lock would strand the record/gate with no owner to
+        // resume (Task 3 review M4). Return control first, then unlock.
+        // Skipped tabs come from the authoritative takeover records, not
+        // the lock snapshot: a takeover needs no lock under it (an agent
+        // acting on an existing tab holds none), and such a held-but-
+        // unpinned tab was invisible here — unreported, and cleared with
+        // the full stale unlockAll semantics (Task 6 review I-2).
+        const skippedUserControl = serializeUserControlState().records.map(({ tabId }) => tabId);
+        const held = new Set(skippedUserControl);
+        for (const { tabId } of tabLocks.snapshot()) {
+          if (held.has(tabId)) continue;
+          tabLocks.release(tabId);
+          tabControl.settle(tabId); // handed back: free now, not "controlled" for the linger
+          hideLockShield(tabId);
+          clearAgentCursor(tabId);
+        }
+        // Truly clearing every lock keeps unlockAll's restore semantics
+        // (stored session state is stale); a live takeover must not be
+        // cleared that way, locked or not.
+        if (!skippedUserControl.length) tabLocks.unlockAll();
+        persistSessionState();
+        broadcastStatus(skippedUserControl.length
+          ? `Tab locks cleared; tab ${skippedUserControl.join(", ")} still user-controlled — return control to unlock it`
+          : "All tab locks cleared");
+        respond({ success: true, skippedUserControl });
+      });
     }
     if (msg.type === "lockTab") {
       const owner = msg.sessionId;
@@ -232,13 +290,18 @@ export function registerEventListeners() {
         respond({ success: false, error: "tabId and sessionId required" });
         return false;
       }
-      try {
-        lockTabUi(msg.tabId, owner, `Tab ${msg.tabId} pinned to ${owner}`);
-        respond({ success: true });
-      } catch (err) {
-        respond({ success: false, error: err?.message || String(err) });
-      }
-      return false;
+      return afterSessionStateLoaded(respond, () => {
+        if (userControlFor(msg.tabId)) {
+          respond({ success: false, error: `Tab ${msg.tabId} is user-controlled — return control before changing its pin` });
+          return;
+        }
+        try {
+          lockTabUi(msg.tabId, owner, `Tab ${msg.tabId} pinned to ${owner}`);
+          respond({ success: true });
+        } catch (err) {
+          respond({ success: false, error: err?.message || String(err) });
+        }
+      });
     }
     if (msg.type === "unlockTab") {
       // { tabId } — release one tab's lock (vs unlockAll which clears all).
@@ -246,10 +309,15 @@ export function registerEventListeners() {
         respond({ success: false, error: "tabId required" });
         return false;
       }
-      const was = releaseTabUi(msg.tabId);
-      broadcastStatus(`Tab ${msg.tabId} unpinned (was ${was || "-"})`);
-      respond({ success: true, previousSession: was || null });
-      return false;
+      return afterSessionStateLoaded(respond, () => {
+        if (userControlFor(msg.tabId)) {
+          respond({ success: false, error: `Tab ${msg.tabId} is user-controlled — return control before unpinning it` });
+          return;
+        }
+        const was = releaseTabUi(msg.tabId);
+        broadcastStatus(`Tab ${msg.tabId} unpinned (was ${was || "-"})`);
+        respond({ success: true, previousSession: was || null });
+      });
     }
     return false; // unrecognized message — no async response promised
   });
@@ -259,6 +327,15 @@ export function registerEventListeners() {
   // blocked, aborted, CORS…) arrive through onErrorOccurred.
   const capture = createNetworkCapture({
     store: (tabId, entry) => pushNetworkEntry(getTabBuffer(networkByTab, tabId), entry),
+    // User control: the buffer stores nothing from the human window, so a
+    // post-Done browser_logs cannot read the login/verification traffic.
+    // The persisted windows keep that true after a worker recycle, when
+    // the in-memory dropped markers are gone; until that state is loaded
+    // back, capture fails closed instead of trusting the empty guards.
+    suspended: (tabId) => !!userControlFor(tabId),
+    excludedAt: wasUserControlledAt,
+    hasExclusion: hasObservationExclusion,
+    loaded: isSessionStateLoaded,
   });
   const allUrls = { urls: ["<all_urls>"] };
   // requestBody: POST/PUT payloads reach onBeforeRequest (a bounded, redacted preview is kept).
@@ -272,8 +349,16 @@ export function registerEventListeners() {
   // inject would just throw (swallowed) and there is nothing to remove.
   chrome.tabs.onRemoved.addListener(async (tabId) => {
     void getActivityLog().closeVisit(tabId).catch(() => {});
+    // A takeover on the closing tab ends with it: capture the record, forget
+    // it (waiters resolve), and notify the daemon with a finished frame.
+    const takeover = userControlFor(tabId);
     forgetLockShield(tabId);
+    capture.forgetTab(tabId);
     dropTabState(tabId);
+    if (takeover) {
+      const ended = forgetUserControl(tabId) ?? { ...takeover, finishedAt: Date.now() };
+      queueUserControlEvent('finished', ended);
+    }
     await releaseVaultTabState(tabId);
     persistSessionState();
   });
@@ -282,7 +367,13 @@ export function registerEventListeners() {
   // the old one's lock and control, as a frozen tab replaced by browser_navigate does.
   chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
     followReplacedTab(removedTabId, addedTabId);
-    if (moveLockShield(removedTabId, addedTabId)) void refreshLockShield(addedTabId);
+    moveActiveCalls(removedTabId, addedTabId);
+    // The record moved with followReplacedTab; refresh whenever the shield/UI
+    // moved or a takeover now lives on the replacement (user phase after a
+    // worker recycle has no shield state to move).
+    if (moveLockShield(removedTabId, addedTabId) || userControlFor(addedTabId)) {
+      void refreshLockShield(addedTabId);
+    }
     void getActivityLog().closeVisit(removedTabId).catch(() => {});
     chrome.tabs.get(addedTabId).then((tab) => {
       if (typeof tab.url === 'string') void getActivityLog().rotateVisit(addedTabId, tab.url).catch(() => {});
@@ -346,6 +437,9 @@ function watchOpenedTabs() {
     active.set(windowId, { current: tabId, previous: was?.current ?? null });
   });
   chrome.webNavigation.onCreatedNavigationTarget.addListener(async ({ sourceTabId, tabId }) => {
+    // The user opened this tab from the tab they control: it is theirs, not
+    // the agent's — do not lock it to the agent or steal focus back.
+    if (userControlFor(sourceTabId)) return;
     const owner = tabLocks.owner(sourceTabId);
     if (owner === undefined) return;
     try {

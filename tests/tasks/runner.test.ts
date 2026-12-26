@@ -1036,3 +1036,39 @@ describe('zero-step tasks', () => {
     expect(stored?.state).toBe('failed');
   });
 });
+
+describe('runner user-control pause (Task 5)', () => {
+  it('pauses instead of failing when a step is refused before dispatch', async () => {
+    const { outcomeOf } = await import('../../mcp-server/src/tools/types.js');
+    const task: Task = {
+      id: 'task-uc',
+      goal: 'Read the page',
+      constraints: ['read-only'],
+      steps: [
+        { tool: 'fake-ok', params: { tabId: 7 }, verify: [{ kind: 'text-present', value: 'ready' }] },
+      ],
+      state: 'planned',
+      evidence: [],
+      sessionId: 'sess-1',
+    };
+    await saveTask(task, dir);
+    const line = 'USER_IN_CONTROL: The user is controlling tab 7. Wait with browser_wait {tabId:7, until:"user-done"}; then take a fresh snapshot before acting.';
+    const tools = new Map<string, ToolDefinition>([
+      ['fake-ok', fakeTool('fake-ok', [], outcomeOf({
+        success: false,
+        error: line,
+        code: 'USER_IN_CONTROL',
+        userControl: {
+          code: 'USER_IN_CONTROL', tabId: 7, takeoverId: 'take-1', epoch: 1,
+          sessionId: 'sess-1', taskId: 'task-uc', phase: 'user',
+          dispatchState: 'not-started', started: false,
+        },
+      }), true, tabSchema)],
+      ['browser_snapshot', snapshotTool([], 'ready')],
+    ]);
+    const paused = await runTask('task-uc', { tasksDir: dir, tools, host: dummyHost });
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result).toBeUndefined();
+    expect((await loadTask('task-uc', dir))?.userControl?.takeoverId).toBe('take-1');
+  });
+});

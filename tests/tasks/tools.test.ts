@@ -50,7 +50,7 @@ function makeFakeHost(): ToolHost & { calls: Array<{ tool: string; params: Recor
         return { success: true, tabId: typeof params.tabId === 'number' ? params.tabId : 42, text: 'page text', url: 'https://example.com' };
       }
       if (tool === 'browser_tabs') {
-        return { success: true, text: '7 [own] Example https://example.com', tabs: [{ tabId: 7, role: 'own' }], openTabCount: 1 };
+        return { success: true, text: '7 [own] Example https://example.com', tabs: [{ tabId: 7, role: 'own' }], openTabCount: 1, browsers: [{ browserId: 'browser-1', label: 'one' }], selectedBrowserId: 'browser-1' };
       }
       if (tool === 'browser_click') return { success: true, text: 'clicked' };
       if (tool === TASK_QUESTION_WIRE_ACTION) return { success: true, sent: true };
@@ -426,5 +426,86 @@ describe('browser_task tools', () => {
     }
     expect(toolMap.get('browser_task_status')?.idempotent).toBe(true);
     expect(toolMap.get('browser_task_start')?.idempotent).toBe(undefined);
+  });
+});
+
+describe('browser_task user-control status and resume (Task 5)', () => {
+  const pausedUcTask = (phase: 'user' | 'finished'): Task => ({
+    id: 'task-uc',
+    goal: 'Confirm the page',
+    constraints: ['read-only'],
+    steps: [
+      { tool: 'browser_snapshot', params: { tabId: 42 }, verify: [{ kind: 'text-present', value: 'page text' }] },
+    ],
+    state: 'paused-user-control',
+    evidence: ['paused-user-control at step 1 of 1 — takeover take-1 on tab 42'],
+    sessionId: 'test-session-1',
+    userControl: {
+      takeoverId: 'take-1', tabId: 42, sessionId: 'test-session-1', phase,
+      startedAt: 1_000, ...(phase === 'finished' ? { finishedAt: 2_000 } : {}),
+    },
+  });
+
+  it('status names paused-user-control and the takeover', async () => {
+    const host = makeFakeHost();
+    await saveTask(pausedUcTask('user'), dir);
+    const status = jsonOf(await taskStatusTool.handler(host, { taskId: 'task-uc' }));
+    expect(status.state).toBe('paused-user-control');
+    expect(status.userControl).toMatchObject({ takeoverId: 'take-1', tabId: 42, phase: 'user' });
+  });
+
+  it('manual resume refuses while the user still controls the tab', async () => {
+    const host = makeFakeHost();
+    const callTool = host.callTool.bind(host);
+    host.callTool = async (tool, params, activity) => {
+      if (tool === 'browser_snapshot') {
+        // The extension gate refuses the probe snapshot while the user
+        // holds the tab: nothing is observed, the pause stands.
+        host.calls.push({ tool, params });
+        return {
+          success: false,
+          error: 'USER_IN_CONTROL: The user is controlling tab 42. Wait with browser_wait {tabId:42, until:"user-done"}; then take a fresh snapshot before acting.',
+          code: 'USER_IN_CONTROL',
+          userControl: {
+            code: 'USER_IN_CONTROL', tabId: 42, takeoverId: 'take-1', epoch: 1,
+            sessionId: 'test-session-1', taskId: 'task-uc', phase: 'user',
+            dispatchState: 'not-started', started: false,
+          },
+        };
+      }
+      return callTool(tool, params, activity);
+    };
+    await saveTask(pausedUcTask('user'), dir);
+    await expect(taskResumeTool.handler(host, { taskId: 'task-uc' }))
+      .rejects.toThrowError(/USER_IN_CONTROL|still controls/);
+    const stored = await loadTask('task-uc', dir);
+    expect(stored?.state).toBe('paused-user-control');
+    expect(stored?.userControl?.phase).toBe('user');
+    expect(host.calls.filter((call) => call.tool === 'browser_snapshot')).toHaveLength(1);
+  });
+
+  it('manual resume after a daemon restart before Done probes, stamps the session, and completes', { timeout: 30_000 }, async () => {
+    const host = makeFakeHost();
+    host.sessionId = 'test-session-2';
+    // Phase "user" on disk, but adoption cleared the takeover and
+    // suppressed its frames: the probe snapshot reads clean.
+    await saveTask(pausedUcTask('user'), dir);
+    const resumed = jsonOf(await taskResumeTool.handler(host, { taskId: 'task-uc' }));
+    expect(resumed.state).toBe('running');
+    const done = await waitForTask('task-uc', (task) => task.state === 'done' && task.report?.json.state === 'done');
+    expect(done.sessionId).toBe('test-session-2');
+    expect(done.userControl?.phase).toBe('finished');
+    expect(done.evidence.join('\n')).toContain('no longer live');
+  });
+
+  it('manual resume after finished re-reads the page and completes the task', { timeout: 30_000 }, async () => {
+    const host = makeFakeHost();
+    await saveTask(pausedUcTask('finished'), dir);
+    const resumed = jsonOf(await taskResumeTool.handler(host, { taskId: 'task-uc' }));
+    expect(resumed.state).toBe('running');
+    const done = await waitForTask('task-uc', (task) => task.state === 'done' && task.report?.json.state === 'done');
+    expect(done.steps[0]?.result?.status).toBe('ok');
+    expect(host.calls.some((call) => call.tool === 'browser_snapshot' && call.params.tabId === 42)).toBe(true);
+    expect(done.evidence.join('\n')).toContain('user control');
   });
 });

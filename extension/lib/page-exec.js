@@ -85,12 +85,22 @@ export async function probeResponsive(tabId, ms = WEDGE_PROBE_MS) {
  * then close the frozen one. Returns the new tab, or null when the tab was
  * not wedged. Callers report `replacedTabId` so the agent switches ids.
  */
-export async function replaceFrozenTab(tab, url, sessionId = null) {
+export async function replaceFrozenTab(tab, url, sessionId = null, guard = null) {
   if (!wedgedTabs.has(tab.id)) return null;
   // Defence in depth (the router checks too): never replace another session's tab.
   const grant = tabLocks.grantOf(tab.id);
   if (grant && grant.sessionId !== sessionId) throw new Error(tabLockedMessage(tab.id, grant));
+  // The caller's interruption guard (user control / abort): replacing the
+  // tab removes the page the user may now be typing in, so it is re-checked
+  // after the create await, and the fresh tab is dropped if it trips.
+  guard?.();
   const fresh = await chrome.tabs.create({ windowId: tab.windowId, index: tab.index, url: url || 'about:blank', active: !!tab.active });
+  try {
+    guard?.();
+  } catch (err) {
+    chrome.tabs.remove(fresh.id).catch(() => { /* already gone */ });
+    throw err;
+  }
   // The replacement keeps the caller's lock and control (incl. this very call), see followReplacedTab.
   followReplacedTab(tab.id, fresh.id);
   chrome.tabs.remove(tab.id).catch(() => { /* already gone */ });

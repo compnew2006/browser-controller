@@ -8,7 +8,7 @@ import { vi, describe, it, expect, beforeAll, beforeEach } from 'vitest';
  */
 
 const sent = vi.hoisted(() => [] as Array<Record<string, unknown>>);
-const injections = vi.hoisted(() => [] as Array<{ target: { tabId: number; allFrames?: boolean; frameIds?: number[] }; func: string; args: unknown[] }>);
+const injections = vi.hoisted(() => [] as Array<{ target: { tabId: number; allFrames?: boolean; frameIds?: number[] }; func: string; args: unknown[]; files?: string[]; world?: string }>);
 const faults = vi.hoisted(() => ({ activeBadgeThrows: false, shieldInjectionThrows: false, storageReadThrows: false }));
 const cursorSetting = vi.hoisted(() => ({ enabled: false }));
 const mouseMovementLockSetting = vi.hoisted(() => ({ enabled: false }));
@@ -59,11 +59,11 @@ const tabStore = new Map<number, { id: number; windowId: number; url: string; ti
     onCommitted: { addListener: (fn: (...args: unknown[]) => unknown) => { listeners.committed.push(fn); } },
   },
   scripting: {
-    executeScript: async (opts: { target: { tabId: number; allFrames?: boolean; frameIds?: number[] }; func: () => void; args?: unknown[] }) => {
-      injections.push({ target: opts.target, func: opts.func.toString(), args: opts.args ?? [] });
-      if (faults.shieldInjectionThrows && opts.func.toString().includes('__bc-lock-shield')) throw new Error('cannot inject shield');
+    executeScript: async (opts: { target: { tabId: number; allFrames?: boolean; frameIds?: number[] }; func?: () => void; args?: unknown[]; files?: string[]; world?: string }) => {
+      injections.push({ target: opts.target, func: opts.func?.toString() ?? '', args: opts.args ?? [], files: opts.files, world: opts.world });
+      if (faults.shieldInjectionThrows && opts.func?.toString().includes('__bc-lock-shield')) throw new Error('cannot inject shield');
       const frameIds = opts.target.frameIds ?? (opts.target.allFrames ? [0, 2] : [0]);
-      return frameIds.map((frameId) => ({ result: null, frameId }));
+      return frameIds.map((frameId) => ({ result: true, frameId, documentId: `doc-${frameId}` }));
     },
   },
   action: { setBadgeBackgroundColor: () => {}, setBadgeText: () => {} },
@@ -108,6 +108,8 @@ const { hasTaskLockShield, releaseTaskLockShields, retainTaskLockShield } = awai
 const { lockTabUi } = await import('../extension/lib/lock-ops.js');
 const { registerEventListeners } = await import('../extension/events.js');
 const { dispatchAgentInput, hideLockShield, refreshLockShield, restoreTaskLockShields, showLockShield } = await import('../extension/lib/overlay.js');
+const { userControlFor, forgetUserControl } = await import('../extension/lib/user-control.js');
+const { forgetUserControlUi, userControlUiFor } = await import('../extension/lib/user-control-ui.js');
 
 const shieldInjections = () => injections.filter((i) => i.func.includes('__bc-lock-shield'));
 const overlayInjections = () => injections.filter((i) => i.func.includes('__bc-overlay'));
@@ -189,7 +191,7 @@ describe('agent-control shield (blue frame instead of corner badge)', () => {
 
       vi.setSystemTime(Number(first) + 1);
       await expect(refreshLockShield(3, 2)).resolves.toBe(true);
-      expect(injections.at(-1)?.args.at(-1)).toBe(deadline());
+      expect(shieldInjections().at(-1)?.args.at(-1)).toBe(deadline());
 
       vi.setSystemTime(Number(deadline()));
       const before = injections.length;
@@ -331,6 +333,14 @@ describe('agent-control shield (blue frame instead of corner badge)', () => {
     expect(permits[0]!.args[0]).toMatchObject({ durationMs: 500, eventTypes: ['pointermove', 'mousemove', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave'] });
     expect(permits[0]!.func).toContain("shield.style.pointerEvents = 'none'");
     expect(permits[1]!.func).toContain("shield.style.pointerEvents = 'auto'");
+    // Fix 3: the user-control pill/notch is a child of the shield with
+    // pointer-events:auto, so making only the shield click-through leaves it
+    // as the native hit target over a page button. The permit must take the
+    // pill out of hit-testing for a pointer dispatch (allowMouseTarget) and
+    // restore it when the permit is cleared or expires (the timer path).
+    expect(permits[0]!.func).toContain('setPointerPermit?.(incomingPermit.allowMouseTarget === true)');
+    expect(permits[0]!.func).toContain('setPointerPermit?.(false)');
+    expect(permits[1]!.func).toContain('setPointerPermit?.(false)');
     expect(permits[0]!.func).toContain('window.__bcAgentInputPermit = activePermit');
     expect(permits[1]!.func).toContain('window.__bcAgentInputPermit?.id !== id');
     await hideLockShield(3);
@@ -633,5 +643,120 @@ describe('tab control tracking (popup Open Tabs must not say "free")', () => {
     const textFor = (id: string) => (sent.find((f) => f.id === id)?.result as { text: string }).text;
     expect(textFor('c10')).toBe('+1 tab used by other agents');
     expect(textFor('c11')).toBe('3 [user, focused] "Page" example.com/page'); // your own activity is not news
+  });
+});
+
+describe('user-control takeover pill/notch wiring (Task 2)', () => {
+  const uiConfigs = () => injections
+    .filter((i) => i.func.includes('__bcUserControl'))
+    .map((i) => i.args[0] as Record<string, unknown>)
+    .filter(Boolean);
+  const sendUiMessage = (msg: Record<string, unknown>, sender: Record<string, unknown>) => new Promise<Record<string, unknown>>((resolve) => {
+    const handled = listeners.message.at(-1)!(msg, sender, (r: Record<string, unknown>) => resolve(r));
+    if (!handled) resolve({ handled: false });
+  });
+  const uiSender = (frameId = 0, documentId = `doc-${frameId}`) => ({
+    id: 'extension-id', tab: { id: 3 }, frameId, documentId, url: 'https://example.com/page',
+  });
+
+  beforeEach(async () => {
+    sent.length = 0;
+    injections.length = 0;
+    mouseMovementLockSetting.enabled = true;
+    tabStore.clear();
+    tabLocks.unlockAll();
+    tabControl.clear();
+    taskLockShields.clear();
+    forgetUserControl(3);
+    forgetUserControlUi(3);
+    tabStore.set(3, { id: 3, windowId: 1, url: 'https://example.com/page', title: 'Page', active: true });
+    await hideLockShield(3);
+    injections.length = 0;
+  });
+
+  it('a movement shield records the session context and installs the pill; a plain shield does not', async () => {
+    await handleMessage({ id: 'uc1', tool: 'browser_wait', params: { tabId: 3, ms: 1 }, sessionId: 's1', agentName: 'Vitest' });
+    await flush();
+    const files = injections.filter((i) => i.files?.includes('control/user-control-notch.js'));
+    expect(files).toHaveLength(1);
+    expect(files[0]).toMatchObject({ target: { tabId: 3, allFrames: true }, world: 'ISOLATED' });
+    expect(uiConfigs().at(-1)).toMatchObject({ phase: 'agent', agentName: 'Vitest' });
+    expect(typeof uiConfigs().at(-1)!.token).toBe('string');
+    expect(userControlUiFor(3)).toMatchObject({ phase: 'agent', context: { sessionId: 's1', agentName: 'Vitest' } });
+
+    mouseMovementLockSetting.enabled = false;
+    await hideLockShield(3);
+    injections.length = 0;
+    await showLockShield(3, 'agent controlling the tab');
+    expect(injections.some((i) => i.files)).toBe(false);
+    await hideLockShield(3);
+  });
+
+  it('takeover and Done round-trip through the runtime listener; bad token/frame/document are refused', async () => {
+    await handleMessage({ id: 'uc2', tool: 'browser_wait', params: { tabId: 3, ms: 1 }, sessionId: 's1', agentName: 'Vitest' });
+    await flush();
+    const token = uiConfigs().at(-1)!.token as string;
+
+    for (const [msg, sender] of [
+      [{ type: 'userControlTakeover', token: 'nope' }, uiSender()],
+      [{ type: 'userControlTakeover', token }, uiSender(7, 'doc-7')],
+      [{ type: 'userControlTakeover', token }, uiSender(0, 'doc-stale')],
+      [{ type: 'userControlDone', token }, uiSender()],
+    ] as const) {
+      expect(await sendUiMessage({ ...msg }, { ...sender })).toMatchObject({ success: false });
+      expect(userControlFor(3)).toBeNull();
+    }
+
+    expect(await sendUiMessage({ type: 'userControlTakeover', token }, uiSender()))
+      .toMatchObject({ success: true, phase: 'user' });
+    expect(userControlFor(3)).toMatchObject({ phase: 'user', sessionId: 's1' });
+    expect(uiConfigs().map((c) => c.phase)).toContain('takeover-pending');
+    expect(uiConfigs().at(-1)).toMatchObject({ phase: 'user' });
+
+    // Navigation while the user controls the tab restores the notch, not the blocking shield.
+    injections.length = 0;
+    listeners.committed.at(-1)!({ tabId: 3, frameId: 0, documentId: 'doc-0', url: 'https://example.com/next' });
+    await flush();
+    expect(uiConfigs().at(-1)).toMatchObject({ phase: 'user' });
+    expect(shieldInjections().some((i) => i.args[2] === true)).toBe(false);
+
+    expect(await sendUiMessage({ type: 'userControlDone', token }, uiSender()))
+      .toMatchObject({ success: true, phase: 'agent' });
+    expect(userControlFor(3)).toBeNull();
+    expect(uiConfigs().map((c) => c.phase)).toContain('resuming');
+    expect(uiConfigs().at(-1)).toMatchObject({ phase: 'agent' });
+    expect(uiConfigs().at(-1)!.token).not.toBe(token);
+  });
+
+  it('Done shield failure returns to user phase with retry UI, no finished frame, waiter unresolved', async () => {
+    await handleMessage({ id: 'uc3', tool: 'browser_wait', params: { tabId: 3, ms: 1 }, sessionId: 's1', agentName: 'Vitest' });
+    await flush();
+    const token = uiConfigs().at(-1)!.token as string;
+    expect(await sendUiMessage({ type: 'userControlTakeover', token }, uiSender()))
+      .toMatchObject({ success: true, phase: 'user' });
+    expect(sent.filter((f) => f.type === 'userControl' && f.phase === 'started')).toHaveLength(1);
+
+    // A waiter is parked on Done; the shield reinstall then fails.
+    await handleMessage({
+      id: 'uc-wait', tool: 'browser_wait',
+      params: { tabId: 3, until: 'user-done', timeout: 40 }, sessionId: 's1',
+    });
+    faults.shieldInjectionThrows = true;
+    expect(await sendUiMessage({ type: 'userControlDone', token }, uiSender()))
+      .toMatchObject({ success: false, code: 'USER_CONTROL_SHIELD_RESTORE_FAILED', phase: 'user' });
+    faults.shieldInjectionThrows = false;
+    expect(userControlFor(3)).toMatchObject({ phase: 'user' });
+    expect(uiConfigs().at(-1)).toMatchObject({ phase: 'user' }); // retry notch
+    expect(sent.filter((f) => f.type === 'userControl' && f.phase === 'finished')).toEqual([]);
+    await flush(100);
+    const waiter = sent.find((f) => f.id === 'uc-wait');
+    expect(waiter?.success).toBe(true);
+    expect((waiter!.result as any).userControl).toMatchObject({ done: false, timedOut: true });
+
+    // Retry Done with a healthy shield: finishes and emits exactly one frame.
+    expect(await sendUiMessage({ type: 'userControlDone', token }, uiSender()))
+      .toMatchObject({ success: true, phase: 'agent' });
+    expect(userControlFor(3)).toBeNull();
+    expect(sent.filter((f) => f.type === 'userControl' && f.phase === 'finished')).toHaveLength(1);
   });
 });

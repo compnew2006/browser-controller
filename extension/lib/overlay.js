@@ -7,7 +7,15 @@
  * The agent cursor (drawn by the shared page runtime, lib/page-dom.js) is opt-in
  * (popup setting, see agentCursorEnabled) and only needs hiding from screenshots.
  */
-import { persistSessionState, taskLockShields } from './state.js';
+import { persistSessionState, tabControl, taskLockShields } from './state.js';
+import { serializeUserControlState, userControlFor } from './user-control.js';
+import { isInputRelease, userControlCdpGate } from './user-control-gate.js';
+import {
+  deriveShieldContext, forgetUserControlUi, hideUserControlUi, injectUserControlFrame,
+  installUserControlUi, moveUserControlUi, refreshUserControlUi, registerUserControlShieldHooks,
+  suspendShieldPage, updateUserControlContext, updateUserControlExpiry, userControlPhaseFor,
+} from './user-control-ui.js';
+import { clearAgentInputPermit, createAgentInputPermit, installAgentInputPermit } from './agent-input-permit.js';
 import {
   discardTaskLockShields, forgetTaskLockShield, hasTaskLockShield as hasTaskLockLease, moveTaskLockShield,
   releaseTaskLockShields, retainTaskLockShield as retainTaskLockLease,
@@ -19,35 +27,6 @@ export const AGENT_MOUSE_MOVEMENT_LOCK_KEY = 'agentMouseMovementLock';
 
 const activeShields = new Map();
 const activeShieldAliases = new Map();
-const AGENT_INPUT_PERMIT_MS = 500;
-let nextAgentInputPermitId = 0;
-
-function agentInputEventTypes(method, params) {
-  if (method === 'Input.dispatchMouseEvent') {
-    switch (params?.type) {
-      case 'mouseMoved': return ['pointermove', 'mousemove', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave'];
-      case 'mousePressed': return ['pointerdown', 'mousedown'];
-      case 'mouseReleased': return ['pointerup', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu'];
-      case 'mouseWheel': return ['wheel'];
-      default: return [];
-    }
-  }
-  if (method === 'Input.dispatchDragEvent') {
-    const type = { dragEnter: 'dragenter', dragOver: 'dragover', dragLeave: 'dragleave', dragStart: 'dragstart', drop: 'drop', cancel: 'dragend' }[params?.type];
-    return type ? [type] : [];
-  }
-  if (method === 'Input.dispatchKeyEvent') {
-    switch (params?.type) {
-      case 'rawKeyDown': return ['keydown'];
-      case 'keyDown': return ['keydown', 'keypress', 'beforeinput', 'input'];
-      case 'char': return ['keypress', 'beforeinput', 'input'];
-      case 'keyUp': return ['keyup'];
-      default: return [];
-    }
-  }
-  if (method === 'Input.insertText') return ['beforeinput', 'input'];
-  return [];
-}
 
 function resolveShieldTabId(tabId) {
   return activeShieldAliases.get(tabId) ?? tabId;
@@ -60,7 +39,10 @@ export function hasTaskLockShield(tabId, sessionId, taskId) {
 
 /** Add a task lease to the current tab id, even if navigation replaced its source tab. */
 export function retainTaskLockShield(tabId, sessionId, taskId) {
-  return retainTaskLockLease(resolveShieldTabId(tabId), sessionId, taskId);
+  const retained = retainTaskLockLease(resolveShieldTabId(tabId), sessionId, taskId);
+  if (retained) void updateUserControlContext(resolveShieldTabId(tabId),
+    deriveShieldContext({ sessionId, taskId }, tabControl.controller(tabId), null));
+  return retained;
 }
 
 /** Install a task lease on a newly-created or newly-selected tab before returning it to the task runner. */
@@ -76,7 +58,7 @@ export async function ensureTaskLockShield(tabId, sessionId, taskId, label) {
     return true;
   }
   if (hasTaskLockShield(tabId, sessionId, taskId)) return true;
-  if (!await showLockShield(tabId, label, false, true)) return false;
+  if (!await showLockShield(tabId, label, false, true, { sessionId, taskId })) return false;
   return retainTaskLockShield(tabId, sessionId, taskId);
 }
 
@@ -104,26 +86,34 @@ export async function restoreTaskLockShields() {
       changed = true;
       continue;
     }
-    const installed = await showLockShield(tabId, 'agent controlling the tab', false, true);
+    const lease = [...leases.values()][0];
+    // A takeover restored with the leases keeps the notch, not the shield.
+    const phase = userControlPhaseFor(tabId);
+    const installed = phase && phase !== 'agent'
+      ? await injectUserControlFrame(tabId) && await refreshUserControlUi(tabId)
+      : await showLockShield(tabId, 'agent controlling the tab', false, true,
+        lease ? { sessionId: lease.sessionId, taskId: lease.taskId } : null);
     if (!installed) restored = false;
   }
   if (changed) persistSessionState();
   return restored;
 }
 
-async function clearAgentInputPermit(tabId, permitId, { restoreMouseTarget, frameIds = [] }) {
-  await chrome.scripting.executeScript({
-    target: frameIds.length ? { tabId, frameIds } : { tabId, allFrames: true },
-    func: (id, restoreMouse) => {
-      if (window.__bcAgentInputPermit?.id !== id) return;
-      window.__bcAgentInputPermit = null;
-      window.__bcAgentInputUntil = 0;
-      clearTimeout(window.__bcAgentPermitTimer);
-      const shield = document.getElementById('__bc-lock-shield');
-      if (restoreMouse && shield?.__bcBlockMouseMovement) shield.style.pointerEvents = 'auto';
-    },
-    args: [permitId, restoreMouseTarget],
-  });
+/**
+ * Rebuild pill/notch state for every restored takeover after a worker
+ * recycle: the records persisted, but the UI registry and shield state did
+ * not, so without this the page notch's Done would fail sender validation
+ * and the tab would strand in user control. refreshLockShield restores the
+ * correct phase per record and completes an interrupted pending/resuming
+ * transition. Runs at startup after loadSessionState (connection.js).
+ */
+export async function restoreUserControlShields() {
+  let restored = true;
+  for (const record of serializeUserControlState().records) {
+    if (!await chrome.tabs.get(record.tabId).catch(() => null)) continue;
+    if (!await refreshLockShield(record.tabId)) restored = false;
+  }
+  return restored;
 }
 
 /**
@@ -144,68 +134,36 @@ export async function agentMouseMovementLockEnabled() {
   return (await chrome.storage.local.get(AGENT_MOUSE_MOVEMENT_LOCK_KEY))?.[AGENT_MOUSE_MOVEMENT_LOCK_KEY] === true;
 }
 
-function createAgentInputPermit(method, params) {
-  const permitId = `${Date.now()}-${++nextAgentInputPermitId}`;
-  const mouseDispatch = method === 'Input.dispatchMouseEvent' || method === 'Input.dispatchDragEvent';
-  const permit = {
-    id: permitId,
-    durationMs: AGENT_INPUT_PERMIT_MS,
-    eventTypes: agentInputEventTypes(method, params),
-    x: Number.isFinite(params?.x) ? params.x : null,
-    y: Number.isFinite(params?.y) ? params.y : null,
-    allowMouseTarget: mouseDispatch,
-  };
-  if (!permit.eventTypes.length) throw new Error(`AGENT_INPUT_PERMIT_UNSUPPORTED: ${method} ${String(params?.type ?? '')}`);
-  return permit;
-}
-
-async function installAgentInputPermit(tabId, permit) {
-  try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      func: (incomingPermit) => {
-        const until = Date.now() + incomingPermit.durationMs;
-        const activePermit = { ...incomingPermit, until };
-        window.__bcAgentInputPermit = activePermit;
-        window.__bcAgentInputUntil = until;
-        clearTimeout(window.__bcAgentPermitTimer);
-        window.__bcAgentPermitTimer = setTimeout(() => {
-          if (window.__bcAgentInputPermit?.id !== incomingPermit.id) return;
-          window.__bcAgentInputPermit = null;
-          window.__bcAgentInputUntil = 0;
-          const shield = document.getElementById('__bc-lock-shield');
-          if (incomingPermit.allowMouseTarget && shield?.__bcBlockMouseMovement) shield.style.pointerEvents = 'auto';
-        }, incomingPermit.durationMs);
-        const shield = document.getElementById('__bc-lock-shield');
-        if (incomingPermit.allowMouseTarget && shield?.__bcBlockMouseMovement) shield.style.pointerEvents = 'none';
-      },
-      args: [permit],
-    });
-    if (!Array.isArray(results) || results.length === 0) throw new Error('No frame accepted the input permit.');
-    return results.map((result) => result.frameId).filter(Number.isInteger);
-  } catch (error) {
-    try { await clearAgentInputPermit(tabId, permit.id, { restoreMouseTarget: permit.allowMouseTarget, frameIds: [] }); } catch { /* a partial frame injection may already be gone */ }
-    throw new Error(`AGENT_INPUT_PERMIT_FAILED: ${String(error?.message || error)}`, { cause: error });
-  }
-}
-
 /** Dispatch one CDP input while briefly letting it reach the page through the shield. */
 export async function dispatchAgentInput(tabId, send, method, params) {
   const targetTabId = resolveShieldTabId(tabId);
   const shieldState = activeShields.get(targetTabId);
+  // While the user holds the tab, agent input is refused (the agent cannot
+  // press Done); a release still goes out so no press stays down. In the user
+  // phase the shield listeners are suspended and the frame lets input through,
+  // so a release needs no permit; in pending/resuming it does, but clearing
+  // that permit must not restore the frame's hit-testing over the owner.
+  const refused = userControlCdpGate(targetTabId, method, params);
+  if (refused) throw refused;
+  const phase = userControlPhaseFor(targetTabId);
+  const userHeld = phase && phase !== 'agent';
+  if (userHeld && phase === 'user' && isInputRelease(method, params)) return send(method, params);
   if (!shieldState?.options.blockMouseMovement) return send(method, params);
   if (!shieldState.readiness || !await shieldState.readiness) {
     throw new Error('AGENT_INPUT_SHIELD_UNAVAILABLE: the movement shield is not installed in the current tab.');
   }
 
   const permit = createAgentInputPermit(method, params);
+  if (userHeld) permit.restoreMouseTarget = false;
   const frameIds = await installAgentInputPermit(targetTabId, permit);
 
   try {
     return await send(method, params);
   } finally {
     try {
-      await clearAgentInputPermit(targetTabId, permit.id, { restoreMouseTarget: permit.allowMouseTarget, frameIds });
+      await clearAgentInputPermit(targetTabId, permit.id, {
+        restoreMouseTarget: permit.restoreMouseTarget ?? permit.allowMouseTarget, frameIds,
+      });
     } catch {
       // The page may have navigated or closed while the input was in flight.
     }
@@ -273,6 +231,12 @@ async function injectLockShield(tabId, options, frameId = null, expiresAt = null
         }
         if (el) {
           el.__bcBlockMouseMovement = blockMouse;
+          el.style.background =
+            'linear-gradient(to right, rgba(37,99,235,.48) 0%, transparent 4%),'
+            + 'linear-gradient(to left, rgba(37,99,235,.48) 0%, transparent 4%),'
+            + 'linear-gradient(to bottom, rgba(37,99,235,.48) 0%, transparent 5%),'
+            + 'linear-gradient(to top, rgba(37,99,235,.48) 0%, transparent 5%)';
+          el.style.boxShadow = 'inset 0 0 35px 7.5px rgba(37,99,235,.25)';
           // Hit-testing this transparent frame suppresses page :hover styles as
           // well as mouse events. Agent CDP dispatches briefly pass through it.
           el.style.pointerEvents = blockMouse ? 'auto' : 'none';
@@ -299,7 +263,7 @@ async function injectLockShield(tabId, options, frameId = null, expiresAt = null
           }
           if (!blockMouse && window.__bcAgentInputUntil > Date.now()) return;
           // An owner can still answer a vault approval card during an agent call.
-          if (typeof e.composedPath === 'function' && e.composedPath().some((node) => node && node.__bcVaultHost === true)) return;
+          if (typeof e.composedPath === 'function' && e.composedPath().some((node) => node && (node.__bcVaultHost === true || node.__bcUserControlHost === true))) return;
           e.preventDefault();
           e.stopImmediatePropagation();
         };
@@ -363,7 +327,11 @@ async function injectLockShield(tabId, options, frameId = null, expiresAt = null
   }
 }
 
-export async function showLockShield(tabId, label, keepCursor = false, movementLockOverride = undefined) {
+export async function showLockShield(tabId, label, keepCursor = false, movementLockOverride = undefined, context = null, restoring = false) {
+  // While the user holds control the agent shield must not come back over
+  // them; only the Done restore (restoring) may reinstall it. The router
+  // gate that refuses the call itself is Task 3.
+  if (!restoring && userControlPhaseFor(tabId) && userControlPhaseFor(tabId) !== 'agent') return false;
   const options = {
     label: label ?? null,
     keepCursor: keepCursor === true,
@@ -371,7 +339,9 @@ export async function showLockShield(tabId, label, keepCursor = false, movementL
       ? movementLockOverride
       : await agentMouseMovementLockEnabled(),
   };
-  const shieldState = { options, readiness: null, expiresAt: null };
+  const shieldContext = deriveShieldContext(context, tabControl.controller(tabId),
+    [...(taskLockShields.get(tabId)?.values() ?? [])]);
+  const shieldState = { options, readiness: null, expiresAt: null, context: shieldContext };
   activeShields.set(tabId, shieldState);
   const installation = injectLockShield(tabId, options);
   shieldState.readiness = installation;
@@ -383,6 +353,13 @@ export async function showLockShield(tabId, label, keepCursor = false, movementL
   if (activeShields.get(activeTabId) === shieldState && shieldState.readiness === installation) {
     shieldState.readiness = Promise.resolve(true);
   }
+  // The takeover pill belongs to movement shields only; a visual-only frame
+  // (movement lock off) takes any stale pill down with it.
+  if (options.blockMouseMovement && shieldContext) {
+    await installUserControlUi(tabId, shieldContext, { expiresAt: shieldState.expiresAt });
+  } else if (!options.blockMouseMovement) {
+    await hideUserControlUi(tabId);
+  }
   return true;
 }
 
@@ -391,7 +368,10 @@ export async function lingerLockShield(tabId, lingerMs) {
   const targetTabId = resolveShieldTabId(tabId);
   const shieldState = activeShields.get(targetTabId);
   if (!shieldState?.options.blockMouseMovement || hasTaskLockShield(targetTabId)) return;
+  const phase = userControlPhaseFor(targetTabId);
+  if (phase === 'user' || phase === 'takeover-pending') return;
   const expiresAt = Date.now() + lingerMs;
+  void updateUserControlExpiry(targetTabId, expiresAt);
   shieldState.expiresAt = expiresAt;
   try {
     await chrome.scripting.executeScript({
@@ -406,7 +386,23 @@ export async function lingerLockShield(tabId, lingerMs) {
 
 /** Reapply the active shield when a top-level or child document commits. */
 export async function refreshLockShield(tabId, frameId = null) {
-  const shieldState = activeShields.get(tabId);
+  const phase = userControlPhaseFor(tabId);
+  if (phase === 'user') {
+    await injectUserControlFrame(tabId, frameId);
+    await refreshUserControlUi(tabId, frameId);
+    return true;
+  }
+  let shieldState = activeShields.get(tabId);
+  if (!shieldState && (phase === 'takeover-pending' || phase === 'resuming')) {
+    // Worker recycle lost the shield state; the restored record rebuilds it.
+    const record = userControlFor(tabId);
+    shieldState = {
+      options: { label: 'agent controlling the tab', keepCursor: false, blockMouseMovement: true },
+      readiness: null, expiresAt: null,
+      context: { sessionId: record.sessionId, agentName: record.agentName, taskId: record.taskId },
+    };
+    activeShields.set(tabId, shieldState);
+  }
   if (!shieldState) return false;
   const { options, expiresAt } = shieldState;
   if (expiresAt && expiresAt <= Date.now()) return false;
@@ -419,6 +415,7 @@ export async function refreshLockShield(tabId, frameId = null) {
     return false;
   }
   if (shieldState.readiness === installation) shieldState.readiness = Promise.resolve(installed);
+  if (installed && options.blockMouseMovement) await refreshUserControlUi(tabId, frameId);
   return installed;
 }
 
@@ -426,7 +423,11 @@ export async function refreshLockShield(tabId, frameId = null) {
 export function moveLockShield(fromTabId, toTabId) {
   if (fromTabId === toTabId) return false;
   const shieldState = activeShields.get(fromTabId);
-  if (!shieldState) return false;
+  if (!shieldState) {
+    // No shield state (user phase after a worker recycle): the takeover UI
+    // still follows the tab, and the caller refreshes it on the replacement.
+    return moveUserControlUi(fromTabId, toTabId);
+  }
   activeShields.delete(fromTabId);
   activeShields.set(toTabId, shieldState);
   moveTaskLockShield(fromTabId, toTabId);
@@ -434,12 +435,14 @@ export function moveLockShield(fromTabId, toTabId) {
     if (target === fromTabId) activeShieldAliases.set(alias, toTabId);
   }
   activeShieldAliases.set(fromTabId, toTabId);
+  moveUserControlUi(fromTabId, toTabId);
   return true;
 }
 
 export function forgetLockShield(tabId) {
   activeShields.delete(tabId);
   forgetTaskLockShield(tabId);
+  forgetUserControlUi(tabId);
   // A removed source tab may still be the id captured by an in-flight router
   // finally block. Keep that alias until hideLockShield resolves its replacement.
   for (const [alias, target] of activeShieldAliases) {
@@ -459,6 +462,9 @@ export function discardLockShieldState(tabId) {
 
 export async function hideLockShield(tabId, lingerMs = 0) {
   const targetTabId = resolveShieldTabId(tabId);
+  // Done (or Task 3 session-release lifecycle) ends user control, never a
+  // per-call shield cleanup landing while the owner is typing.
+  if (userControlPhaseFor(targetTabId) && userControlPhaseFor(targetTabId) !== 'agent') return;
   // A browser_task may issue several independent MCP calls. Per-call cleanup
   // must not reopen the page between those steps while its task lease is live.
   if (hasTaskLockShield(targetTabId)) return;
@@ -501,6 +507,7 @@ export async function hideLockShield(tabId, lingerMs = 0) {
       ...(lingerMs !== 0 ? { args: [lingerMs] } : {}),
     });
   } catch {}
+  await hideUserControlUi(targetTabId);
 }
 
 /** Temporarily hide the visual frame during screenshots without changing input protection. */
@@ -556,3 +563,17 @@ export async function setAgentCursorHidden(tabId, hidden) {
   await Promise.race([toggle, new Promise((r) => { timer = setTimeout(r, 1000); })]);
   clearTimeout(timer);
 }
+
+// User-control handover mechanics (lib/user-control-ui.js owns validation and
+// phase transitions): suspend removes input blocking so the owner can type;
+// restore reinstalls the movement shield, then lingers it like a finished
+// call unless a task lease holds it, and reports the pill expiry.
+registerUserControlShieldHooks({
+  suspend: (tabId) => suspendShieldPage(tabId),
+  restore: async (tabId, context) => {
+    const label = context.agentName ? `agent ${context.agentName} controlling the tab` : 'agent controlling the tab';
+    if (!await showLockShield(tabId, label, false, true, context, true)) return { ok: false };
+    await lingerLockShield(tabId, 30_000);
+    return { ok: true, expiresAt: activeShields.get(tabId)?.expiresAt ?? null };
+  },
+});

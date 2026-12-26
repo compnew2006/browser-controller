@@ -14,7 +14,7 @@
  * shadow roots + same-origin iframes); anything ambiguous is reported, never guessed.
  */
 
-export const PAGE_DOM_VERSION = 19;
+export const PAGE_DOM_VERSION = 20;
 
 /**
  * `refBase`: the highest ref number the tab's earlier documents showed (lib/state.js
@@ -66,7 +66,10 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
    * (`data-bc-upload`) sits on the file input the agent fills, and the print
    * guard writes its flag (`data-bc-print`) on <html>.
    */
-  const EXTENSION_ATTRS = new Set(['data-bc-cursor']);
+  // data-bc-user-control: the takeover pill/notch host (control/user-control-notch.js).
+  // It normally lives inside the shield, but if the page removes the shield it is
+  // re-appended to <html> — the marker must exclude it wherever it lives (Law 5).
+  const EXTENSION_ATTRS = new Set(['data-bc-cursor', 'data-bc-user-control']);
   function hasExtensionAttr(el) {
     if (!el || typeof el.getAttribute !== 'function') return false;
     for (const name of EXTENSION_ATTRS) if (el.getAttribute(name) != null) return true;
@@ -137,6 +140,8 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
     if (!el || el.nodeType !== 1) return null;
     // The vault approval card (vault/vault-card.js) is the owner's: agents never read, focus or aim at it.
     if (el.__bcVaultHost === true) return null;
+    // Same for the user-control pill/notch: its Done button is never agent-readable.
+    if (el.__bcUserControlHost === true) return null;
     if (el.shadowRoot) return el.shadowRoot;
     try {
       if (typeof chrome !== 'undefined' && chrome.dom && chrome.dom.openOrClosedShadowRoot) return chrome.dom.openOrClosedShadowRoot(el) || null;
@@ -787,7 +792,7 @@ export function PAGE_DOM_INSTALL(version, refBase = 0) {
    * it in the page's [id] space), so it is found by the marker attribute.
    */
   function isOwnOverlay(n) {
-    return !!(n && typeof n.closest === 'function' && n.closest('[id^="__bc-"], [data-bc-cursor]'));
+    return !!(n && typeof n.closest === 'function' && n.closest('[id^="__bc-"], [data-bc-cursor], [data-bc-user-control]'));
   }
   /** Topmost page element at a point in one document or shadow root. */
   function topAt(root, x, y) {

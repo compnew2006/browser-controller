@@ -378,6 +378,8 @@
       max-width: 72px; overflow: hidden; text-overflow: ellipsis;
     }
     .ctrl-owner.idle { color: var(--ink-2); }
+    /* user holds the tab: the label is the state, never ellipsised away */
+    .ctrl-owner[data-user-control-tab] { max-width: none; white-space: normal; }
 
     /* ── Agent rows ─────────────────────────────────────────────────── */
     .agent-row {

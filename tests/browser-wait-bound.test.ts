@@ -14,7 +14,7 @@ vi.mock('../extension/lib/page-exec.js', () => ({
 }));
 vi.mock('../extension/lib/trusted-input.js', () => ({ requireSender: vi.fn(), pointInfo: vi.fn(), releaseShield: vi.fn() }));
 vi.mock('../extension/lib/drag-input.js', () => ({ withFrames: vi.fn() }));
-vi.mock('../extension/lib/state.js', () => ({ fallbackByTab: new Map(), persistSessionState: vi.fn() }));
+vi.mock('../extension/lib/state.js', () => ({ fallbackByTab: new Map(), persistSessionState: vi.fn(), registerPersistedSection: vi.fn() }));
 
 const { handleWait } = await import('../extension/handlers/inspection.js');
 

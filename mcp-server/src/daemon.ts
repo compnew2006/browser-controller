@@ -58,6 +58,7 @@ import {
 } from './protocol/index.js';
 import { ExtensionBridge } from './bridge.js';
 import { createDaemonBridge } from './daemon-bridge.js';
+import { forwardUserControlToSession } from './bridge-user-control.js';
 import { isActivityContextFrame, isBatchFinishedFrame } from './protocol/frames.js';
 import { isKnownWireTool } from './protocol/wire-tools.js';
 import { checkPresentedToken } from './daemon-auth.js';
@@ -151,6 +152,7 @@ class Daemon {
       enrollmentSecret: this.enrollmentSecret,
       reconnectWaitMs: RECONNECT_WAIT_MS,
       sessionRoster: () => [...this.clients.values()].map((client) => client.sessionId),
+      onUserControl: (event) => forwardUserControlToSession(this.clients.values(), event, (client, msg) => this.sendToClient(client, msg)),
     });
     const vaultTransport: VaultTransport = {
       getBrowserContext: async (sessionId) => this.bridge.vaultTransport.getBrowserContext(sessionId),

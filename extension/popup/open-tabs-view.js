@@ -42,20 +42,56 @@ export function controlBadgeParts(ctrl, agents) {
   };
 }
 
+/** Live takeovers by tab id, from the status payload's userControls list. */
+function userControlsByTab(userControls) {
+  const byTab = new Map();
+  for (const uc of Array.isArray(userControls) ? userControls : []) {
+    if (uc && Number.isInteger(uc.tabId)) byTab.set(uc.tabId, uc);
+  }
+  return byTab;
+}
+
+/** The takeover holding a tab: the payload list wins, the row's copy backs it up. */
+function userControlOf(tab, byTab) {
+  return byTab.get(tab.id) ?? tab.userControl ?? null;
+}
+
 /**
  * Everything that changes the rows' STRUCTURE. The running/idle flag of a
  * controlled tab is deliberately left out: it flips on every agent call, and a
  * rebuild would drop keyboard focus and the user's pending Pin choice — the
  * badge is patched in place instead (controlBadgeParts).
  */
-export function openTabsSignature(tabs, agents) {
+export function openTabsSignature(tabs, agents, userControls = []) {
+  const byTab = userControlsByTab(userControls);
   return JSON.stringify({
-    tabs: tabs.map((t) => [
-      t.id, t.title, t.url, t.active, t.lockedBy || null, !!t.otherWindow,
-      t.controlledBy ? [t.controlledBy.sessionId, t.controlledBy.agentName] : null,
-    ]),
+    tabs: tabs.map((t) => {
+      const uc = userControlOf(t, byTab);
+      return [
+        t.id, t.title, t.url, t.active, t.lockedBy || null, !!t.otherWindow,
+        t.controlledBy ? [t.controlledBy.sessionId, t.controlledBy.agentName] : null,
+        uc ? [uc.takeoverId, uc.phase, uc.sessionId, uc.agentName, uc.taskId] : null,
+      ];
+    }),
     agents: (agents || []).filter(Boolean).map((a) => [a.sessionId, a.name]),
   });
+}
+
+/**
+ * Badge + return action for a tab the user holds (the popup fallback when
+ * the page notch is unavailable). The button carries the takeoverId so the
+ * background can refuse a stale click for an earlier takeover; pin/unpin
+ * are not offered while user control lasts (the background refuses them).
+ */
+export function userControlRowParts(uc, agents) {
+  const who = agentLabelFor(agents, uc.sessionId, uc.agentName);
+  const label = uc.phase === 'takeover-pending' ? 'Handing control to you…'
+    : uc.phase === 'resuming' ? 'Returning control…'
+    : 'You control this tab';
+  return {
+    label,
+    title: `${label} — ${who} is waiting${uc.taskId ? ` (task ${uc.taskId})` : ''}. Return control hands the tab back.`,
+  };
 }
 
 /**
@@ -63,13 +99,26 @@ export function openTabsSignature(tabs, agents) {
  * the user made but hasn't applied: they win over the default selection (the
  * agent controlling the tab), so a rebuild never retargets the 📌 button.
  */
-export function renderOpenTabRows(tabs, agents, picks = new Map()) {
+export function renderOpenTabRows(tabs, agents, picks = new Map(), userControls = []) {
   const roster = (agents || []).filter(Boolean);
+  const byTab = userControlsByTab(userControls);
   return tabs
     .map((t) => {
       const title = escapeHtml(t.title || t.url || `tab ${t.id}`);
       const cls = `tab-title${t.active ? ' active' : ''}${t.otherWindow ? ' other' : ''}`;
       const tip = escapeHtml(t.otherWindow ? `${t.url || ''} (in another window)` : t.url || '');
+      const uc = userControlOf(t, byTab);
+      if (uc) {
+        const parts = userControlRowParts(uc, roster);
+        const disabled = uc.phase === 'resuming' ? ' disabled' : '';
+        return `<div class="tab-row" data-tab="${t.id}">
+          <span class="${cls}" title="${tip}">${title}</span>
+          <span class="tab-pin">
+            <span class="ctrl-owner" data-user-control-tab="${t.id}" title="${escapeHtml(parts.title)}">✋ ${escapeHtml(parts.label)}</span>
+            <button class="btn-mini" data-action="returnUserControl" data-tab="${t.id}" data-takeover="${escapeHtml(uc.takeoverId || '')}" title="Hand this tab back to the agent"${disabled}>Return control</button>
+          </span>
+        </div>`;
+      }
       if (t.lockedBy) {
         // Locked: show owner + an unpin (✕) button. No dropdown.
         const ownerName = agentLabelFor(roster, t.lockedBy);

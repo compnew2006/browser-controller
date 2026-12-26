@@ -16,6 +16,7 @@ import { parseTarget, targetLabel } from '../lib/target.js';
 import { refErrorMessage, reboundNote } from '../lib/ref-errors.js';
 import { dispatchAgentInput } from '../lib/overlay.js';
 import { printGuard, printRequestLine, printRequestTracker } from '../lib/print-guard.js';
+import { waitForUserDone } from '../lib/user-control.js';
 
 /** browser_snapshot: the default and the largest `maxChars`. */
 export const SNAPSHOT_MAX_CHARS = 8_000;
@@ -59,14 +60,51 @@ function globSource(pattern) {
 }
 
 /**
- * browser_wait (contract 3.0): exactly one of target / url / ms. `target` waits until it
- * is visible (`gone: true`: hidden or removed); `url` is a substring of location.href, or
- * a glob when it has a `*`; `ms` is a plain delay that must fit in the timeout.
+ * browser_wait {until:"user-done"}: the reliable wait while the user controls
+ * the tab (design 2026-12-14). Resolves from extension state alone — no page
+ * read, so it is exempt from the user-control gate and the tab mutex. Done
+ * (finished, tab closed, session released, or never controlled) is a success
+ * naming the fresh snapshot; still-waiting at timeout is also a success, so
+ * the agent calls it again instead of treating the wait as a failure.
+ */
+async function waitUserDone(params, signal, timeout, notes, elapsed) {
+  const { tabId } = params;
+  if (!Number.isInteger(tabId)) throw new Error('INVALID_ARGUMENT: tabId is required for until:"user-done"');
+  const result = await waitForUserDone(tabId, timeout, signal);
+  if (result.aborted) {
+    return { success: false, error: 'TIMEOUT: wait cancelled by the caller', userControl: result };
+  }
+  if (!result.done) {
+    return {
+      success: true,
+      text: [`still waiting: the user is controlling tab ${tabId}; call browser_wait {tabId:${tabId}, until:"user-done"} again`, ...notes].join('\n'),
+      elapsed: elapsed(),
+      userControl: result,
+    };
+  }
+  return {
+    success: true,
+    text: [`ok after ${elapsed()} ms`, ...notes,
+      `user control finished on tab ${tabId}; take a fresh snapshot before acting`].join('\n'),
+    elapsed: elapsed(),
+    userControl: result,
+  };
+}
+
+/**
+ * browser_wait (contract 3.0): exactly one of target / url / ms / until.
+ * `target` waits until it is visible (`gone: true`: hidden or removed); `url`
+ * is a substring of location.href, or a glob when it has a `*`; `ms` is a
+ * plain delay that must fit in the timeout; `until:"user-done"` waits for the
+ * user to return control of the tab.
  */
 export async function handleWait(params, _sessionId, _agentName, signal) {
-  const { tabId, target, gone = false, url, ms } = params;
-  const given = [target != null, url != null && url !== '', ms != null].filter(Boolean).length;
-  if (given !== 1) throw new Error('INVALID_ARGUMENT: give exactly one of target, url or ms');
+  const { tabId, target, gone = false, url, ms, until } = params;
+  if (until !== undefined && until !== 'user-done') {
+    throw new Error(`INVALID_ARGUMENT: unknown until "${until}"; use until:"user-done" to wait for the user to return control`);
+  }
+  const given = [target != null, url != null && url !== '', ms != null, until != null].filter(Boolean).length;
+  if (given !== 1) throw new Error('INVALID_ARGUMENT: give exactly one of target, url, ms or until');
   if (gone && target == null) throw new Error('INVALID_ARGUMENT: gone applies to target only');
   const requested = Number.isFinite(params.timeout) ? params.timeout : WAIT_DEFAULT_MS;
   const timeout = Math.min(Math.max(0, requested), WAIT_HARD_MAX_MS);
@@ -74,6 +112,8 @@ export async function handleWait(params, _sessionId, _agentName, signal) {
   const started = Date.now();
   const elapsed = () => Date.now() - started;
   const ok = (extra = []) => ({ success: true, text: [`ok after ${elapsed()} ms`, ...notes, ...extra].join('\n'), elapsed: elapsed() });
+
+  if (until === 'user-done') return waitUserDone(params, signal, timeout, notes, elapsed);
 
   if (ms != null) {
     if (!(ms >= 0)) throw new Error('INVALID_ARGUMENT: ms must be a number of milliseconds');
@@ -357,7 +397,9 @@ export async function handleSnapshot(params) {
   const full = rebound ? { ...reply, text: `${reply.text}\n${reboundNote(rebound)}` } : reply;
   // Comparison belongs after daemon vault sanitization; expose only the page's
   // ephemeral identity as machine metadata and leave the full text untouched.
-  return params.delta === true ? { ...full, snapshotEpoch: __snapshotEpoch } : full;
+  // Name the tab read, so a resume re-read can refuse a snapshot that
+  // answered for a different tab than the takeover's.
+  return params.delta === true ? { ...full, tabId, snapshotEpoch: __snapshotEpoch } : { ...full, tabId };
 }
 
 /**
