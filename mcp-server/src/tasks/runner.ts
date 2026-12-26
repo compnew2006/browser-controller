@@ -26,9 +26,10 @@
  * without executing. Every save re-reads the stored record
  * (`user-control.ts` guard): a cancel marker aborts, a stored
  * `paused-user-control` pause wins over a stale save (progress merges).
- * A `USER_IN_CONTROL` refusal pauses step not-run (`not-started`) or
- * `unknown` (in flight / verification snapshot); a fast Done recorded
- * before the refusal settles reconciles/re-reads and continues once.
+ * A `USER_IN_CONTROL` refusal — step, verification, or Gap B gate read
+ * (`login-gates.ts` throws the same signal) — pauses step not-run
+ * (`not-started`) or `unknown` (in flight); a fast Done recorded before
+ * the refusal settles reconciles/re-reads and continues once.
  * Post-fill username check (Gap B): `login-check.ts` / `login-gates.ts`.
  * Prepare-element-before-click (Gap A): `prepare.ts` — one scroll
  * (+hover when hidden) and one retry, as sub-evidence, never a new step.
@@ -223,6 +224,18 @@ async function runTaskSteps(
       forcePause: count > 1,
     });
   };
+  // Gap B gate UC refusal (`login-gates.ts` throws): pause step not-run,
+  // or — fast Done recorded — retry (pre-step gate via `index -= 1`; the
+  // reconciled-fill check in place, its step already ok).
+  const runGate = async (step: TaskStep, index: number, gate: () => Promise<Task | null>): Promise<{ held: Task | null } | { retry: true }> => {
+    try {
+      return { held: await gate() };
+    } catch (error) {
+      if (!(error instanceof UserControlInterruption)) throw error;
+      const settled = await settle(step, index, error.evidence);
+      return settled.kind === 'paused' ? { held: settled.task } : { retry: true };
+    }
+  };
 
   for (let index = 0; index < task.steps.length; index++) {
     const step = task.steps[index];
@@ -262,8 +275,11 @@ async function runTaskSteps(
       if (resumed.outcome === 'confirmed') {
         if (unknownTabId !== undefined) boundTabId = unknownTabId;
         // A reconciled fill was never username-checked: check it now.
-        const held = await checkFillAfterReconcile(task, step, index, typeof step.params.tabId === 'number' ? step.params.tabId : boundTabId, options, tools);
-        if (held) return held;
+        const checkReconciled = () =>
+          checkFillAfterReconcile(task, step, index, typeof step.params.tabId === 'number' ? step.params.tabId : boundTabId, options, tools);
+        let gate = await runGate(step, index, checkReconciled);
+        while ('retry' in gate) gate = await runGate(step, index, checkReconciled);
+        if (gate.held) return gate.held;
         continue;
       }
       if (resumed.outcome === 'unknown') return task;
@@ -352,8 +368,13 @@ async function runTaskSteps(
     }
 
     // The pre-step gates (Gap B): submit gate + replace-login warning.
-    const heldBeforeStep = await runPreStepGates(task, step, index, validated, boundTabId, lastUrl, options, tools);
-    if (heldBeforeStep) return heldBeforeStep;
+    const gateBeforeStep = await runGate(step, index, () =>
+      runPreStepGates(task, step, index, validated, boundTabId, lastUrl, options, tools));
+    if ('retry' in gateBeforeStep) {
+      index -= 1;
+      continue;
+    }
+    if (gateBeforeStep.held) return gateBeforeStep.held;
 
     // The tool call runs under the recovery policy (`recovery.ts`):
     // attempts share the one validation and the one approval above, so a
@@ -418,8 +439,11 @@ async function runTaskSteps(
       // result is already ok — verification already ran, against the fresh
       // read, inside the reconciliation — so the step is done. A
       // reconciled fill was never username-checked: check it now.
-      const held = await checkFillAfterReconcile(task, step, index, typeof validated.tabId === 'number' ? validated.tabId : boundTabId, options, tools);
-      if (held) return held;
+      const checkReconciled = () =>
+        checkFillAfterReconcile(task, step, index, typeof validated.tabId === 'number' ? validated.tabId : boundTabId, options, tools);
+      let gate = await runGate(step, index, checkReconciled);
+      while ('retry' in gate) gate = await runGate(step, index, checkReconciled);
+      if (gate.held) return gate.held;
       await saveTaskUnlessCancelled(task, options.tasksDir);
       continue;
     }

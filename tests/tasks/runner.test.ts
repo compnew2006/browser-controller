@@ -13,7 +13,7 @@ import { planTask } from '../../mcp-server/src/tasks/planner.js';
 import { isMutatingTool, runTask } from '../../mcp-server/src/tasks/runner.js';
 import type { Task } from '../../mcp-server/src/tasks/types.js';
 import type { ToolDefinition, ToolHost, ToolResult } from '../../mcp-server/src/tools/types.js';
-import { failureResult, textResult } from '../../mcp-server/src/tools/types.js';
+import { failureResult, outcomeOf, textResult } from '../../mcp-server/src/tools/types.js';
 import { toolMap } from '../../mcp-server/src/tools/registry.js';
 
 let dir: string;
@@ -1613,5 +1613,245 @@ describe('runner user-control pause (Task 5)', () => {
     expect(paused.state).toBe('paused-user-control');
     expect(paused.steps[0]?.result).toBeUndefined();
     expect((await loadTask('task-uc', dir))?.userControl?.takeoverId).toBe('take-1');
+  });
+
+  // Gap B gate reads (login-gates.ts) meet the same freeze as step reads:
+  // a USER_IN_CONTROL refusal there must pause for Done, never fail the
+  // task terminally or ask a question while the user holds the tab.
+  const ucLine =
+    'USER_IN_CONTROL: The user is controlling tab 7. Wait with browser_wait {tabId:7, until:"user-done"}; then take a fresh snapshot before acting.';
+  const ucOutcome = () =>
+    outcomeOf({
+      success: false,
+      error: ucLine,
+      code: 'USER_IN_CONTROL',
+      userControl: {
+        code: 'USER_IN_CONTROL', tabId: 7, takeoverId: 'take-1', epoch: 1,
+        sessionId: 'sess-1', taskId: 'task-uc-gate', phase: 'user',
+        dispatchState: 'not-started', started: false,
+      },
+    });
+  const gateVaultSchema = z
+    .object({
+      action: z.enum(['fill', 'save_login', 'list']),
+      tabId: z.number().optional(),
+      handle: z.string().optional(),
+    })
+    .strict();
+  const gateTypeSchema = z.object({ tabId: z.number().optional(), key: z.string().optional() }).strict();
+  const filledRightText =
+    '- textbox "Email" [ref=e1] value="owner@example.com"\n' +
+    '- textbox "Password" [ref=e2] value="••••"\n' +
+    '- button "Sign in" [ref=e3]';
+  const filledSnapshot = () =>
+    outcomeOf({ success: true, text: filledRightText, url: 'https://example.com/login', tabId: 7 });
+
+  function gateTask(id: string, steps: Task['steps']): Task {
+    return {
+      id,
+      goal: 'Log in as the owner',
+      constraints: ['allow-mutations'],
+      steps,
+      state: 'planned',
+      evidence: [],
+      sessionId: 'sess-1',
+    };
+  }
+  const fillStep = (result?: Task['steps'][number]['result']): Task['steps'][number] => ({
+    tool: 'browser_vault',
+    params: { action: 'fill', handle: 'cred_handle', tabId: 7, expectedAccount: 'owner@example.com' },
+    verify: [{ kind: 'text-present', value: 'Sign in' }],
+    ...(result ? { result } : {}),
+  });
+  const submitStep: Task['steps'][number] = {
+    tool: 'browser_type',
+    params: { key: 'Enter', tabId: 7 },
+    verify: [{ kind: 'no-error-text', value: "isn't working" }],
+  };
+
+  it('pauses instead of failing when the submit-gate snapshot is refused USER_IN_CONTROL', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_type', fakeTool('browser_type', calls, textResult('submitted'), false, gateTypeSchema)],
+      ['browser_snapshot', fakeTool('browser_snapshot', calls, ucOutcome(), true, tabSchema)],
+    ]);
+    // Fill already verified ok; the submit is next and has not run. No
+    // stored pause exists yet — the gate refusal is the first sign.
+    await saveTask(gateTask('task-uc-gate', [fillStep({ status: 'ok', detail: 'filled' }), submitStep]), dir);
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      questions: {
+        ask: async (input) => {
+          asked.push(input.text);
+          throw new Error('no question while the user holds the tab');
+        },
+      },
+    });
+
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('ok');
+    expect(paused.steps[1]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_type');
+    expect(asked).toEqual([]);
+    const stored = await loadTask('task-uc-gate', dir);
+    expect(stored?.state).toBe('paused-user-control');
+    expect(stored?.userControl?.tabId).toBe(7);
+    expect(stored?.userControl?.phase).toBe('user');
+  });
+
+  it('a fast Done before the submit-gate refusal settles re-reads, re-runs the gate, and submits once', async () => {
+    const calls: string[] = [];
+    let snapshotCalls = 0;
+    const snapshot: ToolDefinition = {
+      name: 'browser_snapshot',
+      summary: 'Scripted snapshot for the gate fast-Done test',
+      description: 'Refuses USER_IN_CONTROL once, then reads the filled form.',
+      inputSchema: tabSchema,
+      idempotent: true,
+      handler: async () => {
+        snapshotCalls += 1;
+        return snapshotCalls === 1 ? ucOutcome() : filledSnapshot();
+      },
+    };
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_type', fakeTool('browser_type', calls, textResult('submitted'), false, gateTypeSchema)],
+      ['browser_snapshot', snapshot],
+    ]);
+    const task = gateTask('task-uc-gate', [fillStep({ status: 'ok', detail: 'filled' }), submitStep]);
+    // Done already recorded before the gate refusal settles.
+    task.userControl = {
+      takeoverId: 'take-1',
+      tabId: 7,
+      sessionId: 'sess-1',
+      phase: 'finished',
+      startedAt: Date.now() - 1000,
+      finishedAt: Date.now(),
+    };
+    await saveTask(task, dir);
+
+    const done = await runTask('task-uc-gate', { tasksDir: dir, tools, host: dummyHost });
+
+    expect(done.state).toBe('done');
+    expect(calls.filter((call) => call === 'browser_type')).toHaveLength(1);
+    // Gate refusal, settle re-read, gate re-read, verification read: the
+    // submit was checked against a fresh snapshot, not waved through.
+    expect(snapshotCalls).toBe(4);
+  });
+
+  it('pauses instead of failing when the reconciled-fill check snapshot is refused USER_IN_CONTROL', async () => {
+    const calls: string[] = [];
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_type', fakeTool('browser_type', calls, textResult('submitted'), false, gateTypeSchema)],
+      ['browser_snapshot', fakeTool('browser_snapshot', calls, ucOutcome(), true, tabSchema)],
+    ]);
+    await saveTask(
+      gateTask('task-uc-gate', [
+        fillStep({ status: 'unknown', tabId: 7, detail: 'interrupted in flight by user control on tab 7' }),
+        submitStep,
+      ]),
+      dir,
+    );
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      // Reconciliation confirms the fill from this read; the username
+      // check that follows it is the read the takeover refuses.
+      recovery: { readPage: async () => ({ url: 'https://example.com/login', text: filledRightText }) },
+    });
+
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result?.status).toBe('ok');
+    expect(paused.steps[1]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_type');
+    expect((await loadTask('task-uc-gate', dir))?.userControl?.tabId).toBe(7);
+  });
+
+  it('pauses instead of failing when the save_login gate snapshot is refused USER_IN_CONTROL', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_snapshot', fakeTool('browser_snapshot', calls, ucOutcome(), true, tabSchema)],
+    ]);
+    await saveTask(
+      gateTask('task-uc-gate', [
+        {
+          tool: 'browser_vault',
+          params: { action: 'save_login', tabId: 7 },
+          verify: [{ kind: 'text-present', value: 'Sign in' }],
+        },
+      ]),
+      dir,
+    );
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      questions: {
+        ask: async (input) => {
+          asked.push(input.text);
+          throw new Error('no question while the user holds the tab');
+        },
+      },
+    });
+
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_vault');
+    expect(asked).toEqual([]);
+    expect((await loadTask('task-uc-gate', dir))?.userControl?.tabId).toBe(7);
+  });
+
+  it('pauses instead of asking replace-login when listing saved logins is refused USER_IN_CONTROL', async () => {
+    const calls: string[] = [];
+    const asked: string[] = [];
+    const tools = new Map<string, ToolDefinition>([
+      ['browser_vault', fakeTool('browser_vault', calls, textResult('vault ok'), false, gateVaultSchema)],
+      ['browser_snapshot', fakeTool('browser_snapshot', calls, filledSnapshot(), true, tabSchema)],
+    ]);
+    await saveTask(
+      gateTask('task-uc-gate', [
+        {
+          tool: 'browser_vault',
+          params: { action: 'save_login', tabId: 7 },
+          verify: [{ kind: 'text-present', value: 'Sign in' }],
+        },
+      ]),
+      dir,
+    );
+
+    const paused = await runTask('task-uc-gate', {
+      tasksDir: dir,
+      tools,
+      host: dummyHost,
+      vault: {
+        listAccounts: async () => {
+          throw new Error(ucLine);
+        },
+      },
+      questions: {
+        ask: async (input) => {
+          asked.push(input.text);
+          throw new Error('no question while the user holds the tab');
+        },
+      },
+    });
+
+    expect(paused.state).toBe('paused-user-control');
+    expect(paused.steps[0]?.result).toBeUndefined();
+    expect(calls).not.toContain('browser_vault');
+    expect(asked).toEqual([]);
+    expect(paused.evidence.join('\n')).not.toContain('could not list the saved logins');
+    expect((await loadTask('task-uc-gate', dir))?.userControl?.tabId).toBe(7);
   });
 });

@@ -16,13 +16,21 @@
  * failed) when it stops the run, or null to keep running. The runner's
  * only job at each hook is `const held = await gate(...); if (held)
  * return held;` — the gate never executes a step itself, and it never
- * submits anything.
+ * submits anything. One exception to the return contract: a gate read
+ * refused `USER_IN_CONTROL` throws `UserControlInterruption`, so the
+ * runner pauses for Done (step not-run) exactly as for its own reads —
+ * a takeover is never a terminal failure, and no question is asked
+ * while the user holds the tab.
  *
  * The password field value is never read, logged, or included in
  * evidence anywhere in these gates: see `login-check.ts`.
  */
 import { loadTask } from './store.js';
-import { saveTaskUnlessPausedOrCancelled } from './user-control.js';
+import {
+  UserControlInterruption,
+  saveTaskUnlessPausedOrCancelled,
+  userControlEvidenceOf,
+} from './user-control.js';
 import { failStep, failTask } from './fail.js';
 import { originOf } from './session.js';
 import { readFreshSnapshot, type PageSnapshot } from './verify.js';
@@ -51,6 +59,26 @@ import { loginVerifiedConstraint, replaceApprovedConstraint } from './login-cons
 import type { Task, TaskStep } from './types.js';
 import type { ToolDefinition } from '../tools/types.js';
 import type { RunTaskOptions } from './runner-options.js';
+
+/**
+ * A gate read refused `USER_IN_CONTROL` is a takeover, not a failure:
+ * throw the runner's settle signal so it pauses for Done and resumes
+ * from the same step, instead of failing terminally (or asking a
+ * question) while the user holds the tab — the pause-aware saves alone
+ * only rescue the run when the daemon already persisted the pause, and
+ * the gate refusal can be the first sign of the takeover. The gated
+ * step has not dispatched (submit/save_login), and a reconciled fill is
+ * already `ok`, so nothing is in flight: `dispatchState` is asserted
+ * `not-started` — the coded-line evidence a wrapped snapshot/list error
+ * carries has none, and settle would otherwise read it as in-flight and
+ * mark the step `unknown`.
+ */
+function throwIfUserControl(error: unknown): void {
+  const evidence = userControlEvidenceOf(error);
+  if (evidence) {
+    throw new UserControlInterruption({ ...evidence, dispatchState: 'not-started' });
+  }
+}
 
 /**
  * The post-fill username check, run against a snapshot taken after a
@@ -132,7 +160,8 @@ export async function checkFillAndMaybePause(
  * checked: check it now, against a fresh snapshot, before anything later
  * in the task can submit as that account. Not a fill step, nothing to
  * check: returns null. A snapshot that cannot be read fails the task
- * rather than submitting unchecked.
+ * rather than submitting unchecked — unless the read was refused
+ * `USER_IN_CONTROL`, which throws for the runner to pause on.
  */
 export async function checkFillAfterReconcile(
   task: Task,
@@ -147,6 +176,7 @@ export async function checkFillAfterReconcile(
   try {
     snapshot = await readFreshSnapshot(tools, options.host, tabId, 'to check the filled account after reconciling the step');
   } catch (error) {
+    throwIfUserControl(error);
     const detail = error instanceof Error ? error.message : String(error);
     await failTask(task, `could not verify the filled account after reconciling step ${index + 1} (browser_vault fill): ${detail}`, options.tasksDir);
     return task;
@@ -182,7 +212,8 @@ export async function checkFillAfterReconcile(
  *   (`login-approved-account`): the user approved proceeding as that
  *   account, not as whatever the field holds now. A snapshot that
  *   cannot be read fails the submit step as `verify-failed`: the step
- *   never runs on an unverified account.
+ *   never runs on an unverified account. A read refused
+ *   `USER_IN_CONTROL` instead throws for the runner to pause on.
  * - The replace-login warning: before a save_login step runs, list the
  *   logins already saved for the page's origin. A different saved
  *   username means the save would replace that login, so the task asks
@@ -191,7 +222,8 @@ export async function checkFillAfterReconcile(
  *   approved is recorded on the task and never re-asked. When the saved
  *   logins cannot be listed at all, the task asks anyway — the user
  *   decides with that stated — instead of saving over an account it
- *   could not see.
+ *   could not see. A snapshot/list read refused `USER_IN_CONTROL`
+ *   instead throws for the runner to pause on, question unasked.
  */
 export async function runPreStepGates(
   task: Task,
@@ -211,6 +243,7 @@ export async function runPreStepGates(
       try {
         gateSnapshot = await readFreshSnapshot(tools, options.host, gateTabId, 'to check the filled account before submit');
       } catch (error) {
+        throwIfUserControl(error);
         const detail = error instanceof Error ? error.message : String(error);
         await failStep(task, step, index, 'verify-failed', `cannot verify the filled account before submit: ${detail}`, options.tasksDir);
         return task;
@@ -264,6 +297,7 @@ export async function runPreStepGates(
     try {
       page = await readFreshSnapshot(tools, options.host, saveTabId, 'to check the saved logins before save_login');
     } catch (error) {
+      throwIfUserControl(error);
       const detail = error instanceof Error ? error.message : String(error);
       await failStep(task, step, index, 'failed', `cannot check the saved logins before save_login: ${detail}`, options.tasksDir);
       return task;
@@ -279,6 +313,9 @@ export async function runPreStepGates(
     try {
       saved = await listAccounts(origin, saveTabId);
     } catch (error) {
+      // A takeover refusing the list is not "could not list": pause for
+      // Done instead of asking the replace-login question mid-takeover.
+      throwIfUserControl(error);
       const detail = error instanceof Error ? error.message : String(error);
       task.evidence.push(`step ${index + 1} (browser_vault): could not list the saved logins for ${origin} before save_login (${detail}) — asking before saving`);
       await saveTaskUnlessPausedOrCancelled(task, options.tasksDir);

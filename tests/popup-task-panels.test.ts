@@ -115,6 +115,57 @@ describe('Tasks panel from taskStatus', () => {
     expect(html).toContain('data-task-id="task-2"');
     expect(html).toContain('aria-current="true"');
   });
+
+  it('renders a held task as two rows: its selectable row, then the Return control row', () => {
+    const heldTask = {
+      id: 'task-held',
+      goal: 'Log in and open the dashboard',
+      state: 'paused-user-control',
+      steps: [
+        { step: 1, tool: 'browser_vault', status: 'ok' },
+        { step: 2, tool: 'browser_type', status: 'not-run' },
+      ],
+    };
+    const userControls = [
+      { taskId: 'task-held', tabId: 7, takeoverId: 'take-1', phase: 'user', agentName: 'agent-a' },
+    ];
+    const html = renderTaskRows([heldTask, runningTask], null, userControls);
+    // The held task contributes exactly two rows, the other task one.
+    expect((html.match(/class="task-row"/g) ?? []).length).toBe(3);
+    expect(html).toContain('data-action="selectTask"');
+    expect(html).toContain('data-task-id="task-held"');
+    expect(html).toContain('Paused — you control the tab');
+    expect(html).toContain('data-action="returnUserControl"');
+    expect(html).toContain('data-tab="7"');
+    expect(html).toContain('data-takeover="take-1"');
+    expect(html).toContain('>Return control</button>');
+    expect(html).toContain('Paused on tab 7 while you control it');
+    // The held row follows its selectable row, before the next task.
+    expect(html.indexOf('data-task-id="task-held"')).toBeLessThan(html.indexOf('data-action="returnUserControl"'));
+    expect(html.indexOf('data-action="returnUserControl"')).toBeLessThan(
+      html.indexOf('Open the dashboard and confirm it loaded'),
+    );
+    // Without the takeover the same task is a single row, no return action.
+    const unheld = renderTaskRows([heldTask], null, []);
+    expect((unheld.match(/class="task-row"/g) ?? []).length).toBe(1);
+    expect(unheld).not.toContain('Return control');
+  });
+
+  it('renders the held row first for a held task missing from the list, and invents none without a taskId', () => {
+    const userControls = [
+      { taskId: 'task-not-listed', tabId: 9, takeoverId: 'take-2', phase: 'user' },
+      { tabId: 11, takeoverId: 'take-3', phase: 'user' },
+    ];
+    const html = renderTaskRows([runningTask], null, userControls);
+    expect((html.match(/class="task-row"/g) ?? []).length).toBe(2);
+    expect(html).toContain('Task task-not-listed');
+    expect(html).toContain('data-tab="9"');
+    expect(html).toContain('data-takeover="take-2"');
+    expect(html).not.toContain('data-tab="11"');
+    expect(html.indexOf('data-action="returnUserControl"')).toBeLessThan(
+      html.indexOf('Open the dashboard and confirm it loaded'),
+    );
+  });
 });
 
 describe('Evidence panel from taskStatus', () => {
