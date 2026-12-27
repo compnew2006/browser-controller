@@ -20,6 +20,7 @@
   <img src="https://img.shields.io/badge/node-22.18%2B%20%7C%2024.11%2B%20%7C%2026%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node 22.18+, 24.11+, or 26+" />
   <img src="https://img.shields.io/badge/TypeScript-strict-blue?style=flat-square" alt="TypeScript strict" />
   <img src="https://img.shields.io/badge/MCP-28%20tools-6f42c1?style=flat-square" alt="28 MCP tools" />
+  <a href="https://glama.ai/mcp/servers/compnew2006/browser-controller"><img src="https://glama.ai/mcp/servers/compnew2006/browser-controller/badges/score.svg" alt="Browser Controller MCP server on Glama" /></a>
 </p>
 
 <p align="center">
