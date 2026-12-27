@@ -93,9 +93,9 @@ a{color:var(--accent)}footer{text-align:center;color:var(--muted);padding:28px 2
   </ul>
   <p>Honest limit: pairing still grants a trusted agent powerful, unsandboxed control. The vault keeps passwords out of the agent's hands; it does not sandbox the agent.</p>
 
-  <h2>How it compares (numbers checked 2026-12-27)</h2>
+  <h2>How it compares</h2>
   <table>
-    <tr><th></th><th>Browser Controller</th><th>mcp-chrome (12,601★)</th><th>BrowserMCP (7,549★)</th><th>browser-tools-mcp (7,350★)</th></tr>
+    <tr><th></th><th>Browser Controller</th><th>mcp-chrome</th><th>BrowserMCP</th><th>browser-tools-mcp</th></tr>
     <tr><td>Local auth</td><td>Token + enrollment, loopback only</td><td>Endpoint reported unauthenticated</td><td>—</td><td>v1 RCE, fixed in v2</td></tr>
     <tr><td>Multi-agent tab ownership</td><td>✅ TAB_LOCKED</td><td>—</td><td>—</td><td>—</td></tr>
     <tr><td>Human handoff (2FA)</td><td>✅ Done notch (shield on)</td><td>—</td><td>—</td><td>—</td></tr>
@@ -103,8 +103,16 @@ a{color:var(--accent)}footer{text-align:center;color:var(--muted);padding:28px 2
     <tr><td>Credential vault</td><td>✅ AES-256-GCM</td><td>—</td><td>—</td><td>—</td></tr>
     <tr><td>Install</td><td>npm + unpacked ext.</td><td>npm + unpacked ext.</td><td>✅ Chrome Web Store</td><td>npx + unpacked ext.</td></tr>
   </table>
-  <p>They win on discovery; this wins on the safety story none of them document. Born from watching a production agent browse from <em>outside</em> and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess, visible cursor, takeover handoff — into your browser. <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/comparison.md">Full dated comparison</a>, incl. Playwright MCP (41,495★) and Chrome DevTools MCP (64,799★).</p>
-  <p><strong>By the numbers:</strong> 28 tools (23 browser + 5 task) · ~3,300 tests / 230 files · batches ≤50 calls · 600 calls/min measured rate limit · 1 loopback daemon on port 7225 · 0 passwords in agent context.</p>
+  <p>They are far better known (thousands of stars each, checked 2026-12-27); this wins on the safety story none of them document. Born from watching a production agent browse from <em>outside</em> and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess, visible cursor, takeover handoff — into your browser. <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/comparison.md">Full dated comparison</a>.</p>
+  <h3>By the numbers — tokens, time, accuracy</h3>
+  <ul>
+    <li><strong>~5,500 tokens</strong> for the whole tool catalog: tools/list is 21,997 chars, hard-capped at 22,000 by a CI test (chars÷4 estimate), paid once per session.</li>
+    <li><strong>≤8,000 chars (~2,000 tokens est.) per snapshot</strong> by default, head <strong>and</strong> tail kept; page text caps at 20,000 chars.</li>
+    <li><strong>Compact text receipts</strong>, not screenshot-per-step; screenshots on demand.</li>
+    <li><strong>50 calls, 1 round trip</strong> (batch); 50 form fields in one call; tabs in parallel.</li>
+    <li><strong>Accuracy verified</strong>: trusted isTrusted input, VALUE_NOT_SET read-back, INPUT_BLOCKED detection, honest error codes, no replay of a succeeded mutation.</li>
+    <li><strong>600 calls/minute</strong> measured rate limit; ~3,300 tests / 230 files; 0 passwords in agent context.</li>
+  </ul>
 
   <h2 id="install">Quick install</h2>
   <p>Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. Install the MCP server from npm (the extension still loads unpacked):</p>

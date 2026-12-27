@@ -49,11 +49,27 @@ The agent browses from outside; Browser Controller browses from inside. They are
 not competitors for the same job — the agent is the mind, this is the road into
 your real browser.
 
-## By the numbers
+## By the numbers — tokens, time, accuracy
 
-- **28 MCP tools** — 23 browser + 5 task; `tools/list` kept under a 22,000-character budget.
-- **~3,300 automated tests** across 230 files; CI on min+latest Node 22/24/26, Chromium smoke, CodeQL.
-- **Batches of up to 50** tool calls per round trip; form fill up to 50 fields per call.
-- **600 calls/minute** per-client rate limit — measured on a 216-page sweep (0 refusals in 3.9 min), not guessed.
-- **1 local daemon**, loopback only, port 7225; token + enrollment secret; no cloud, no telemetry.
-- **0 passwords in agent context** — the vault fills by opaque handle after your per-site approval.
+Measured from this codebase; token figures are chars÷4 estimates, labeled as such.
+Competitor token/time figures are not published in a comparable form, so none are
+invented here.
+
+- **Token cost of the catalog:** `tools/list` = 21,997 chars ≈ **5,500 tokens**,
+  hard-capped at 22,000 chars by a CI test — paid once per session.
+- **Token cost per look:** snapshot default cap **8,000 chars ≈ 2,000 tokens**,
+  head and tail preserved on overflow; page text cap 20,000 chars. Actions return
+  compact text receipts (`brief: true` = first line), screenshots only on demand —
+  no image tokens burned per step.
+- **Time:** `browser_batch` = up to **50 calls in 1 round trip**; form fill =
+  50 fields in 1 call; actions on different tabs run in parallel, same tab
+  serializes; settle waits return when the page stops changing, not on a fixed sleep.
+- **Throughput:** 600 calls/minute per-client rate limit, measured on a 216-page
+  sweep (0 refusals, 3.9 min).
+- **Accuracy:** trusted CDP input (`isTrusted`); every gesture verified on arrival —
+  `INPUT_BLOCKED`, `VALUE_NOT_SET`, `REF_GONE`, `TAB_LOCKED`, `USER_IN_CONTROL` are
+  honest failures, not false successes; a succeeded mutation is never replayed
+  after a human handoff; task steps carry evidence records.
+- **Proof:** ~3,300 tests across 230 files, CI on min+latest Node 22/24/26,
+  Chromium smoke, CodeQL; architecture gates fail the build on a wrong dependency.
+- **0 passwords** ever enter agent context (vault fills by opaque handle).

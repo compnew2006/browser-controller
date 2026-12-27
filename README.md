@@ -140,9 +140,9 @@ Logins are where "real browser" gets sensitive, so credentials get their own vau
 
 Honest limit: pairing still grants a trusted agent powerful, unsandboxed control of your signed-in browser. The vault keeps passwords out of the agent's hands; it does not sandbox the agent. See the [security model](docs/security-model.md).
 
-## How it compares (numbers checked 2026-12-27)
+## How it compares
 
-| | Browser Controller | mcp-chrome (12,601★) | BrowserMCP (7,549★) | browser-tools-mcp (7,350★) |
+| | Browser Controller | mcp-chrome | BrowserMCP | browser-tools-mcp |
 |---|---|---|---|---|
 | Local auth | Token + enrollment, loopback only | Endpoint reported unauthenticated | — | v1 RCE, fixed in v2 |
 | Multi-agent tab ownership | ✅ `TAB_LOCKED` | — | — | — |
@@ -151,9 +151,16 @@ Honest limit: pairing still grants a trusted agent powerful, unsandboxed control
 | Credential vault | ✅ AES-256-GCM | — | — | — |
 | Install | npm + unpacked ext. | npm + unpacked ext. | ✅ Chrome Web Store | npx + unpacked ext. |
 
-They win on discovery — thousands of stars, and BrowserMCP is in the Web Store. This wins on the safety story none of them document. Full dated comparison, incl. Playwright MCP (41,495★) and Chrome DevTools MCP (64,799★): [docs/comparison.md](docs/comparison.md).
+They are far better known (thousands of stars each, checked 2026-12-27) and BrowserMCP is in the Web Store. This wins on the safety story none of them document. Full dated comparison: [docs/comparison.md](docs/comparison.md).
 
-**By the numbers:** 28 tools (23 browser + 5 task) · ~3,300 tests / 230 files · batches ≤50 calls · 600 calls/min measured rate limit · 1 loopback daemon on port 7225 · 0 passwords in agent context.
+**By the numbers — tokens, time, accuracy:**
+
+- **~5,500 tokens** for the whole tool catalog: `tools/list` is 21,997 chars, hard-capped at 22,000 by a CI test (chars÷4 estimate). Your agent pays it once per session, not per action.
+- **≤8,000 chars (~2,000 tokens est.) per snapshot** by default, head **and** tail kept when a page is longer — the newest message survives the cut. Page text caps at 20,000 chars.
+- **Compact text receipts**, not screenshot-per-step: actions return a line of text (`brief: true` = first line only); screenshots are on demand.
+- **50 calls, 1 round trip**: `browser_batch` runs up to 50 tool calls in one trip; form fill does 50 fields in one call. Different tabs run in parallel; same tab serializes.
+- **Accuracy is verified, not assumed**: trusted CDP input (`isTrusted`), value read-back (`VALUE_NOT_SET` when a field rejects text), `INPUT_BLOCKED` when a click never lands, honest `CODE: message` failures, and a succeeded mutation is never replayed after a handoff.
+- **600 calls/minute** measured rate limit (216-page sweep, 0 refusals in 3.9 min); **~3,300 tests / 230 files** in CI; 1 loopback daemon on port 7225; **0 passwords** in agent context.
 
 Born from watching a production agent browse from *outside* (cloud browser, fresh profile, re-login everywhere) and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess panels, visible cursor, takeover handoff — into the browser you already use. Detail: [docs/comparison.md](docs/comparison.md#born-from-watching-an-agent-browse).
 
