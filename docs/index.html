@@ -30,7 +30,12 @@ table{border-collapse:collapse;width:100%;font-size:.95rem}th,td{border:1px soli
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px 18px}.card h3{margin-top:0}
 pre{background:var(--code);border:1px solid var(--border);border-radius:10px;padding:14px 16px;overflow-x:auto;font-size:.9rem}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-a{color:var(--accent)}footer{text-align:center;color:var(--muted);padding:28px 20px;border-top:1px solid var(--border);font-size:.92rem}
+a{color:var(--accent)}
+.docs{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px 28px}
+.docs li{padding:10px 0;border-bottom:1px solid var(--border)}
+.docs a{font-weight:700;text-decoration:none}.docs a:hover{text-decoration:underline}
+.docs span{display:block;color:var(--muted);font-size:.92rem}
+footer{text-align:center;color:var(--muted);padding:28px 20px;border-top:1px solid var(--border);font-size:.92rem}
 </style>
 </head>
 <body>
@@ -138,6 +143,23 @@ browser-controller setup   # prints the extension folder + pairing steps</code><
     <li><strong>Chrome shows the yellow “being debugged” banner</strong> while trusted input is attached.</li>
     <li><strong>An idle MCP client is not guaranteed to wake</strong> when you press Done — the explicit <code>browser_wait {until:"user-done"}</code> wait is the contract.</li>
     <li><strong>Cross-origin iframes are listed as not readable</strong>; Chrome-protected pages cannot be scripted.</li>
+  </ul>
+
+  <h2 id="documentation">Documentation</h2>
+  <ul class="docs">
+    <li><a href="https://compnew2006.github.io/browser-controller/">🌐 Project website</a><span>You are here — overview, demo, install</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/getting-started.md">Getting started</a><span>Install, pairing, client setup</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/comparison.md">Comparison</a><span>Dated, with numbers</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/usage.md">Usage</a><span>Workflow, targets, tab ownership, side panel, memory</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/tool-reference.md">Tool reference</a><span>All 28 tools</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/task-layer.md">Task layer</a><span>Verified plans, pauses, evidence</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/security-model.md">Security model</a><span>Local daemon, pairing, vault</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/configuration.md">Configuration &amp; timeouts</a><span>Settings, budgets, deadlines</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/architecture.md">Architecture</a><span>Daemon, bridge, extension</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/development.md">Development</a><span>Build, test, contribute</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/faq.md">FAQ</a><span>Common questions</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/docs/esxi-vm-console-automation.md">ESXi console field guide</a><span>Hypervisor and appliance consoles</span></li>
+    <li><a href="https://github.com/compnew2006/browser-controller/blob/main/CHANGELOG.md">Changelog</a><span>Release history</span></li>
   </ul>
 
   <p style="text-align:center;margin-top:40px"><a class="cta" href="https://github.com/compnew2006/browser-controller">★ Star it / try it on GitHub</a></p>
