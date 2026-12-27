@@ -1,6 +1,6 @@
 {
-  "name": "browser-controller",
-  "mcpName": "io.github.noiemany/browser-controller",
+  "name": "@compnew2006/browser-controller",
+  "mcpName": "io.github.compnew2006/browser-controller",
   "version": "3.5.1",
   "description": "MCP server + Chrome extension that gives AI agents control of your real browser with existing sessions and logins",
   "type": "module",
@@ -11,6 +11,7 @@
   "scripts": {
     "prebuild": "node scripts/clean-dist.mjs",
     "build": "tsc -p mcp-server/tsconfig.json && npm run tools:gen && tsc -p mcp-server/tsconfig.json",
+    "prepack": "npm run build",
     "tools:gen": "node scripts/generate-tool-names.mjs --out mcp-server/src/protocol/tool-names.ts && node scripts/generate-extension-contract.mjs",
     "dev": "tsc -p mcp-server/tsconfig.json --watch",
     "start": "node mcp-server/dist/index.js",
@@ -77,12 +78,16 @@
     "url": "https://github.com/compnew2006/browser-controller/issues"
   },
   "files": [
-    "mcp-server/dist/",
+    "mcp-server/dist/**/*.js",
     "extension/",
     "agent-config/",
+    "scripts/pairing.mjs",
     "LICENSE",
     "README.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
   },
