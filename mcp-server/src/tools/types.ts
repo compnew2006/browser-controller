@@ -207,7 +207,18 @@ export function unknownParameterHint(name: string): string | undefined {
  */
 export function codedMessageOf(err: unknown): string {
   const message = err instanceof Error ? err.message : String(err);
-  return isCodedMessage(message) ? message : formatError(ERROR_CODES.INTERNAL_ERROR, message);
+  if (!isCodedMessage(message)) return formatError(ERROR_CODES.INTERNAL_ERROR, message);
+  // Field report: a profile whose service worker still ran an older extension
+  // build answered every call with the bare pre-diagnosis shield refusal — no
+  // cause, no remedy, and it kept refusing even with the movement lock off,
+  // which read as a current-build bug. The current extension always appends
+  // the cause and fixes, so a shield refusal without them is that stale
+  // build; name it and give the remedy instead of passing the bare line on.
+  if (message.startsWith('MOUSE_MOVEMENT_LOCK_UNAVAILABLE:') && !message.includes('Fix:')) {
+    return `${message} This bare refusal comes from an older extension build still running in this Chrome profile (the current build names the cause and the fix). `
+      + 'Fix: remove the Browser Controller extension in this profile (chrome://extensions) and Load unpacked again from the current checkout, then retry.';
+  }
+  return message;
 }
 
 /**
