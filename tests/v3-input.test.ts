@@ -118,7 +118,7 @@ describe('browser_click', () => {
     const res = await handleClick({ tabId: 1, target: '#go' });
     expect(res).toMatchObject({ success: true, input: 'cdp', at: { x: 60, y: 20 } });
     expect(res.text).toBe('clicked #go');
-    expect(inputs().filter((c) => c.method === 'Input.dispatchMouseEvent').map((c) => c.params.type)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(inputs().filter((c) => c.method === 'Input.dispatchMouseEvent').map((c) => c.params.type)).toEqual(['mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased']);
   });
 
   it('a covered target is ELEMENT_COVERED and nothing is pressed', async () => {

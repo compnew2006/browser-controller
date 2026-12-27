@@ -217,7 +217,7 @@ describe('the settle after an input', () => {
 
   it('a navigation that starts after the early return is not reported', async () => {
     // The page navigates long after the fast settle has already returned.
-    const late = setTimeout(() => { urlNow = 'https://example.test/late'; }, 200);
+    const late = setTimeout(() => { urlNow = 'https://example.test/late'; }, 600);
     try {
       const fast = await clickOnButton();
       expect(fast.navigated).toBeUndefined();

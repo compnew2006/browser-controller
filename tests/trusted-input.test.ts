@@ -137,8 +137,8 @@ describe('trusted input (CDP)', () => {
     pageResults.push({ success: true, x: 100, y: 40, visible: true, focused: false });
     const res = await handleClick({ tabId: 5, target: '#go' });
     expect(res).toMatchObject({ success: true, input: 'cdp' });
-    expect(inputs().map((c) => c.params.type)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
-    expect(inputs()[1].params).toMatchObject({ x: 100, y: 40, button: 'left', clickCount: 1 });
+    expect(inputs().map((c) => c.params.type)).toEqual(['mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(inputs()[4].params).toMatchObject({ x: 100, y: 40, button: 'left', clickCount: 1 });
   });
 
   it('scopes the mouse-lock bypass to each CDP dispatch, including mouse movement', async () => {
@@ -149,19 +149,19 @@ describe('trusted input (CDP)', () => {
 
     const result = await handleClick({ tabId: 5, target: '#go' });
     expect(result).toMatchObject({ success: true, input: 'cdp' });
-    expect(inputs().map((c) => c.params.type)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(inputs().map((c) => c.params.type)).toEqual(['mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased']);
     const openedPermits = agentPermitScripts.filter((script) => script.func.includes('window.__bcAgentInputPermit = activePermit'));
     const closedPermits = agentPermitScripts.filter((script) => typeof script.args[0] === 'string');
-    expect(openedPermits).toHaveLength(3);
-    expect(closedPermits).toHaveLength(3);
+    expect(openedPermits).toHaveLength(6);
+    expect(closedPermits).toHaveLength(6);
+    const movePermit = { allowMouseTarget: true, eventTypes: expect.arrayContaining(['mousemove']) };
     expect(openedPermits.map((script) => script.args[0])).toMatchObject([
-      { allowMouseTarget: true, eventTypes: expect.arrayContaining(['mousemove']) },
+      movePermit, movePermit, movePermit, movePermit,
       { allowMouseTarget: true, eventTypes: ['pointerdown', 'mousedown'] },
       { allowMouseTarget: true, eventTypes: ['pointerup', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu'] },
     ]);
-    expect(closedPermits.map((script) => script.target)).toEqual([
-      { tabId: 5, frameIds: [0] }, { tabId: 5, frameIds: [0] }, { tabId: 5, frameIds: [0] },
-    ]);
+    expect(closedPermits.map((script) => script.target)).toEqual(
+      Array.from({ length: 6 }, () => ({ tabId: 5, frameIds: [0] })));
     await hideLockShield(5);
   });
 
@@ -213,9 +213,10 @@ describe('trusted input (CDP)', () => {
       cdp.length = 0;
       pageResults.push({ success: true, x: 100, y: 40, visible: true, focused: false });
       await handleClick({ tabId: 5, target: '#go', button });
-      expect(inputs().map((c) => [c.params.type, c.params.buttons])).toEqual([
-        ['mouseMoved', 0], ['mousePressed', mask], ['mouseReleased', 0],
-      ]);
+      const seq = inputs().map((c) => [c.params.type, c.params.buttons]);
+      expect(seq.at(-2)).toEqual(['mousePressed', mask]);
+      expect(seq.at(-1)).toEqual(['mouseReleased', 0]);
+      expect(seq.slice(0, -2).every(([t, b]) => t === 'mouseMoved' && b === 0)).toBe(true);
     }
   });
 
@@ -225,7 +226,12 @@ describe('trusted input (CDP)', () => {
     await ti.cdpClickAt(send, 10, 10);
     const press = sent.find((s) => s.type === 'mousePressed')!;
     const release = sent.find((s) => s.type === 'mouseReleased')!;
-    expect(release.at - press.at).toBeGreaterThanOrEqual(12);
+    expect(release.at - press.at).toBeGreaterThanOrEqual(60);
+    // A canvas remote-desktop client tracks the pointer by its move stream:
+    // one teleporting move then an instant press is not a human gesture.
+    const moves = sent.filter((s) => s.type === 'mouseMoved');
+    expect(moves.length).toBeGreaterThanOrEqual(4);
+    expect(press.at - moves[0].at).toBeGreaterThanOrEqual(40);
   });
 
   it('reports only acknowledged click presses to the activity recorder', async () => {
@@ -319,7 +325,7 @@ describe('trusted input (CDP)', () => {
     await handleClick({ tabId: 5, target: '30,40' });
     expect(Date.now() - t0).toBeGreaterThanOrEqual(25);
     expect(pageArgs[0][2]).toEqual({ effect: 'click', count: 1 });
-    expect(inputs().map((c) => c.params.type)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(inputs().map((c) => c.params.type)).toEqual(['mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased']);
   });
 
   it('without a debugger, click fails with DEBUGGER_UNAVAILABLE and sends nothing (no synthetic fallback)', async () => {

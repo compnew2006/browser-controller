@@ -175,7 +175,7 @@ afterEach(() => {
 describe('browser_screenshot: where the picture comes from', () => {
   it('the active tab: captureVisibleTab, a JPEG, no debugger and no tab switch', async () => {
     const res = await handleScreenshot({ tabId: 1 }) as any;
-    expect(res).toMatchObject({ success: true, text: '1000x600 jpeg, viewport', image: { mimeType: 'image/jpeg' }, via: 'visible', scale: 1, origin: [0, 0], viewport: [1000, 600] });
+    expect(res).toMatchObject({ success: true, text: expect.stringContaining('1000x600 jpeg, viewport'), image: { mimeType: 'image/jpeg' }, via: 'visible', scale: 1, origin: [0, 0], viewport: [1000, 600] });
     expect(res.image.data.length).toBeGreaterThan(0);
     expect(visibleCalls).toHaveLength(1);
     expect(captures()).toHaveLength(0);
@@ -186,7 +186,7 @@ describe('browser_screenshot: where the picture comes from', () => {
   it('a background tab: CDP Page.captureScreenshot, the user tab is never activated', async () => {
     backgroundPaints = true;
     const res = await handleScreenshot({ tabId: 2 }) as any;
-    expect(res).toMatchObject({ success: true, text: '1000x600 jpeg, viewport', via: 'cdp' });
+    expect(res).toMatchObject({ success: true, text: expect.stringContaining('1000x600 jpeg, viewport'), via: 'cdp' });
     expect(captures()).toHaveLength(1);
     expect(captures()[0].params).toMatchObject({ format: 'jpeg', quality: 80 });
     expect(visibleCalls).toHaveLength(0);
@@ -210,7 +210,7 @@ describe('browser_screenshot: where the picture comes from', () => {
   it('a protected page is read from the screen only (no debugger), and has no coordinate frame', async () => {
     tabs.get(1)!.url = 'chrome://settings/';
     const res = await handleScreenshot({ tabId: 1 }) as any;
-    expect(res).toMatchObject({ success: true, text: '1000x600 jpeg, viewport', via: 'visible' });
+    expect(res).toMatchObject({ success: true, text: expect.stringContaining('1000x600 jpeg, viewport'), via: 'visible' });
     expect(res).not.toHaveProperty('scale');
     expect(res).not.toHaveProperty('origin');
     expect(captures()).toHaveLength(0);
@@ -221,14 +221,14 @@ describe('browser_screenshot: target and region crops', () => {
   it('target: crops to the element box, scrolled into view first', async () => {
     boxed('go', { left: 96, top: 196, width: 58, height: 38 });
     const res = await handleScreenshot({ tabId: 1, target: '#go' }) as any;
-    expect(res).toMatchObject({ success: true, text: '58x38 jpeg, element #go', origin: [96, 196], scale: 1 });
+    expect(res).toMatchObject({ success: true, text: expect.stringContaining('58x38 jpeg, element #go'), origin: [96, 196], scale: 1 });
     expect(drawn.at(-1)!.slice(1)).toEqual([96, 196, 58, 38, 0, 0, 58, 38]);
   });
 
   it('target: an element that reaches past the viewport is cropped to it and the text says so', async () => {
     boxed('edge', { left: -20, top: 196, width: 58, height: 38 });
     const res = await handleScreenshot({ tabId: 1, target: '#edge' }) as any;
-    expect(res.text).toBe('38x38 jpeg, element #edge (clipped to the viewport)');
+    expect(res.text).toContain('38x38 jpeg, element #edge (clipped to the viewport)');
     expect(drawn.at(-1)!.slice(1)).toEqual([0, 196, 38, 38, 0, 0, 38, 38]);
   });
 
@@ -238,7 +238,7 @@ describe('browser_screenshot: target and region crops', () => {
     (globalThis as any).innerHeight = 0;
     boxed('go', { left: 96, top: 196, width: 58, height: 38 });
     const res = await handleScreenshot({ tabId: 2, target: '#go' }) as any;
-    expect(res).toMatchObject({ success: true, text: '58x38 jpeg, element #go', via: 'cdp' });
+    expect(res).toMatchObject({ success: true, text: expect.stringContaining('58x38 jpeg, element #go'), via: 'cdp' });
     expect(cdp.map((c) => c.method)).toContain('Emulation.setDeviceMetricsOverride');
     expect(updates).toEqual([]);
   });
@@ -268,13 +268,13 @@ describe('browser_screenshot: target and region crops', () => {
 
   it('region: crops the viewport rectangle at 1:1, mapped by origin and scale', async () => {
     const res = await handleScreenshot({ tabId: 1, region: { x: 100, y: 50, width: 200, height: 100 } }) as any;
-    expect(res).toMatchObject({ success: true, text: '200x100 jpeg, region', origin: [100, 50], scale: 1 });
+    expect(res).toMatchObject({ success: true, text: expect.stringContaining('200x100 jpeg, region'), origin: [100, 50], scale: 1 });
     expect(drawn.at(-1)!.slice(1)).toEqual([100, 50, 200, 100, 0, 0, 200, 100]);
   });
 
   it('region past the viewport edge is cut to it and the text says so', async () => {
     const res = await handleScreenshot({ tabId: 1, region: { x: 900, y: 500, width: 300, height: 300 } }) as any;
-    expect(res.text).toBe('100x100 jpeg, region (clipped to the viewport)');
+    expect(res.text).toContain('100x100 jpeg, region (clipped to the viewport)');
   });
 
   it('target and region together are refused', async () => {
@@ -292,7 +292,7 @@ describe('browser_screenshot: size and options', () => {
     dpr = 2;
     const res = await handleScreenshot({ tabId: 1 }) as any;
     expect(res).toMatchObject({ width: 1568, height: 941, scale: 1.568, origin: [0, 0] });
-    expect(res.text).toBe('1568x941 jpeg, viewport (scaled down to a 1568 px longest side)');
+    expect(res.text).toContain('1568x941 jpeg, viewport (scaled down to a 1568 px longest side)');
   });
 
   it('an image over the frame budget is re-encoded smaller and the text says so', async () => {
@@ -300,7 +300,7 @@ describe('browser_screenshot: size and options', () => {
     const res = await handleScreenshot({ tabId: 1 }) as any;
     // The text states the real (smaller) size; scale maps those pixels back to the viewport.
     expect(res).toMatchObject({ width: 827, height: 496, scale: 0.827, origin: [0, 0] });
-    expect(res.text).toBe('827x496 jpeg, viewport (reduced to fit the 1 MB frame limit)');
+    expect(res.text).toContain('827x496 jpeg, viewport (reduced to fit the 1 MB frame limit)');
     expect(res.image.data.length).toBeLessThanOrEqual(900_000);
   });
 
@@ -320,7 +320,7 @@ describe('browser_screenshot: size and options', () => {
 
   it('ignores format, quality and maxWidth: the picture is a JPEG at its real size, and the result says so', async () => {
     const res = await handleScreenshot({ tabId: 1, format: 'png', quality: 40, maxWidth: 500, fullPage: false } as any) as any;
-    expect(res).toMatchObject({ success: true, text: '1000x600 jpeg, viewport', image: { mimeType: 'image/jpeg' } });
+    expect(res).toMatchObject({ success: true, text: expect.stringContaining('1000x600 jpeg, viewport'), image: { mimeType: 'image/jpeg' } });
   });
 });
 

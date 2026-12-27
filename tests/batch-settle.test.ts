@@ -152,7 +152,9 @@ describe('the settle inside a batch (spec 012, B4)', () => {
     navUrl = 'https://example.test/next';
     const res = await batchClick(2, { target: '#go', settle: 'none', timings: true });
     expect(res).toMatchObject({ success: true });
-    expect(settleMs(res)).toBeGreaterThanOrEqual(25);
+    // The navigation lands during the human-scale press hold, so the settle
+    // phase itself may be ~0; what matters is it is reported, not waited out.
+    expect(res.text).toContain('navigated: https://example.test/next');
   }, 20_000);
 
   it('a batch step that navigated reports the navigation it caused', async () => {
