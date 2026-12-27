@@ -385,7 +385,11 @@ async function captureScreenshot(params) {
     ];
     return {
       success: true,
-      text: `${shot.width}x${shot.height} jpeg, ${label}${notes.length ? ` (${notes.join('; ')})` : ''}`,
+      // The text line is what the agent reads: it must carry the coordinate
+      // mapping, or image pixels get clicked as viewport pixels. A background
+      // tab's viewport can also differ from the focused window's, so name it.
+      text: `${shot.width}x${shot.height} jpeg, ${label}${notes.length ? ` (${notes.join('; ')})` : ''}`
+        + (shot.frame ? `, viewport ${shot.frame.viewport[0]}x${shot.frame.viewport[1]}, scale ${shot.frame.scale}, origin ${shot.frame.origin[0]},${shot.frame.origin[1]}; click point = origin + image px / scale` : ''),
       image: { data: shot.data, mimeType: 'image/jpeg' },
       width: shot.width,
       height: shot.height,

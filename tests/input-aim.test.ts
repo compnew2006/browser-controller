@@ -140,7 +140,7 @@ describe('browser_type into a frame that does not have focus', () => {
     inner.activeElement = inner.body; // every document has one, focused or not
     const res = await handleType({ tabId: 1, target: '#tinymce', text: 'Hi' });
     expect(res.success).toBe(true);
-    expect(mouse().map((c) => c.params.type)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(mouse().map((c) => c.params.type)).toEqual(['mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased']);
     const order = inputs().map((c) => c.method);
     expect(order.indexOf('Input.dispatchMouseEvent')).toBeLessThan(order.indexOf('Input.insertText'));
   });
@@ -257,7 +257,7 @@ describe('browser_type focuses a control a click would change without clicking i
     const field = doc.el('input', { id: 'q', type: 'text' });
     doc.body.append(field);
     await handleType({ tabId: 1, target: '#q', text: 'hello' });
-    expect(mouse().map((c) => c.params.type)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(mouse().map((c) => c.params.type)).toEqual(['mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased']);
   });
 });
 

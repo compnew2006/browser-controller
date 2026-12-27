@@ -26,15 +26,23 @@ export { releaseShield, inputBlockedError };
 /** The CDP `buttons` bitmask of one mouse button (left=1, right=2, middle=4). */
 export const buttonMask = (button) => ({ left: 1, right: 2, middle: 4 })[button] ?? 0;
 
-// One frame: a press released in the same tick can be coalesced away by a
-// canvas app forwarding the gesture on its next frame (a remote desktop).
-export const PRESS_HOLD_MS = 16;
+// A human-scale gesture: canvas apps that forward the pointer to another
+// machine (Google Remote Desktop) track it by its move stream and sample the
+// button state on their own frame clock. One teleporting move, a press and a
+// release inside ~16 ms is not a gesture they ever see from a person, and the
+// press is dropped. Approach in steps, settle, then hold the button down.
+export const PRESS_HOLD_MS = 70;
+export const APPROACH_STEPS = [[-28, -18], [-14, -9], [-5, -3], [0, 0]];
+export const APPROACH_STEP_MS = 16;
 
 export async function cdpClickAt(send, x, y, { button = 'left', clickCount = 1, modifiers = 0 } = {}) {
   // Every dispatch carries the `buttons` bitmask of what is held: CDP defaults
   // it to 0, so a press without it is pointerdown with buttons: 0 — nothing
   // held — which canvas apps reading event.buttons (Remote Desktop) ignore.
-  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: 0, modifiers });
+  for (const [dx, dy] of APPROACH_STEPS) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x + dx, y: y + dy, buttons: 0, modifiers });
+    await sleep(APPROACH_STEP_MS);
+  }
   for (let n = 1; n <= clickCount; n++) {
     await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons: buttonMask(button), clickCount: n, modifiers });
     await sleep(PRESS_HOLD_MS);
