@@ -213,7 +213,7 @@ export async function handleScroll(params, _sessionId, _agentName, _signal, acti
     // A background tab holds the wheel until it draws a frame: keep frames coming until the scroll settles.
     after = await withFrames(tabId, send, async () => {
       try {
-        await dispatchAgentInput(tabId, send, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: aim.x, y: aim.y, deltaX: dx, deltaY: dy });
+        await dispatchAgentInput(tabId, send, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: aim.x, y: aim.y, buttons: 0, deltaX: dx, deltaY: dy });
         activityRecorder?.observe?.('Input.dispatchMouseEvent', { type: 'mouseWheel' }, 'sent');
       } catch (error) {
         activityRecorder?.observe?.('Input.dispatchMouseEvent', { type: 'mouseWheel' }, 'unknown');
