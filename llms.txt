@@ -27,7 +27,7 @@ Tasks: browser_task_start (plan a goal into verified steps and run it in the bac
 
 User control takeover — with "Block manual page input during agent control" on, the user clicks an empty area of the shielded page (or the pill) to take control for a login or verification step; the click never reaches the page. While the user holds the tab the owning agent cannot act on or observe it and gets USER_IN_CONTROL; other agents still get TAB_LOCKED. The agent then waits with browser_wait {tabId, until:"user-done"} (returns at once when not user-held, after Done once the shield is restored, or still-waiting at timeout) and takes a fresh browser_snapshot before acting. The user presses Done on the page notch, or Return control in the side panel. A browser_task pauses as paused-user-control, keeps its progress, and resumes automatically after Done, re-reading the page and reconciling an interrupted step instead of replaying it. Note: an idle MCP client is not guaranteed to wake on Done — the explicit user-done wait (or browser_tabs list metadata) is how an agent discovers it. No new tool: still 28 tools.
 
-Full per-tool reference (parameters, behavior, timeouts): the "Tool reference" section of README.md.
+Full per-tool reference (parameters, behavior, timeouts): docs/tool-reference.md.
 
 ## Architecture
 
@@ -41,7 +41,7 @@ From source - this project is not published to npm (the npm package named "brows
 
 1. git clone https://github.com/compnew2006/browser-controller.git, then npm install and npm run build
 2. MCP client config: command "node", args ["/absolute/path/to/browser-controller/mcp-server/dist/index.js"]
-3. Chrome extension: Load unpacked from the extension/ directory, run npm run setup:pairing once, then reload the extension - it pairs itself with the daemon (manual fallback: paste the enrollment secret from ~/.browser-controller/enrollment.json into the popup) - see README.md "Quick Start"
+3. Chrome extension: Load unpacked from the extension/ directory, run npm run setup:pairing once, then reload the extension - it pairs itself with the daemon (manual fallback: paste the enrollment secret from ~/.browser-controller/enrollment.json into the popup) - see docs/getting-started.md
 
 ## Links
 
