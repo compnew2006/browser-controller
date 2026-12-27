@@ -1,8 +1,7 @@
 /**
  * Tool router (extracted from background.js): routes daemon WS messages to
- * handlers through the per-tab mutex + lock layer, and owns in-flight abort
- * controllers. The handler registry is a module-level constant — the old
- * dispatch() rebuilt the tool map on every call.
+ * handlers through the per-tab mutex + lock layer, owns in-flight abort
+ * controllers, and keeps the handler registry module-level.
  */
 import { runOnTab as runOnTabLib, tabLockedMessage, CONTROL_LINGER_MS } from '../lib/tab-concurrency.js';
 import {
@@ -12,8 +11,9 @@ import {
 import { sendJson, updateBadge, broadcastStatus, isWsConnected, setCurrentActivity } from '../lib/connection.js';
 import {
   showLockShield, hideLockShield, discardLockShieldState, agentCursorEnabled, agentMouseMovementLockEnabled, clearAgentCursor,
-  hasTaskLockShield, lingerLockShield, retainTaskLockShield, setTaskCursorEnabled, beginTaskCursorCall, endTaskCursorCall, shieldUnavailableMessage,
+  hasTaskLockShield, lingerLockShield, retainTaskLockShield, setTaskCursorEnabled, beginTaskCursorCall, endTaskCursorCall,
 } from '../lib/overlay.js';
+import { shieldRefusalMessage, shieldUnavailableMessage } from '../lib/shield-failure.js';
 import {
   releaseTaskLockShields, releaseTaskLockShieldsForSession, taskShieldOwners,
 } from '../lib/task-locks.js';
@@ -521,9 +521,7 @@ export async function handleMessage(msg) {
             void shieldPromise.then((installed) => installed && hideLockShield(tabId)).catch(() => {});
           }
         } else {
-          shieldFailure = wedgedTabs.has(tabId)
-            ? 'the tab is wedged/frozen, so no shield can be drawn on it'
-            : 'a JavaScript dialog is open on the tab, so no shield can be drawn yet';
+          shieldFailure = wedgedTabs.has(tabId) ? 'the tab is wedged/frozen, so no shield can be drawn on it' : 'a JavaScript dialog is open on the tab, so no shield can be drawn yet';
         }
         try {
           // A takeover during the shield step refuses the call not-started,
@@ -535,12 +533,7 @@ export async function handleMessage(msg) {
             throw new Error('MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not read the mouse-movement lock setting, so the tab was left untouched. Fix: reload the Browser Controller extension in this profile (chrome://extensions), then retry.');
           }
           if (movementLockEnabled && !shieldInstalled) {
-            throw new Error(shieldFailure
-              ? `MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not install the input shield (${shieldFailure}), so the tool action was not sent. `
-                + 'The mouse-movement lock is on in this Chrome profile and refuses to run unshielded. '
-                + 'Fix: reload the page or the Browser Controller extension in this profile (chrome://extensions), '
-                + 'or turn the mouse-movement lock off in the extension settings.'
-              : shieldUnavailableMessage(tabId));
+            throw new Error(shieldFailure ? shieldRefusalMessage(shieldFailure) : shieldUnavailableMessage(tabId));
           }
           // The shield step above can take a while: check again before the handler sends anything.
           if (controller.signal.aborted) throw cancelledError();

@@ -1,13 +1,10 @@
 /**
- * Page overlays (extracted from background.js). The lock shield is a
- * translucent full-viewport input-capture layer with a blue inner frame. The
- * router can retain the input block during the control linger or between task
- * steps. With movement protection off, the agent cursor can keep a visual-only
- * frame. A tab lock draws no frame alone.
- * The agent cursor (drawn by the shared page runtime, lib/page-dom.js) is opt-in
- * (popup setting, see agentCursorEnabled) and only needs hiding from screenshots.
- * A running task turns it on for its own calls when the setting was never
- * touched (lib/task-cursor.js) — an explicit opt-out is never overridden.
+ * Page overlays (extracted from background.js): the lock shield is a
+ * translucent full-viewport input-capture layer with a blue inner frame,
+ * retained during the control linger or between task steps; with movement
+ * protection off the agent cursor keeps a visual-only frame. The cursor is
+ * opt-in (popup setting) and only needs hiding from screenshots; a running
+ * task turns it on when never touched — an explicit opt-out wins.
  */
 import { persistSessionState, tabControl, taskLockShields } from './state.js';
 import { disableTaskCursor, enableTaskCursor } from './task-cursor.js';
@@ -20,6 +17,11 @@ import {
   suspendShieldPage, updateUserControlContext, updateUserControlExpiry, userControlPhaseFor,
 } from './user-control-ui.js';
 import { clearAgentInputPermit, createAgentInputPermit, installAgentInputPermit } from './agent-input-permit.js';
+import { clearShieldFailure, noteShieldFailure, shieldUnavailableMessage as shieldMessage } from './shield-failure.js';
+
+/** Refusal text for a tab, resolving a replaced tab id to its recorded cause. */
+export const shieldUnavailableMessage = (tabId, what, consequence) => shieldMessage(tabId, what, consequence, resolveShieldTabId(tabId));
+
 import {
   discardTaskLockShields, forgetTaskLockShield, hasTaskLockShield as hasTaskLockLease, moveTaskLockShield,
   releaseTaskLockShields, retainTaskLockShield as retainTaskLockLease,
@@ -29,30 +31,6 @@ export const AGENT_MOUSE_MOVEMENT_LOCK_KEY = 'agentMouseMovementLock';
 
 const activeShields = new Map();
 const activeShieldAliases = new Map();
-// Why the last shield install on a tab failed, in Chrome's own words. The
-// movement lock fails closed, so this reason is the only diagnosis the
-// caller gets; swallowing it left a bare MOUSE_MOVEMENT_LOCK_UNAVAILABLE.
-const shieldInstallFailures = new Map();
-
-export function shieldInstallFailure(tabId) {
-  return shieldInstallFailures.get(resolveShieldTabId(tabId)) ?? shieldInstallFailures.get(tabId) ?? null;
-}
-
-function noteShieldFailure(tabId, reason) {
-  shieldInstallFailures.set(tabId, String(reason || 'unknown error'));
-}
-
-/** The fail-closed refusal, with the recorded cause and the actionable fixes. */
-export function shieldUnavailableMessage(tabId, what = 'the input shield', consequence = 'the tool action was not sent') {
-  const reason = shieldInstallFailure(tabId);
-  return `MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not install ${what}`
-    + (reason ? ` (${reason})` : '')
-    + `, so ${consequence}. The mouse-movement lock is on in this Chrome profile and refuses to run unshielded. `
-    + 'Fix: reload the Browser Controller extension in this profile (chrome://extensions), '
-    + 'grant it site access if Chrome withheld it, use a regular web tab (protected pages such as chrome:// or the Web Store cannot take a shield), '
-    + 'or turn the mouse-movement lock off in the extension settings.';
-}
-
 function resolveShieldTabId(tabId) {
   return activeShieldAliases.get(tabId) ?? tabId;
 }
@@ -356,7 +334,7 @@ async function injectLockShield(tabId, options, frameId = null, expiresAt = null
       args: [options.label, options.keepCursor, options.blockMouseMovement, ...(expiresAt ? [expiresAt] : [])],
     });
     const installed = Array.isArray(results) && results.some(({ result }) => result !== false);
-    if (installed) shieldInstallFailures.delete(tabId);
+    if (installed) clearShieldFailure(tabId);
     else noteShieldFailure(tabId, 'script injection ran but no frame accepted the shield (protected page, or the document was replaced)');
     return installed;
   } catch (err) {
