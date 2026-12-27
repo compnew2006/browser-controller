@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Browser Controller — your AI agent verifies the fix in your real browser</title>
+<meta name="description" content="MCP server + Chrome extension that gives AI agents eyes and hands in the browser you already have open — your tabs, sessions, logins and SSO — with a human handoff for 2FA. 28 MCP tools, MIT." />
+<meta property="og:title" content="Browser Controller" />
+<meta property="og:description" content="Your AI agent wrote the code. Now let it verify the fix — in your real browser." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://compnew2006.github.io/browser-controller/" />
+<meta property="og:image" content="https://compnew2006.github.io/browser-controller/logo.png" />
+<meta name="twitter:card" content="summary" />
+<link rel="icon" href="logo.png" />
+<style>
+:root{--bg:#ffffff;--fg:#1a1d21;--muted:#5b6470;--card:#f4f6f8;--border:#dfe4ea;--accent:#6f42c1;--accent-fg:#ffffff;--code:#eef1f4}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--muted:#9aa7b4;--card:#161b22;--border:#2a323c;--accent:#a371f7;--accent-fg:#0d1117;--code:#161b22}}
+*{box-sizing:border-box}body{margin:0;font:16px/1.65 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--fg)}
+main{max-width:880px;margin:0 auto;padding:0 20px 64px}
+header{text-align:center;padding:56px 20px 8px}header img{width:96px;height:96px}
+h1{font-size:2.4rem;margin:.3em 0 .1em}h2{font-size:1.5rem;margin:2.2em 0 .6em}h3{margin:1.4em 0 .3em}
+.pitch{font-size:1.25rem;font-weight:600}.sub{color:var(--muted);max-width:640px;margin:.6em auto}
+.cta{display:inline-block;margin:14px 6px 0;padding:12px 26px;border-radius:10px;background:var(--accent);color:var(--accent-fg);font-weight:700;text-decoration:none}
+.cta.ghost{background:transparent;color:var(--accent);border:2px solid var(--accent)}
+.badges{color:var(--muted);font-size:.9rem;margin-top:14px}
+.gif-slot{border:2px dashed var(--border);border-radius:14px;padding:44px 20px;text-align:center;color:var(--muted);margin:28px 0;background:var(--card)}
+blockquote{border-left:4px solid var(--accent);margin:1em 0;padding:.4em 1em;background:var(--card);border-radius:0 10px 10px 0}
+table{border-collapse:collapse;width:100%;font-size:.95rem}th,td{border:1px solid var(--border);padding:9px 12px;text-align:left;vertical-align:top}th{background:var(--card)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px 18px}.card h3{margin-top:0}
+pre{background:var(--code);border:1px solid var(--border);border-radius:10px;padding:14px 16px;overflow-x:auto;font-size:.9rem}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+a{color:var(--accent)}footer{text-align:center;color:var(--muted);padding:28px 20px;border-top:1px solid var(--border);font-size:.92rem}
+</style>
+</head>
+<body>
+<header>
+  <img src="logo.png" alt="Browser Controller logo" />
+  <h1>Browser Controller</h1>
+  <p class="pitch">Your AI agent wrote the code. Now let it verify the fix — in your real browser.</p>
+  <p class="sub">An MCP server + Chrome extension that gives AI agents eyes and hands in the browser you already have open: your tabs, your sessions, your logins, your SSO. No headless copy, no fresh profile, no replaying login flows for a robot.</p>
+  <a class="cta" href="https://github.com/compnew2006/browser-controller">★ Get it on GitHub</a>
+  <a class="cta ghost" href="#install">Quick install</a>
+  <p class="badges">28 MCP tools · ~3,300 tests · MIT · no cloud/telemetry component; page content returns to your MCP client</p>
+</header>
+<main>
+  <p style="text-align:center"><img src="https://raw.githubusercontent.com/compnew2006/browser-controller/main/assets/demo.gif" alt="Browser Controller demo: agent verifies its own fix, user takes control for 2FA, presses Done, agent resumes" style="max-width:100%;border-radius:14px" /></p>
+
+  <h2>The problem</h2>
+  <p>Your agent ships a fix and says: <em>“Done — please verify.”</em> So you alt-tab to Chrome, navigate to the page, log in again, click through the flow, and hunt for the bug yourself. The agent wrote the code, but it cannot see the one place the code has to work: <strong>your browser, with your real session.</strong></p>
+  <p><strong>Browser Controller removes the alt-tab.</strong> Any MCP-compatible agent — Cursor, Claude Desktop, Claude Code, Windsurf, Cline — drives the Chrome you already have open, tab by tab, with trusted input the page treats as a person's. When a step needs <em>you</em> (a 2FA code, a consent click, a captcha) and the input shield is on, you take the tab back with one click in an empty area, do your step while the agent is frozen out, press <strong>Done</strong>, and it continues.</p>
+
+  <h2>See it in action</h2>
+  <h3>The agent verifies its own fix</h3>
+  <blockquote><p><strong>You:</strong> “The invoice total is wrong when a discount applies. Fix it and check it in the browser.”</p>
+  <p>The agent edits the code, opens your already-logged-in admin tab, fills the invoice form, submits, reads the total, and reports: <em>“Total now reads 1,180.00 with the 10% discount — verified on the live page. No console errors.”</em> You never left your editor. You never logged in for it.</p></blockquote>
+  <h3>The human handoff</h3>
+  <blockquote><p>With <em>Block manual page input during agent control</em> enabled, the agent reaches a step-up authentication prompt. You click an empty area of the shielded page — control is yours, the click never reaches the page, and the agent can neither act on nor observe the tab. You enter the code, press <strong>Done</strong> on the notch, and the agent resumes from a fresh read. A running task pauses as <code>paused-user-control</code>; an interrupted step is reconciled, never blindly replayed.</p></blockquote>
+  <h3>Two agents, one browser, no collisions</h3>
+  <blockquote><p>Cursor drives tab 10 while Claude drives tab 11 through one shared local daemon. A tab one session opened belongs to that session; another session's call on it fails at once with <code>TAB_LOCKED</code> instead of racing.</p></blockquote>
+
+  <h2>Why not a headless browser?</h2>
+  <p>Headless automation is excellent for CI and scraping, and modern browser MCPs can persist profiles or attach to a running Chrome. Browser Controller's bet is different: <strong>the browser you already use is the product surface</strong> — with tab ownership, a human handoff, and an authenticated local connection designed around several agents sharing it.</p>
+  <table>
+    <tr><th></th><th>Browser Controller</th><th>Headless / separate-browser MCP tools</th></tr>
+    <tr><td>Browser</td><td>The Chrome you already have open, every connected profile</td><td>A browser or profile the tool launches or attaches to</td></tr>
+    <tr><td>Sessions, cookies, SSO</td><td>Already there — nothing to replay or sync</td><td>Persistent/attach modes can carry them, after setup</td></tr>
+    <tr><td>Human step (2FA, consent)</td><td>Built-in handoff: empty-area click, Done notch, agent frozen out (shield setting on)</td><td>You intervene in that browser window yourself</td></tr>
+    <tr><td>Multiple agents at once</td><td>Yes — shared daemon, per-tab ownership, <code>TAB_LOCKED</code></td><td>Typically one driver per browser</td></tr>
+    <tr><td>Local connection auth</td><td>Token + enrollment secret; no unauthenticated debug port</td><td>Debug-port attach modes are unauthenticated by design</td></tr>
+    <tr><td>Data flow</td><td>No cloud/telemetry component; page content returns to your MCP client</td><td>Depends on the tool and client</td></tr>
+    <tr><td>Setup</td><td>Build from source + load unpacked extension</td><td>Often one command</td></tr>
+  </table>
+
+  <h2>What you get — 28 MCP tools</h2>
+  <div class="grid">
+    <div class="card"><h3>👀 See the real page</h3><p>Accessibility snapshots with stable refs, visible text, screenshots, element inspection, console logs with stacks, network requests. Oversized snapshots keep head <strong>and</strong> tail.</p></div>
+    <div class="card"><h3>🖱️ Act like a person</h3><p>Trusted CDP input (<code>isTrusted</code>): click, hover, drag, type, fill up to 50 fields. Gestures verified on arrival — failures are honest <code>CODE: message</code> results, never false success. Visible cursor glides to the target.</p></div>
+    <div class="card"><h3>🤝 Hand control back and forth</h3><p>Shield frame while the agent drives; with the input shield on, an empty-area click takes the tab back for login/2FA, agent frozen out of acting <em>and</em> observing; <strong>Done</strong> resumes from a fresh read.</p></div>
+    <div class="card"><h3>🧭 Verified tasks</h3><p>Goal → small verified plan with evidence per step. Tasks pause for login, questions, or <code>paused-user-control</code>, then resume after re-reading the page. Public planner is read-only today — stated plainly.</p></div>
+    <div class="card"><h3>🔐 Credentials without exposure</h3><p>AES-256-GCM vault; agent asks by opaque handle, passwords never pass through the call, you approve per site, a fill never clicks Submit.</p></div>
+    <div class="card"><h3>🧪 Debug &amp; simulate</h3><p>Console-style JS evaluation, request mocking per tab, device/network emulation, dialog handling, batches of 50. ESXi/appliance consoles included.</p></div>
+    <div class="card"><h3>🧠 Memory that respects its owner</h3><p>Optional website memory + site map, <strong>off by default</strong>, owner-confirmed, structural facts only — never form values or credentials.</p></div>
+    <div class="card"><h3>🛡️ Guardrails</h3><p>Per-site allow/ask/block safety rules, read-only and isolated session modes, per-tab ownership, no automatic retry of non-idempotent tools.</p></div>
+  </div>
+
+  <h2>🔐 The credential vault — passwords your agent never sees</h2>
+  <ul>
+    <li><strong>AES-256-GCM encrypted, stored locally</strong> per Chrome profile. Nothing leaves your machine.</li>
+    <li><strong>The agent asks by opaque handle</strong> — passwords never enter the tool call, the agent's context, or your chat.</li>
+    <li><strong>You approve each site</strong> on a card page scripts cannot read.</li>
+    <li><strong>A fill never clicks Submit</strong>, and in the task layer the username in the form is checked before submit (wrong account pauses and asks).</li>
+  </ul>
+  <p>Honest limit: pairing still grants a trusted agent powerful, unsandboxed control. The vault keeps passwords out of the agent's hands; it does not sandbox the agent.</p>
+
+  <h2>How it compares</h2>
+  <table>
+    <tr><th></th><th>Browser Controller</th><th>mcp-chrome</th><th>BrowserMCP</th><th>browser-tools-mcp</th></tr>
+    <tr><td>Local auth</td><td>Token + enrollment, loopback only</td><td>Endpoint reported unauthenticated</td><td>Pairing code + loopback</td><td>v2 bearer token (v1 RCE fixed)</td></tr>
+    <tr><td>Multi-agent tab ownership</td><td>✅ TAB_LOCKED</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Human handoff (2FA)</td><td>✅ Done notch (shield on)</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Task layer + evidence</td><td>✅</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Credential vault</td><td>✅ AES-256-GCM</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Install</td><td>npm + unpacked ext.</td><td>npm + unpacked ext.</td><td>✅ Chrome Web Store</td><td>npx + unpacked ext.</td></tr>
+  </table>
+  <p>They are far better known (thousands of stars each, checked 2026-12-27); the difference is the combination none of them document together: tab ownership, handoff, task evidence, and vault. Born from watching a production agent browse from <em>outside</em> and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess, visible cursor, takeover handoff — into your browser. <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/comparison.md">Full dated comparison</a>.</p>
+  <h3>By the numbers — tokens, time, accuracy</h3>
+  <ul>
+    <li><strong>~5,500 tokens</strong> for the whole tool catalog: tools/list is 21,997 chars, hard-capped at 22,000 by a CI test (chars÷4 estimate), a small catalog that sits in context.</li>
+    <li><strong>≤8,000 chars (~2,000 tokens est.) per snapshot</strong> by default, head <strong>and</strong> tail kept; page text caps at 20,000 chars.</li>
+    <li><strong>Compact text receipts</strong>, not screenshot-per-step; screenshots on demand.</li>
+    <li><strong>50 calls, 1 round trip</strong> (batch); 50 form fields in one call; tabs in parallel.</li>
+    <li><strong>Accuracy verified</strong>: trusted isTrusted input, VALUE_NOT_SET read-back, INPUT_BLOCKED detection, honest error codes, no replay of a succeeded mutation.</li>
+    <li><strong>600 calls/minute</strong> measured rate limit; ~3,300 tests / 231 files; 0 passwords in agent context.</li>
+  </ul>
+
+  <h2 id="install">Quick install</h2>
+  <p>Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. Install the MCP server from npm (the extension still loads unpacked):</p>
+  <pre><code>npm install -g @compnew2006/browser-controller
+browser-controller setup   # prints the extension folder + pairing steps</code></pre>
+  <p>Then load the extension folder printed by setup in <code>chrome://extensions</code> (Developer mode, Load unpacked), and add the MCP server to your client:</p>
+  <pre><code>{
+  "mcpServers": {
+    "browser-controller": {
+      "command": "npx",
+      "args": ["-y", "@compnew2006/browser-controller"]
+    }
+  }
+}</code></pre>
+  <p>Full walkthrough: <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/getting-started.md">getting started</a> · <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/tool-reference.md">tool reference</a> · <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/faq.md">FAQ</a></p>
+
+  <h2>Security, in one paragraph</h2>
+  <p>Everything runs on your machine. The daemon binds loopback only (<code>127.0.0.1</code>), clients authenticate with a token plus an enrollment secret, and there is no cloud or telemetry component — page content returns to your MCP client, as with any MCP tool. Pairing grants powerful, unsandboxed control of your signed-in browser: pair only clients you trust. Details: <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/security-model.md">security model</a>.</p>
+
+  <h2>Honest limits</h2>
+  <ul>
+    <li><strong>The extension loads unpacked</strong> for now (not on the Chrome Web Store yet): npm install, load the extension folder, pair once.</li>
+    <li><strong>Chrome shows the yellow “being debugged” banner</strong> while trusted input is attached.</li>
+    <li><strong>An idle MCP client is not guaranteed to wake</strong> when you press Done — the explicit <code>browser_wait {until:"user-done"}</code> wait is the contract.</li>
+    <li><strong>Cross-origin iframes are listed as not readable</strong>; Chrome-protected pages cannot be scripted.</li>
+  </ul>
+
+  <p style="text-align:center;margin-top:40px"><a class="cta" href="https://github.com/compnew2006/browser-controller">★ Star it / try it on GitHub</a></p>
+</main>
+<footer>Browser Controller · MIT licensed · <a href="https://github.com/compnew2006/browser-controller">github.com/compnew2006/browser-controller</a></footer>
+</body>
+</html>
