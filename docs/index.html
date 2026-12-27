@@ -84,6 +84,28 @@ a{color:var(--accent)}footer{text-align:center;color:var(--muted);padding:28px 2
     <div class="card"><h3>🛡️ Guardrails</h3><p>Per-site allow/ask/block safety rules, read-only and isolated session modes, per-tab ownership, no automatic retry of non-idempotent tools.</p></div>
   </div>
 
+  <h2>🔐 The credential vault — passwords your agent never sees</h2>
+  <ul>
+    <li><strong>AES-256-GCM encrypted, stored locally</strong> per Chrome profile. Nothing leaves your machine.</li>
+    <li><strong>The agent asks by opaque handle</strong> — passwords never enter the tool call, the agent's context, or your chat.</li>
+    <li><strong>You approve each site</strong> on a card page scripts cannot read.</li>
+    <li><strong>A fill never clicks Submit</strong>, and the username in the form is checked before any submit.</li>
+  </ul>
+  <p>Honest limit: pairing still grants a trusted agent powerful, unsandboxed control. The vault keeps passwords out of the agent's hands; it does not sandbox the agent.</p>
+
+  <h2>How it compares (numbers checked 2026-12-27)</h2>
+  <table>
+    <tr><th></th><th>Browser Controller</th><th>mcp-chrome (12,601★)</th><th>BrowserMCP (7,549★)</th><th>browser-tools-mcp (7,350★)</th></tr>
+    <tr><td>Local auth</td><td>Token + enrollment, loopback only</td><td>Endpoint reported unauthenticated</td><td>—</td><td>v1 RCE, fixed in v2</td></tr>
+    <tr><td>Multi-agent tab ownership</td><td>✅ TAB_LOCKED</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Human handoff (2FA)</td><td>✅ Done notch (shield on)</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Task layer + evidence</td><td>✅</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Credential vault</td><td>✅ AES-256-GCM</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Install</td><td>npm + unpacked ext.</td><td>npm + unpacked ext.</td><td>✅ Chrome Web Store</td><td>npx + unpacked ext.</td></tr>
+  </table>
+  <p>They win on discovery; this wins on the safety story none of them document. Born from watching a production agent browse from <em>outside</em> and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess, visible cursor, takeover handoff — into your browser. <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/comparison.md">Full dated comparison</a>, incl. Playwright MCP (41,495★) and Chrome DevTools MCP (64,799★).</p>
+  <p><strong>By the numbers:</strong> 28 tools (23 browser + 5 task) · ~3,300 tests / 230 files · batches ≤50 calls · 600 calls/min measured rate limit · 1 loopback daemon on port 7225 · 0 passwords in agent context.</p>
+
   <h2 id="install">Quick install</h2>
   <p>Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. Install the MCP server from npm (the extension still loads unpacked):</p>
   <pre><code>npm install -g @compnew2006/browser-controller

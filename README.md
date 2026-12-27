@@ -129,6 +129,34 @@ Marketing that hides limits wastes your time, so here they are:
 - **Cross-origin iframes are listed as not readable**, and Chrome-protected pages (`chrome://`, the Web Store, DevTools) cannot be scripted.
 
 
+## 🔐 The credential vault — passwords your agent never sees
+
+Logins are where "real browser" gets sensitive, so credentials get their own vault:
+
+- **AES-256-GCM encrypted, stored locally** per Chrome profile. Nothing leaves your machine.
+- **The agent asks by opaque handle** — passwords never enter the tool call, the agent's context, or your chat.
+- **You approve each site** on a card page scripts cannot read (session approval, or always-allow if you choose it).
+- **A fill never clicks Submit**, and the username shown in the form is checked before any submit — wrong account, full stop.
+
+Honest limit: pairing still grants a trusted agent powerful, unsandboxed control of your signed-in browser. The vault keeps passwords out of the agent's hands; it does not sandbox the agent. See the [security model](docs/security-model.md).
+
+## How it compares (numbers checked 2026-12-27)
+
+| | Browser Controller | mcp-chrome (12,601★) | BrowserMCP (7,549★) | browser-tools-mcp (7,350★) |
+|---|---|---|---|---|
+| Local auth | Token + enrollment, loopback only | Endpoint reported unauthenticated | — | v1 RCE, fixed in v2 |
+| Multi-agent tab ownership | ✅ `TAB_LOCKED` | — | — | — |
+| Human handoff (2FA) | ✅ Done notch (shield on) | — | — | — |
+| Task layer + evidence | ✅ | — | — | — |
+| Credential vault | ✅ AES-256-GCM | — | — | — |
+| Install | npm + unpacked ext. | npm + unpacked ext. | ✅ Chrome Web Store | npx + unpacked ext. |
+
+They win on discovery — thousands of stars, and BrowserMCP is in the Web Store. This wins on the safety story none of them document. Full dated comparison, incl. Playwright MCP (41,495★) and Chrome DevTools MCP (64,799★): [docs/comparison.md](docs/comparison.md).
+
+**By the numbers:** 28 tools (23 browser + 5 task) · ~3,300 tests / 230 files · batches ≤50 calls · 600 calls/min measured rate limit · 1 loopback daemon on port 7225 · 0 passwords in agent context.
+
+Born from watching a production agent browse from *outside* (cloud browser, fresh profile, re-login everywhere) and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess panels, visible cursor, takeover handoff — into the browser you already use. Detail: [docs/comparison.md](docs/comparison.md#born-from-watching-an-agent-browse).
+
 ## Quick Start
 
 Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. Install the MCP server from npm (the extension still loads unpacked — not on the Chrome Web Store yet):
@@ -164,6 +192,7 @@ With *Block manual page input during agent control* on, clicking an empty area o
 
 - 🌐 [Project website](https://compnew2006.github.io/browser-controller/)
 - [Getting started](docs/getting-started.md) — install, pairing, client setup
+- [Comparison](docs/comparison.md) — dated, with numbers
 - [Usage](docs/usage.md) — workflow, targets, tab ownership, side panel, memory
 - [Tool reference](docs/tool-reference.md) — all 28 tools
 - [Task layer](docs/task-layer.md) · [Security model](docs/security-model.md) · [Configuration & timeouts](docs/configuration.md)
