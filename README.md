@@ -75,7 +75,7 @@ Headless automation is excellent for CI and scraping, and modern browser MCPs ca
 | Tab discipline | Page calls name a `tabId`; other sessions' tabs are fenced off | Usually one active page per driver |
 | Local connection auth | Token + enrollment secret; no unauthenticated debug port | Debug-port attach modes are unauthenticated by design |
 | Data flow | No cloud/telemetry component; page content returns to your MCP client (see [security model](#security-model)) | Depends on the tool and client |
-| Setup | Build from source + load unpacked extension | Often one command |
+| Setup | npm install + load unpacked extension | Often one command |
 
 If you need a disposable browser for tests, use a headless tool. If you need your agent to work where *you* work, this is built for that.
 
@@ -117,7 +117,7 @@ Optional per-session safety rules (allow / ask / block submit, delete, upload by
 
 Marketing that hides limits wastes your time, so here they are:
 
-- **Install is from source.** Not on the Chrome Web Store or npm yet: clone, build, load the unpacked extension, pair once. Documented step by step below.
+- **The extension loads unpacked.** Not on the Chrome Web Store: install the MCP server from npm (or build from source), load the unpacked extension, pair once. Documented step by step below.
 - **Chrome shows the yellow "being debugged" banner** while trusted input is attached. It detaches after about 30 s idle, unless an override, dialog, or capture keeps the session attached.
 - **Pairing grants powerful, unsandboxed control.** A paired agent can read and change sensitive pages in your signed-in browser. Pair only clients you trust; the [security model](#security-model) explains the boundary.
 - **An idle MCP client is not guaranteed to wake** when you press Done. The contract is the explicit `browser_wait {until:"user-done"}` wait and durable state, not a push notification.
@@ -166,11 +166,20 @@ flowchart LR
 
 ## Quick Start
 
-The project is not on the Chrome Web Store or npm — you install it from this repository. Two parts: the **MCP server** (runs on your machine, talks to your AI agent) and the **Chrome extension** (sits in your browser, executes commands).
+Two parts: the **MCP server** (runs on your machine, talks to your AI agent) and the **Chrome extension** (sits in your browser, executes commands; it is not on the Chrome Web Store, so it loads unpacked).
 
 **Prerequisites:** [Node.js](https://nodejs.org/) 22.18+ within the 22.x line, 24.11+ within the 24.x line, or 26+; and Chrome/Chromium/Edge. CI tests the minimum and latest releases of the 22, 24, and 26 lines. Later Node.js major versions are allowed by `engines` but are not covered by the current CI matrix.
 
-### 1. Clone & build
+### 1. Install the MCP server
+
+From npm (recommended — a global install keeps the extension folder in a stable place):
+
+```bash
+npm install -g @compnew2006/browser-controller
+browser-controller setup   # prints the extension folder + pairing steps
+```
+
+Or from source:
 
 ```bash
 git clone https://github.com/compnew2006/browser-controller.git
@@ -182,7 +191,7 @@ npm run build        # compiles TypeScript → mcp-server/dist/
 ### 2. Load the Chrome extension
 
 1. Open `chrome://extensions` and enable **Developer mode** (toggle in the top right)
-2. Click **Load unpacked** and select the `extension/` folder from the cloned repo
+2. Click **Load unpacked** and select the extension folder printed by `browser-controller setup` (from source: the `extension/` folder in the clone)
 3. Pin the Browser Controller icon to your toolbar
 
 Gray dot = waiting for the daemon. Green = connected.
@@ -191,18 +200,18 @@ Gray dot = waiting for the daemon. Green = connected.
 
 Cursor: Settings → MCP → "Add new MCP server". Claude Desktop: edit `claude_desktop_config.json`. Windsurf: Settings → MCP. Any MCP-compatible client works.
 
-Replace `/path/to/browser-controller` with the **absolute path** of your clone (Windows: use `C:\\path\\to\\browser-controller\\mcp-server\\dist\\index.js`):
-
 ```json
 {
   "mcpServers": {
     "browser-controller": {
-      "command": "node",
-      "args": ["/path/to/browser-controller/mcp-server/dist/index.js"]
+      "command": "npx",
+      "args": ["-y", "@compnew2006/browser-controller"]
     }
   }
 }
 ```
+
+From a source checkout instead, use `"command": "node"` with the **absolute path** of your clone as the only arg: `"/path/to/browser-controller/mcp-server/dist/index.js"` (Windows: `C:\\path\\to\\browser-controller\\mcp-server\\dist\\index.js`).
 
 <details>
 <summary><b>Name your agent (shows in the popup)</b></summary>
@@ -213,9 +222,10 @@ By default the daemon names each connection after its parent IDE ("Cursor", "Cla
 {
   "mcpServers": {
     "browser-controller": {
-      "command": "node",
+      "command": "npx",
       "args": [
-        "/path/to/browser-controller/mcp-server/dist/index.js",
+        "-y",
+        "@compnew2006/browser-controller",
         "--agent",
         "My Project Agent"
       ]
@@ -230,10 +240,11 @@ The name appears in the popup's **Connected Agents** list. (You can also set the
 
 ### 4. Pair the extension with the daemon
 
-Run this once from the repo root:
+Run this once, from the same install you loaded the extension from:
 
 ```bash
-npm run setup:pairing
+browser-controller setup --pairing   # npm install
+npm run setup:pairing               # source checkout, from the repo root
 ```
 
 Then click **Reload** on Browser Controller in `chrome://extensions`. The extension pairs itself — nothing to copy or paste. Green dot = you're connected. Your agent can now see your browser.
@@ -241,10 +252,10 @@ Then click **Reload** on Browser Controller in `chrome://extensions`. The extens
 What the command sets up:
 
 - A small local helper (a Chrome **native messaging host**, `mcp-server/dist/native-host.js`), registered with every Chromium browser it finds: Chrome (stable, Beta, Canary), Chromium, Edge and Brave. It is a per-user install (on Windows, under `HKCU\Software\…\NativeMessagingHosts`) and needs no admin rights.
-- Chrome lets only this extension's ID start the helper. An unpacked extension's ID comes from its folder path; the command prints the ID it computed, and it must match the one shown in `chrome://extensions`. If you loaded the extension from another folder, pass its ID: `npm run setup:pairing -- --extension-id <id>`.
+- Chrome lets only this extension's ID start the helper. An unpacked extension's ID comes from its folder path; the command prints the ID it computed, and it must match the one shown in `chrome://extensions`. If you loaded the extension from another folder, pass its ID: `browser-controller setup --pairing --extension-id <id>` (source: `npm run setup:pairing -- --extension-id <id>`).
 - A launcher in `.native-host/` that pins the current `node`, because a browser started from the Dock or Start menu does not see your shell's `PATH`.
 
-The extension asks the helper only when the daemon refuses its secret — the first time, and after you rotate the secrets — so a rotation needs no action either. Check the setup with `npm run pairing:status` (it never prints the secret) and remove it with `npm run pairing:uninstall`. Run `npm run setup:pairing` again after moving the repository or switching Node installations, since the launcher pins both paths. When pairing cannot happen, the popup's activity log says why and what to run.
+The extension asks the helper only when the daemon refuses its secret — the first time, and after you rotate the secrets — so a rotation needs no action either. From a source checkout, check the setup with `npm run pairing:status` (it never prints the secret) and remove it with `npm run pairing:uninstall`. Run the pairing command again after moving the install or switching Node installations, since the launcher pins both paths. When pairing cannot happen, the popup's activity log says why and what to run.
 
 <details>
 <summary><b>Pair by hand instead</b></summary>
