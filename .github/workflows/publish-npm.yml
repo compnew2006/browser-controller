@@ -1,0 +1,64 @@
+name: Publish to npm
+
+# Publishes @compnew2006/browser-controller so `npx -y @compnew2006/browser-controller`
+# works. Two entry points:
+#   - a published GitHub release (tag vX.Y.Z must match package.json version)
+#   - manual workflow_dispatch (used for the first publish of an existing version)
+#
+# Auth today: repository secret NPM_TOKEN (npm automation/granular token with
+# publish rights on the @compnew2006 scope). Once the package exists on npm,
+# migrate to npm Trusted Publishing (OIDC) and delete the secret — see
+# docs/development.md, "Publishing to npm". Provenance is generated either way.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # npm provenance attestation
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: verify version matches release tag
+        if: github.event_name == 'release'
+        run: |
+          pkg_version=$(node -p "require('./package.json').version")
+          tag_version="${GITHUB_REF_NAME#v}"
+          echo "package.json=$pkg_version tag=$tag_version"
+          test "$pkg_version" = "$tag_version" || {
+            echo "::error::package.json version $pkg_version does not match release tag $GITHUB_REF_NAME"
+            exit 1
+          }
+
+      - name: fail clearly if this version is already on npm
+        run: |
+          pkg_name=$(node -p "require('./package.json').name")
+          pkg_version=$(node -p "require('./package.json').version")
+          if npm view "$pkg_name@$pkg_version" version >/dev/null 2>&1; then
+            echo "::error::$pkg_name@$pkg_version is already published on npm; bump the version before publishing again"
+            exit 1
+          fi
+          echo "$pkg_name@$pkg_version is not on npm yet; proceeding"
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: publish
+        run: npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

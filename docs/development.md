@@ -68,3 +68,35 @@ Restarting only one side is not sufficient after a protocol-changing update. App
 
 Bug reports, feature requests, and PRs are welcome at [the issue tracker](https://github.com/compnew2006/browser-controller/issues). Open an issue first for larger changes.
 
+## Publishing to npm (maintainer)
+
+`@compnew2006/browser-controller` is published by the
+[`Publish to npm` workflow](../.github/workflows/publish-npm.yml), never by hand:
+
+- **Normal release:** publish the GitHub release for tag `vX.Y.Z` (the tag must
+  match `package.json` version). The workflow builds and runs
+  `npm publish --access public --provenance`.
+- **First publish / re-run:** Actions → *Publish to npm* → *Run workflow*
+  (`workflow_dispatch`). It refuses clearly if that exact version is already
+  on npm.
+
+One-time setup, done by the maintainer only:
+
+1. On npmjs.com, create a granular access token with publish rights for the
+   `@compnew2006` scope (automation token if your account still offers one).
+2. Add it as the repository secret `NPM_TOKEN` at
+   <https://github.com/compnew2006/browser-controller/settings/secrets/actions>.
+   Never paste the token into chat, issues, or commits.
+3. Run the workflow once via *Run workflow*, then verify from a clean folder:
+   `npx -y @compnew2006/browser-controller setup`.
+4. After the package exists, publish the official MCP Registry entry:
+   `mcp-publisher login github` then `mcp-publisher publish` (uses the
+   repo-root `server.json`).
+
+**Tokenless migration (after the first publish):** npm Trusted Publishing
+(OIDC) needs the package to exist before a trusted publisher can be attached
+to it. Once 3.5.1 is live, open the package settings on npmjs.com → *Trusted
+publisher* → GitHub Actions, repository `compnew2006/browser-controller`,
+workflow `publish-npm.yml`. Then delete the `NPM_TOKEN` secret and the
+`NODE_AUTH_TOKEN` env from the workflow; provenance keeps working via
+`id-token: write`.
