@@ -98,6 +98,19 @@ async function waitForFrame(
   }
 }
 
+/** Poll until the persisted task reaches `state` (control frames can
+ *  arrive before the settled task file is written). */
+async function waitForTaskState(id: string, state: Task['state'], timeoutMs = 5000): Promise<void> {
+  const start = Date.now();
+  for (;;) {
+    if ((await loadTask(id, dir))?.state === state) return;
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`timed out waiting for task ${id} to reach ${state}; got ${(await loadTask(id, dir))?.state}`);
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 describe('taskAnswer over the bridge (popup → bridge → answerQuestion)', () => {
   it('routes a popup answer to answerQuestion, returns the task to running, and acks ok', async () => {
     await saveTask(taskWithSteps(), dir);
@@ -323,13 +336,13 @@ describe('taskStatus over the bridge (daemon → popup task list + evidence)', (
       // releases at settle on the popup-answer path too.
       const release = await waitForFrame(frames, (f) => f.type === 'taskLockRelease' && f.taskId === 'task-lock-resume');
       expect(release).toEqual({ type: 'taskLockRelease', sessionId: 'session-1', taskId: 'task-lock-resume' });
-      expect((await loadTask('task-lock-resume', dir))?.state).toBe('done');
+      await waitForTaskState('task-lock-resume', 'done');
     } finally {
       configureTaskRunner();
     }
   });
 
-  it('sends the task cursor signal over the control channel on a daemon-side resume, never as a tool call', async () => {
+  it('sends the task cursor signal over the control channel on a daemon-side resume, never as a tool call', { timeout: 15_000 }, async () => {
     await saveTask(taskWithSteps('task-cursor-resume'), dir);
     const question = await askQuestion('task-cursor-resume', 'Which report should I open?', ['Sales', 'Stock'], { tasksDir: dir });
     const { bridge, port } = await createBridge(true);
@@ -364,7 +377,7 @@ describe('taskStatus over the bridge (daemon → popup task list + evidence)', (
       const enabled = await waitForFrame(frames, (f) => f.type === 'taskCursor' && f.taskId === 'task-cursor-resume' && f.enabled === true);
       const disabled = await waitForFrame(frames, (f) => f.type === 'taskCursor' && f.taskId === 'task-cursor-resume' && f.enabled === false);
       expect(frames.indexOf(enabled)).toBeLessThan(frames.indexOf(disabled));
-      expect((await loadTask('task-cursor-resume', dir))?.state).toBe('done');
+      await waitForTaskState('task-cursor-resume', 'done');
     } finally {
       configureTaskRunner();
     }
