@@ -49,8 +49,12 @@ sock.on('data', (chunk) => {
     } else if (msg.kind === 'denied') {
       console.error('DENIED:', msg.reason); process.exit(1);
     } else if (msg.kind === 'result') {
-      console.log(JSON.stringify(msg, null, 2));
-      process.exit(msg.success === false ? 1 : 0);
+      // Await the stdout flush before exiting: with a piped stdout the write
+      // is async, and an immediate process.exit() truncates large results
+      // (e.g. full screenshots) at the 64KiB pipe buffer.
+      process.stdout.write(JSON.stringify(msg, null, 2) + '\n', () => {
+        process.exit(msg.success === false ? 1 : 0);
+      });
     }
   }
 });
