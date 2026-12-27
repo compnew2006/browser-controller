@@ -172,6 +172,7 @@ agent (a token proxy, not a token count); both sides had **0 miss elements**.
 | Open Library: search + open first result | 4 commands, ~2,451 chars; reached and opened the result, then the site's human-verification stopped it | ~11 steps; succeeded after moving to a cloud browser, redoing steps, ~7 min wait |
 | DemoQA form fill (no submit) | 3 commands, ~987 chars, first-try success | 2 steps, then repeated after the browser move |
 | DemoQA small modal open/read/close | 5 commands, ~1,125 chars, first-try success | 3 steps, then repeated after the browser move |
+| Chrome Remote Desktop session check (2026-12-27): open a signed-in remote-desktop session in a new tab, wait 5 s, report title/state, close the test tab | 6 steps, **10.82 s** total (incl. session start + the 5 s wait), 3,883 chars returned, 0 miss steps; proved "connected, no PIN prompt" from the title/snapshot, but the desktop canvas text itself was unreadable | 6 steps, **<1 min** (~37 s dispatch-to-result), 0 miss steps; its screenshot read the sharing banner, remote tabs, and taskbar, small canvas text illegible; internal token use is not exposed, so no token figure is claimed |
 
 An earlier extraction measurement the same day: targeted reads returned
 **~800–1,000 chars** where fetching the full page text returned
@@ -186,12 +187,13 @@ Born from watching a production agent browse from *outside* (cloud browser, fres
 
 ## Quick Start
 
-Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. Install the MCP server from npm (the extension still loads unpacked — not on the Chrome Web Store yet):
+Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. No npm account needed — install straight from GitHub with `npx` (the extension still loads unpacked — not on the Chrome Web Store yet):
 
 ```bash
-npm install -g @compnew2006/browser-controller
-browser-controller setup   # prints the extension folder + pairing steps
+npx -y github:compnew2006/browser-controller setup   # prints the extension folder + pairing steps
 ```
+
+The scoped npm package `@compnew2006/browser-controller` follows once the maintainer's npm account is set up; until then the GitHub path above is the supported install.
 
 Or from source: `git clone https://github.com/compnew2006/browser-controller.git`, then `npm install && npm run build && npm run setup:pairing`.
 
@@ -203,7 +205,7 @@ Or from source: `git clone https://github.com/compnew2006/browser-controller.git
   "mcpServers": {
     "browser-controller": {
       "command": "npx",
-      "args": ["-y", "@compnew2006/browser-controller"]
+      "args": ["-y", "github:compnew2006/browser-controller"]
     }
   }
 }

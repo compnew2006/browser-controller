@@ -120,15 +120,15 @@ footer{text-align:center;color:var(--muted);padding:28px 20px;border-top:1px sol
   </ul>
 
   <h2 id="install">Quick install</h2>
-  <p>Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. Install the MCP server from npm (the extension still loads unpacked):</p>
-  <pre><code>npm install -g @compnew2006/browser-controller
-browser-controller setup   # prints the extension folder + pairing steps</code></pre>
+  <p>Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. No npm account needed — install straight from GitHub with <code>npx</code> (the extension still loads unpacked):</p>
+  <pre><code>npx -y github:compnew2006/browser-controller setup   # prints the extension folder + pairing steps</code></pre>
+  <p>The scoped npm package <code>@compnew2006/browser-controller</code> follows once the maintainer's npm account is set up; until then the GitHub path above is the supported install.</p>
   <p>Then load the extension folder printed by setup in <code>chrome://extensions</code> (Developer mode, Load unpacked), and add the MCP server to your client:</p>
   <pre><code>{
   "mcpServers": {
     "browser-controller": {
       "command": "npx",
-      "args": ["-y", "@compnew2006/browser-controller"]
+      "args": ["-y", "github:compnew2006/browser-controller"]
     }
   }
 }</code></pre>

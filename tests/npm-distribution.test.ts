@@ -37,6 +37,8 @@ describe('npm distribution packaging', () => {
 
   it('tarball ships a fresh build plus everything setup references', () => {
     expect(pkg.scripts.prepack).toBe('npm run build');
+    // git installs (npx github:...) run prepare, not prepack: dist must build there
+    expect(pkg.scripts.prepare).toBe('npm run build');
     expect(pkg.files).toContain('mcp-server/dist/**/*.js');
     expect(pkg.files).toContain('extension/');
     expect(pkg.files).toContain('agent-config/');
@@ -50,7 +52,7 @@ describe('npm distribution packaging', () => {
     });
     expect(result.status).toBe(0);
     expect(result.stdout).toContain(path.join(ROOT, 'extension'));
-    expect(result.stdout).toContain('"args": ["-y", "@compnew2006/browser-controller"]');
+    expect(result.stdout).toContain('"args": ["-y", "github:compnew2006/browser-controller"]');
     expect(result.stdout).toContain('setup --pairing');
   });
 

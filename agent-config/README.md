@@ -7,8 +7,8 @@ Your AI agent needs to know these tools exist and how to use them. These configs
 From npm (no checkout needed):
 
 ```bash
-npx -y @compnew2006/browser-controller setup          # extension path + pairing steps
-npx -y @compnew2006/browser-controller setup cursor   # or claude / all
+npx -y github:compnew2006/browser-controller setup          # extension path + pairing steps
+npx -y github:compnew2006/browser-controller setup cursor   # or claude / all
 ```
 
 MCP client config:
@@ -18,7 +18,7 @@ MCP client config:
   "mcpServers": {
     "browser-controller": {
       "command": "npx",
-      "args": ["-y", "@compnew2006/browser-controller"]
+      "args": ["-y", "github:compnew2006/browser-controller"]
     }
   }
 }
