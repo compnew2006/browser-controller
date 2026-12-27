@@ -32,6 +32,10 @@
   <a href="#faq">FAQ</a>
 </p>
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Demo: an AI agent verifies its own fix in a real logged-in Chrome tab, the user takes control for a 2FA code, presses Done, and the agent resumes" width="880" />
+</p>
+
 ---
 
 ## The problem
