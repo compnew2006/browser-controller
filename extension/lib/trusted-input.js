@@ -26,20 +26,14 @@ export { releaseShield, inputBlockedError };
 /** The CDP `buttons` bitmask of one mouse button (left=1, right=2, middle=4). */
 export const buttonMask = (button) => ({ left: 1, right: 2, middle: 4 })[button] ?? 0;
 
-/**
- * How long a click holds the button down: one frame. A press released in the
- * same tick can be coalesced away by a canvas app that forwards the gesture
- * on its next frame (a remote desktop sends the press over its data channel);
- * a longer hold would eat the settle window spec 012 budgets after a click.
- */
+// One frame: a press released in the same tick can be coalesced away by a
+// canvas app forwarding the gesture on its next frame (a remote desktop).
 export const PRESS_HOLD_MS = 16;
 
 export async function cdpClickAt(send, x, y, { button = 'left', clickCount = 1, modifiers = 0 } = {}) {
-  // Every dispatch carries the `buttons` bitmask of what is held at that
-  // moment: CDP defaults it to 0, so a press sent without it reaches the page
-  // as pointerdown with buttons: 0 — nothing held — which canvas apps that
-  // read event.buttons (Google Remote Desktop) ignore, while ordinary DOM
-  // controls still fire click and hide the defect.
+  // Every dispatch carries the `buttons` bitmask of what is held: CDP defaults
+  // it to 0, so a press without it is pointerdown with buttons: 0 — nothing
+  // held — which canvas apps reading event.buttons (Remote Desktop) ignore.
   await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: 0, modifiers });
   for (let n = 1; n <= clickCount; n++) {
     await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons: buttonMask(button), clickCount: n, modifiers });
