@@ -26,14 +26,11 @@ export { releaseShield, inputBlockedError };
 /** The CDP `buttons` bitmask of one mouse button (left=1, right=2, middle=4). */
 export const buttonMask = (button) => ({ left: 1, right: 2, middle: 4 })[button] ?? 0;
 
-// A human-scale gesture: canvas apps that forward the pointer to another
-// machine (Google Remote Desktop) track it by its move stream and sample the
-// button state on their own frame clock. One teleporting move, a press and a
-// release inside ~16 ms is not a gesture they ever see from a person, and the
-// press is dropped. Approach in steps, settle, then hold the button down.
+// Human-scale gesture: canvas apps forwarding the pointer (Remote Desktop)
+// track its move stream; a teleporting ~16 ms press is dropped.
 export const PRESS_HOLD_MS = 70;
 export const APPROACH_STEPS = [[-28, -18], [-14, -9], [-5, -3], [0, 0]];
-export const APPROACH_STEP_MS = 16;
+export const APPROACH_STEP_MS = 16; // per approach step
 
 export async function cdpClickAt(send, x, y, { button = 'left', clickCount = 1, modifiers = 0 } = {}) {
   // Every dispatch carries the `buttons` bitmask of what is held: CDP defaults
