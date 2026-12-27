@@ -172,6 +172,7 @@ agent (a token proxy, not a token count); both sides had **0 miss elements**.
 | Open Library: search + open first result | 4 commands, ~2,451 chars; reached and opened the result, then the site's human-verification stopped it | ~11 steps; succeeded after moving to a cloud browser, redoing steps, ~7 min wait |
 | DemoQA form fill (no submit) | 3 commands, ~987 chars, first-try success | 2 steps, then repeated after the browser move |
 | DemoQA small modal open/read/close | 5 commands, ~1,125 chars, first-try success | 3 steps, then repeated after the browser move |
+| Chrome Remote Desktop session check (2026-12-27): open a signed-in remote-desktop session in a new tab, wait 5 s, report title/state, close the test tab | 6 steps, **10.82 s** total (incl. session start + the 5 s wait), 3,883 chars returned, 0 miss steps; proved "connected, no PIN prompt" from the title/snapshot, but the desktop canvas text itself was unreadable | 6 steps, **<1 min** (~37 s dispatch-to-result), 0 miss steps; its screenshot read the sharing banner, remote tabs, and taskbar, small canvas text illegible; internal token use is not exposed, so no token figure is claimed |
 
 An earlier extraction measurement the same day: targeted reads returned
 **~800–1,000 chars** where fetching the full page text returned

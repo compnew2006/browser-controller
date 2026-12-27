@@ -82,6 +82,38 @@ proxy; the cloud-browser move makes the Muse side not purely "the same
 browser" for tasks 2–3 repeats. Treat this as a dated measurement, not a
 benchmark suite.
 
+### Remote-desktop session check (2026-12-27)
+
+One more identical task, both sides in the same signed-in Chrome profile on
+the same Mac, neither in a cloud browser: open a Chrome Remote Desktop
+session (a Windows server) in a new tab, wait ~5 s, report the page title
+and visible state, enter no PIN, click nothing inside the desktop, close
+only the test tab.
+
+| Measure | Browser Controller (one MCP session) | Muse live browser (Chrome extension) |
+|---|---|---|
+| Wall time | **10.82 s** total, incl. 3.04 s session start (SSH) and the deliberate 5.24 s wait | **<1 min** by harness measure; ~37 s from dispatch to result |
+| Steps | 6 task steps (+ initialize) | 6 reported steps |
+| Returned size | 3,883 chars received, 1,119 sent (5,002 total ≈ 1,250 tokens, chars÷4 estimate) | ~1,600-char final report; the tool's internal token use is not exposed, so no token comparison is claimed |
+| Miss steps | 0 in the measured run | 0 |
+| Miss elements | The desktop is a canvas: `browser_text` returned a single icon character. The snapshot still proved title = the server name, state = connected, no PIN prompt | Small text inside the canvas was not fully legible, but the screenshot read the sharing banner, the remote Chrome tabs, and the Windows taskbar |
+| Outcome | Connected, no PIN prompt, test tab closed, original sessions untouched | Account verified from the account button, connected, no PIN prompt, test tab closed |
+
+Setup misses on the Browser Controller side, before the measured run, count
+against it: `node` was not on the SSH session's PATH; `browser_batch` is an
+MCP-server tool and is not reachable through the direct daemon driver;
+profile selection is scoped to one MCP session, so separate driver commands
+fall back to the default profile (the measured run therefore used one MCP
+session, the normal way an agent drives it); SSH to the Mac dropped twice
+during setup. The Muse run also benefited from the profile/device mapping
+established during that setup.
+
+Reading: for proving state inside a signed-in tab (connected? which title?
+which buttons?) Browser Controller was faster with a small, countable
+receipt. For seeing *inside* a canvas, the screenshot-based tool read more.
+One run each, one machine, one day — a dated measurement, not a benchmark
+suite.
+
 ## By the numbers — tokens, time, accuracy
 
 Measured from this codebase; token figures are chars÷4 estimates, labeled as such.
