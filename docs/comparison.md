@@ -10,13 +10,13 @@ BrowserMCP is on the Chrome Web Store while Browser Controller still loads unpac
 |---|---|---|---|---|
 | GitHub stars (2026-12-27) | new | 12,601 | 7,549 | 7,350 |
 | Install | npm + load unpacked extension | npm bridge + unpacked extension | Chrome Web Store + npx | npx + unpacked extension |
-| Local connection auth | Token + enrollment secret, loopback only (`127.0.0.1:7225`) | Local endpoint reported unauthenticated (DNS-rebinding reports open) | — | v1 had a critical RCE, fixed in v2 |
-| Open issues (2026-12-27) | — | 246; last push 2026-01-06 | 16 | 9 |
+| Local connection auth | Token + enrollment secret, loopback only (`127.0.0.1:7225`) | Local endpoint reported unauthenticated (issues #400/#405 open) | Pairing code + loopback daemon (documented) | v2: bearer token + loopback (v1 had a critical RCE, fixed) |
+| Open issues+PRs (2026-12-27) | — | 246; last push 2026-01-06 | 16 | 9 |
 | Several agents, tab ownership | Yes — shared daemon, per-tab ownership, `TAB_LOCKED` | Not a documented feature | Not a documented feature | Not a documented feature |
 | Human handoff (2FA) | Built in: empty-area click, Done notch, agent frozen out (shield setting on) | — | — | — |
 | Task layer with evidence | Yes — verified steps, pause/resume, evidence record | — | — | — |
 | Credential vault | AES-256-GCM local vault, per-site approval, fill never clicks Submit | — | — | — |
-| Telemetry | No cloud/telemetry component | — | Telemetry questions raised on its Show HN thread | — |
+| Telemetry | No cloud/telemetry component | — | Anonymous analytics acknowledged Apr 2025; none found in current repo code | — |
 
 "—" means not documented as a feature when checked, not proof of absence. Corrections
 welcome by issue — this table is dated and will be updated.
@@ -36,8 +36,8 @@ browser instead:
 
 - **Prepare before click** — scroll the target into view, reveal hover menus, one
   honest retry, instead of clicking blind.
-- **Check the username before submit** — after a vault fill, verify the account
-  shown in the form is the account you meant, and stop before submitting if not.
+- **Check the username before submit** — in the task layer, after a login fill,
+  verify the account shown in the form is the one you meant; a mismatch pauses and asks.
 - **Ask, don't guess** — question and evidence panels pause the task for your
   answer instead of improvising through a login wall.
 - **Visible cursor** — glides to its target during tasks so you can follow along.
@@ -56,20 +56,20 @@ Competitor token/time figures are not published in a comparable form, so none ar
 invented here.
 
 - **Token cost of the catalog:** `tools/list` = 21,997 chars ≈ **5,500 tokens**,
-  hard-capped at 22,000 chars by a CI test — paid once per session.
+  hard-capped at 22,000 chars by a CI test — a small catalog that sits in context.
 - **Token cost per look:** snapshot default cap **8,000 chars ≈ 2,000 tokens**,
   head and tail preserved on overflow; page text cap 20,000 chars. Actions return
   compact text receipts (`brief: true` = first line), screenshots only on demand —
   no image tokens burned per step.
 - **Time:** `browser_batch` = up to **50 calls in 1 round trip**; form fill =
-  50 fields in 1 call; actions on different tabs run in parallel, same tab
-  serializes; settle waits return when the page stops changing, not on a fixed sleep.
+  50 fields in 1 call; separate calls on different tabs run in parallel, same tab
+  serializes (batch steps run in order); settle waits return when the page stops changing, not on a fixed sleep.
 - **Throughput:** 600 calls/minute per-client rate limit, measured on a 216-page
   sweep (0 refusals, 3.9 min).
 - **Accuracy:** trusted CDP input (`isTrusted`); every gesture verified on arrival —
   `INPUT_BLOCKED`, `VALUE_NOT_SET`, `REF_GONE`, `TAB_LOCKED`, `USER_IN_CONTROL` are
   honest failures, not false successes; a succeeded mutation is never replayed
   after a human handoff; task steps carry evidence records.
-- **Proof:** ~3,300 tests across 230 files, CI on min+latest Node 22/24/26,
+- **Proof:** ~3,300 tests across 231 files, CI on min+latest Node 22/24/26,
   Chromium smoke, CodeQL; architecture gates fail the build on a wrong dependency.
 - **0 passwords** ever enter agent context (vault fills by opaque handle).

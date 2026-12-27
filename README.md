@@ -114,7 +114,7 @@ Optional per-session safety rules (allow / ask / block submit, delete, upload by
 
 ## Proof, not promises
 
-- **~3,300 automated tests** across 230 test files, run in CI on the minimum and latest Node 22, 24, and 26 releases, plus a Chromium smoke roundtrip in an isolated profile and CodeQL on every PR (OpenSSF Scorecard on main).
+- **~3,300 automated tests** across 231 test files, run in CI on the minimum and latest Node 22, 24, and 26 releases, plus a Chromium smoke roundtrip in an isolated profile and CodeQL on every PR (OpenSSF Scorecard on main).
 - **Architecture gates in CI**: layering boundaries and import cycles are proved from the real import graph; a wrong dependency fails the build.
 - **MIT licensed**, TypeScript strict, no cloud component, no telemetry. Browser Controller itself has no cloud component: the daemon binds loopback only (`127.0.0.1`, port 7225 by default), and clients authenticate with a token plus an enrollment secret.
 
@@ -136,7 +136,7 @@ Logins are where "real browser" gets sensitive, so credentials get their own vau
 - **AES-256-GCM encrypted, stored locally** per Chrome profile. Nothing leaves your machine.
 - **The agent asks by opaque handle** — passwords never enter the tool call, the agent's context, or your chat.
 - **You approve each site** on a card page scripts cannot read (session approval, or always-allow if you choose it).
-- **A fill never clicks Submit**, and the username shown in the form is checked before any submit — wrong account, full stop.
+- **A fill never clicks Submit**, and in the task layer the username shown in the form is checked before submit — wrong account pauses and asks you.
 
 Honest limit: pairing still grants a trusted agent powerful, unsandboxed control of your signed-in browser. The vault keeps passwords out of the agent's hands; it does not sandbox the agent. See the [security model](docs/security-model.md).
 
@@ -144,23 +144,23 @@ Honest limit: pairing still grants a trusted agent powerful, unsandboxed control
 
 | | Browser Controller | mcp-chrome | BrowserMCP | browser-tools-mcp |
 |---|---|---|---|---|
-| Local auth | Token + enrollment, loopback only | Endpoint reported unauthenticated | — | v1 RCE, fixed in v2 |
+| Local auth | Token + enrollment, loopback only | Endpoint reported unauthenticated | Pairing code + loopback | v2 bearer token (v1 RCE fixed) |
 | Multi-agent tab ownership | ✅ `TAB_LOCKED` | — | — | — |
 | Human handoff (2FA) | ✅ Done notch (shield on) | — | — | — |
 | Task layer + evidence | ✅ | — | — | — |
 | Credential vault | ✅ AES-256-GCM | — | — | — |
 | Install | npm + unpacked ext. | npm + unpacked ext. | ✅ Chrome Web Store | npx + unpacked ext. |
 
-They are far better known (thousands of stars each, checked 2026-12-27) and BrowserMCP is in the Web Store. This wins on the safety story none of them document. Full dated comparison: [docs/comparison.md](docs/comparison.md).
+They are far better known (thousands of stars each, checked 2026-12-27) and BrowserMCP is in the Web Store. The difference is the combination none of them document together: tab ownership, handoff, task evidence, and vault. Full dated comparison: [docs/comparison.md](docs/comparison.md).
 
 **By the numbers — tokens, time, accuracy:**
 
-- **~5,500 tokens** for the whole tool catalog: `tools/list` is 21,997 chars, hard-capped at 22,000 by a CI test (chars÷4 estimate). Your agent pays it once per session, not per action.
+- **~5,500 tokens** for the whole tool catalog: `tools/list` is 21,997 chars, hard-capped at 22,000 by a CI test (chars÷4 estimate). A small catalog that sits in context, not a per-action cost.
 - **≤8,000 chars (~2,000 tokens est.) per snapshot** by default, head **and** tail kept when a page is longer — the newest message survives the cut. Page text caps at 20,000 chars.
 - **Compact text receipts**, not screenshot-per-step: actions return a line of text (`brief: true` = first line only); screenshots are on demand.
-- **50 calls, 1 round trip**: `browser_batch` runs up to 50 tool calls in one trip; form fill does 50 fields in one call. Different tabs run in parallel; same tab serializes.
+- **50 calls, 1 round trip**: `browser_batch` runs up to 50 tool calls in one trip; form fill does 50 fields in one call. Separate calls on different tabs run in parallel; same tab serializes (batch steps themselves run in order).
 - **Accuracy is verified, not assumed**: trusted CDP input (`isTrusted`), value read-back (`VALUE_NOT_SET` when a field rejects text), `INPUT_BLOCKED` when a click never lands, honest `CODE: message` failures, and a succeeded mutation is never replayed after a handoff.
-- **600 calls/minute** measured rate limit (216-page sweep, 0 refusals in 3.9 min); **~3,300 tests / 230 files** in CI; 1 loopback daemon on port 7225; **0 passwords** in agent context.
+- **600 calls/minute** measured rate limit (216-page sweep, 0 refusals in 3.9 min); **~3,300 tests / 231 files** in CI; 1 loopback daemon on port 7225; **0 passwords** in agent context.
 
 Born from watching a production agent browse from *outside* (cloud browser, fresh profile, re-login everywhere) and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess panels, visible cursor, takeover handoff — into the browser you already use. Detail: [docs/comparison.md](docs/comparison.md#born-from-watching-an-agent-browse).
 

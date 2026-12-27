@@ -89,29 +89,29 @@ a{color:var(--accent)}footer{text-align:center;color:var(--muted);padding:28px 2
     <li><strong>AES-256-GCM encrypted, stored locally</strong> per Chrome profile. Nothing leaves your machine.</li>
     <li><strong>The agent asks by opaque handle</strong> — passwords never enter the tool call, the agent's context, or your chat.</li>
     <li><strong>You approve each site</strong> on a card page scripts cannot read.</li>
-    <li><strong>A fill never clicks Submit</strong>, and the username in the form is checked before any submit.</li>
+    <li><strong>A fill never clicks Submit</strong>, and in the task layer the username in the form is checked before submit (wrong account pauses and asks).</li>
   </ul>
   <p>Honest limit: pairing still grants a trusted agent powerful, unsandboxed control. The vault keeps passwords out of the agent's hands; it does not sandbox the agent.</p>
 
   <h2>How it compares</h2>
   <table>
     <tr><th></th><th>Browser Controller</th><th>mcp-chrome</th><th>BrowserMCP</th><th>browser-tools-mcp</th></tr>
-    <tr><td>Local auth</td><td>Token + enrollment, loopback only</td><td>Endpoint reported unauthenticated</td><td>—</td><td>v1 RCE, fixed in v2</td></tr>
+    <tr><td>Local auth</td><td>Token + enrollment, loopback only</td><td>Endpoint reported unauthenticated</td><td>Pairing code + loopback</td><td>v2 bearer token (v1 RCE fixed)</td></tr>
     <tr><td>Multi-agent tab ownership</td><td>✅ TAB_LOCKED</td><td>—</td><td>—</td><td>—</td></tr>
     <tr><td>Human handoff (2FA)</td><td>✅ Done notch (shield on)</td><td>—</td><td>—</td><td>—</td></tr>
     <tr><td>Task layer + evidence</td><td>✅</td><td>—</td><td>—</td><td>—</td></tr>
     <tr><td>Credential vault</td><td>✅ AES-256-GCM</td><td>—</td><td>—</td><td>—</td></tr>
     <tr><td>Install</td><td>npm + unpacked ext.</td><td>npm + unpacked ext.</td><td>✅ Chrome Web Store</td><td>npx + unpacked ext.</td></tr>
   </table>
-  <p>They are far better known (thousands of stars each, checked 2026-12-27); this wins on the safety story none of them document. Born from watching a production agent browse from <em>outside</em> and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess, visible cursor, takeover handoff — into your browser. <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/comparison.md">Full dated comparison</a>.</p>
+  <p>They are far better known (thousands of stars each, checked 2026-12-27); the difference is the combination none of them document together: tab ownership, handoff, task evidence, and vault. Born from watching a production agent browse from <em>outside</em> and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess, visible cursor, takeover handoff — into your browser. <a href="https://github.com/compnew2006/browser-controller/blob/main/docs/comparison.md">Full dated comparison</a>.</p>
   <h3>By the numbers — tokens, time, accuracy</h3>
   <ul>
-    <li><strong>~5,500 tokens</strong> for the whole tool catalog: tools/list is 21,997 chars, hard-capped at 22,000 by a CI test (chars÷4 estimate), paid once per session.</li>
+    <li><strong>~5,500 tokens</strong> for the whole tool catalog: tools/list is 21,997 chars, hard-capped at 22,000 by a CI test (chars÷4 estimate), a small catalog that sits in context.</li>
     <li><strong>≤8,000 chars (~2,000 tokens est.) per snapshot</strong> by default, head <strong>and</strong> tail kept; page text caps at 20,000 chars.</li>
     <li><strong>Compact text receipts</strong>, not screenshot-per-step; screenshots on demand.</li>
     <li><strong>50 calls, 1 round trip</strong> (batch); 50 form fields in one call; tabs in parallel.</li>
     <li><strong>Accuracy verified</strong>: trusted isTrusted input, VALUE_NOT_SET read-back, INPUT_BLOCKED detection, honest error codes, no replay of a succeeded mutation.</li>
-    <li><strong>600 calls/minute</strong> measured rate limit; ~3,300 tests / 230 files; 0 passwords in agent context.</li>
+    <li><strong>600 calls/minute</strong> measured rate limit; ~3,300 tests / 231 files; 0 passwords in agent context.</li>
   </ul>
 
   <h2 id="install">Quick install</h2>
