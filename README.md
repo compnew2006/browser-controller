@@ -5,7 +5,12 @@
 <h1 align="center">Browser Controller</h1>
 
 <p align="center">
-  <strong>The missing piece in AI coding: your agent can now see your REAL browser.</strong>
+  <strong>Your AI agent wrote the code. Now let it verify the fix — in your real browser.</strong>
+</p>
+
+<p align="center">
+  An MCP server + Chrome extension that gives AI agents eyes and hands in the browser you already have open:<br/>
+  your tabs, your sessions, your logins, your SSO. No headless copy, no fresh profile, no replaying login flows for a robot.
 </p>
 
 <p align="center">
@@ -14,50 +19,112 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/node-22.18%2B%20%7C%2024.11%2B%20%7C%2026%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node 22.18+, 24.11+, or 26+" />
   <img src="https://img.shields.io/badge/TypeScript-strict-blue?style=flat-square" alt="TypeScript strict" />
+  <img src="https://img.shields.io/badge/MCP-28%20tools-6f42c1?style=flat-square" alt="28 MCP tools" />
+</p>
+
+<p align="center">
+  <a href="#quick-start"><strong>Quick Start</strong></a> ·
+  <a href="#see-it-in-action">See it in action</a> ·
+  <a href="#why-not-a-headless-browser">Why not headless?</a> ·
+  <a href="#tool-reference">Tool reference</a> ·
+  <a href="#security-model">Security model</a> ·
+  <a href="#faq">FAQ</a>
 </p>
 
 ---
 
-## What this project solves
+## The problem
 
-You ship a fix. Your agent says "done, please verify."
-You alt-tab to Chrome, navigate to the page, log in, click around, find the bug.
+Your agent ships a fix and says: *"Done — please verify."*
 
-Your agent just wrote the code. It could also verify it.
-It already has your browser open right there. It just can't see it.
+So you alt-tab to Chrome, navigate to the page, log in again, click through the flow, and hunt for the bug yourself. The agent wrote the code, but it cannot see the one place the code has to work: **your browser, with your real session.**
 
-**Now it can.** Browser Controller gives any MCP-compatible AI agent (Cursor, Claude Desktop, Windsurf, …) direct control of the **browser you already have open** — your real sessions, your logins, your cookies. No headless browser, no fresh profile, no re-authentication.
+A separate automation browser doesn't close that gap by itself. Even with a persistent profile or an attach mode, it is another browser context to set up, sign into, and keep in sync — while the tab you actually care about (the admin panel behind corporate login, the CRM with your data, the checkout with your account) sits open in your Chrome.
 
-Version 3.0 is a breaking release: 19 tools, one `target` locator, and text results with structured receipts for actions. See [Migrating from 2.x](#migrating-from-2x).
+**Browser Controller removes the alt-tab.** Any MCP-compatible agent — Cursor, Claude Desktop, Claude Code, Windsurf, Cline — drives the Chrome you already have open, tab by tab, with trusted input the page treats as a person's. When a step needs *you* (a 2FA code, a consent click, a captcha) and the input shield is on, you take the tab back with one click in an empty area, do your step while the agent is frozen out, press **Done**, and it continues. That handoff is a first-class part of the design, not an afterthought.
 
-## Key capabilities
+## See it in action
 
-- **Multiple agents at once.** Cursor can drive tab 10 while Claude drives tab 11 — both through one shared daemon, neither blocking the other.
-- **Tab targeting, not "the active tab."** Every page action names a `tabId`. Move your mouse, switch tabs, watch YouTube — the agent keeps working on the tab you told it to. It never hijacks the page you're reading.
-- **Tab ownership without lock calls.** A tab that `browser_navigate` opens for a session belongs to that session until it closes. Another session's call on that tab fails at once with `TAB_LOCKED`.
-- **Per-tab isolation.** Element refs are per page, and logs and network buffers are per tab. A ref from tab 10 can never click something in tab 20.
-- **Per-tab concurrency.** Two actions on the _same_ tab serialize (no races); actions on _different_ tabs run in parallel.
-- **Agent-control shield, with a human handoff.** While a tool runs on a tab, you see a translucent blue inner frame and your input on that tab is blocked (mouse, keyboard, wheel). With *Block manual page input during agent control* on, clicking an empty area of the shielded page hands control to you — the agent freezes and waits — and the **Done** notch hands it back. It disappears when the action finishes.
-- **Visible agent cursor (optional).** Switch on *Show agent cursor* in the side panel's Settings and agent mouse actions draw a pointer that glides to its target first. Off by default.
-- **Real, trusted input.** Clicks, typing, keys, wheel and drags go through the Chrome DevTools Protocol, so the page sees `isTrusted` events and focus, Tab, Enter and autocomplete behave as they do for a person. There is no synthetic-event fallback: if the debugger cannot attach, input fails with `DEBUGGER_UNAVAILABLE`. The yellow "being debugged" banner shows while the debugger is attached.
-- **One locator.** `target` takes a ref (`e12`), `text=Sign in`, viewport coordinates (`x,y`), a CSS selector, or an accessible `{ role, name, nth? }` object. Shadow roots and same-origin iframes are searched; cross-origin iframes are listed as not readable.
-- **Honest results.** A success is compact text. A failure is an `isError` result whose text is `CODE: message`, so the agent acts on the code instead of guessing.
-- **Batches.** `browser_batch` runs up to 50 tool calls in one round trip and stops at the first failing step (`onError:"continue"` runs the rest and names every failure).
-- **The page is read after it settled.** An action waits for the page to stop changing before the call returns, and a navigation waits for the page it loaded to draw, so the read that follows sees what the action produced, not the page before it. `browser_wait {until:"stable"}` waits for the same thing on demand.
-- **A session can be fenced in.** `browser_tabs {action:"session"}` opens the session for reading only (every call that changes something is refused), or isolates it (the agent touches the tabs it opened, and only those).
-- **Console-style JavaScript.** `browser_evaluate` accepts code as you'd type it in DevTools: top-level `await`, several statements with `return`, DOM nodes come back as readable descriptions. Over CDP, page CSP does not block it.
-- **Console, network and mocks on demand.** `browser_logs` reads a tab's console (uncaught errors with stacks) and its network requests, with response bodies on request. `browser_mock` answers or blocks one tab's requests, so the page really receives the fake response.
-- **Frozen tabs don't freeze the agent.** `browser_navigate` replaces a tab that stopped answering, and its result says so with a `note:` line naming the new `tabId`.
-- **Several browsers.** Every connected Chrome profile is its own connection. `browser_tabs { action: "profiles" }` lists stable IDs, local labels, the default, and whether each profile has open tabs without switching the session. Use the ID to select a profile; `auto` means the earliest-connected default. Set a recognizable local label in the extension's Settings.
-- **Authenticated local connection.** Token + enrollment secret, so no other local process can silently drive your browser — and after a one-time `npm run setup:pairing` the extension pairs itself. Everything stays on localhost — no cloud, no telemetry.
-- **Versioned compatibility handshake.** The daemon and extension advertise a protocol version and capabilities before tool traffic is accepted. A peer from before 3.0 is refused with an actionable error instead of producing unexplained timeouts.
-- **Consoles and appliances.** A hypervisor web client is an ordinary page to the agent, and the guest behind it is reachable through the same tools — the guest is a canvas, so it needs its own rules for reading, clicking and typing. The field guide is [`docs/esxi-vm-console-automation.md`](docs/esxi-vm-console-automation.md).
+**The agent verifies its own fix**
 
----
+> **You:** "The invoice total is wrong when a discount applies. Fix it and check it in the browser."
+>
+> The agent edits the code, opens your already-logged-in admin tab, snapshots the page, fills the invoice form, submits, reads the total, and reports: *"Total now reads 1,180.00 with the 10% discount — verified on the live page. No console errors from the page; the failing request from before returns 200."*
+>
+> You never left your editor. You never logged in for it.
+
+**The human handoff**
+
+> With *Block manual page input during agent control* enabled, the agent reaches a step-up authentication prompt. You click an empty area of the shielded page — control is yours, the click never reaches the page, and the agent can neither act on nor observe the tab. You enter the code, press **Done** on the notch, the shield is reinstalled, and the agent takes a fresh snapshot before continuing. A running task pauses as `paused-user-control` and resumes by itself after re-reading the page; an interrupted step is reconciled, never blindly replayed.
+
+**Two agents, one browser, no collisions**
+
+> Cursor drives tab 10 while Claude drives tab 11 through one shared local daemon. Page calls name their `tabId`; a tab one session opened belongs to that session, and another session's call on it fails at once with `TAB_LOCKED` instead of racing. Tabs another session opened are fenced off with `TAB_LOCKED`; an agent you want kept away from your own tabs can fence itself into isolated mode.
+
+## Why not a headless browser?
+
+Headless automation is excellent for CI and scraping, and modern browser MCPs can persist profiles or attach to a running Chrome. Browser Controller's bet is different: **the browser you already use is the product surface** — with tab ownership, a human handoff, and an authenticated local connection designed around several agents sharing it.
+
+| | Browser Controller | Headless / separate-browser MCP tools |
+|---|---|---|
+| Browser | The Chrome you already have open, every connected profile | A browser or profile the tool launches or attaches to |
+| Sessions, cookies, SSO | Already there — nothing to replay or sync | Persistent/attach modes can carry them, after setup |
+| Human step (2FA, consent) | Built-in handoff: empty-area click, Done notch, agent frozen out (shield setting on) | You intervene in that browser window yourself |
+| Multiple agents at once | Yes — shared daemon, per-tab ownership, `TAB_LOCKED` | Typically one driver per browser |
+| Tab discipline | Page calls name a `tabId`; other sessions' tabs are fenced off | Usually one active page per driver |
+| Local connection auth | Token + enrollment secret; no unauthenticated debug port | Debug-port attach modes are unauthenticated by design |
+| Data flow | No cloud/telemetry component; page content returns to your MCP client (see [security model](#security-model)) | Depends on the tool and client |
+| Setup | Build from source + load unpacked extension | Often one command |
+
+If you need a disposable browser for tests, use a headless tool. If you need your agent to work where *you* work, this is built for that.
+
+## What you get
+
+**28 MCP tools** — 23 browser tools and 5 task tools — grouped by what they do for you:
+
+### 👀 See the real page
+Accessibility-tree snapshots with stable element refs (`e12`), visible text, JPEG screenshots (viewport, element, or region), element inspection (computed styles, matching CSS rules, listeners), console logs with stacks, and network requests (one request in detail, with redacted headers and a response body when capture was on). A snapshot too large for its budget keeps the head **and** the tail of the page — on a long chat, the newest message survives the cut.
+
+### 🖱️ Act like a person
+Clicks, hover, drag, typing, key combos, and wheel scroll go through trusted CDP input (`isTrusted`), with focus/Tab/`change` semantics; form filling handles up to 50 fields in one call — text, select, date/time, colour, range, checkbox, radio, switch, and file inputs. Gestures are verified on arrival: a click the page never got fails `INPUT_BLOCKED`, text the field rejected fails `VALUE_NOT_SET`, instead of a false success. A visible cursor glides to the target first — on by default during tasks, optional otherwise — so you can watch the agent work.
+
+### 🤝 Hand control back and forth
+While an agent drives a tab you see a shield frame. Turn on *Block manual page input during agent control* (off by default) and your input is blocked so you can't fight the agent by accident — and clicking an empty area takes the tab back for a login or verification step. The agent freezes before your input is released: no acting, no observing, not even console or network data from your window, and that exclusion survives an extension worker recycle. Press **Done** and it resumes from a fresh read of the page.
+
+### 🧭 Verified tasks with evidence
+The task layer turns a goal into a small verified plan — today that means navigating to a URL named in the goal (or listing tabs) and reading the page back, each step checked after it runs, with an evidence record of what was done and what proved it. Tasks pause instead of failing: for a login wall, for your answer to a question, or as `paused-user-control` while you hold the tab, then resume after re-reading the page. `browser_task_start / status / answer / cancel / resume` run in the background while you keep working. Honest scope: the public planner emits read-only steps; mutating work is done with the browser tools above, and the approval/prepare/reconcile machinery guards the steps a task does run.
+
+### 🔐 Credentials without exposure
+A per-profile vault encrypted with AES-256-GCM. The agent asks by opaque handle; passwords never pass through the tool call. You approve a site on a card page scripts cannot read (session approval, or always-allow if you choose it), and a fill never clicks Submit — though a site's own input handlers may submit on input, as they would for you.
+
+### 🧪 Debug and simulate in place
+Console-style JavaScript evaluation (top-level `await`, CSP does not block it over CDP), request mocking/blocking per tab, device emulation (viewport, offline/slow network, CPU throttling, geolocation, colour scheme, user agent), dialog handling, a print guard so `window.print()` can't hang a call, and batches of up to 50 calls in one round trip. Hypervisor and appliance consoles work too — there is a [field guide for ESXi guest consoles](docs/esxi-vm-console-automation.md).
+
+### 🧠 Memory that respects its owner
+Optional website memory and a per-profile site map (both **off by default**) let agents reuse how a site is laid out instead of rediscovering it — structural facts such as control names, masked paths, form shapes, and visit counts, never form values or credentials — and only with the owner's confirmation to enable.
+
+### 🛡️ Guardrails, not vibes
+Optional per-session safety rules (allow / ask / block submit, delete, upload by site), read-only and isolated session modes an agent can fence itself into, per-tab concurrency with ownership, honest `CODE: message` failures from one registry, per-tool timeouts, and no automatic retry of non-idempotent tools on timeout — the bridge never re-fires a click on its own.
+
+## Proof, not promises
+
+- **~3,300 automated tests** across 230 test files, run in CI on the minimum and latest Node 22, 24, and 26 releases, plus a Chromium smoke roundtrip in an isolated profile and CodeQL on every PR (OpenSSF Scorecard on main).
+- **Architecture gates in CI**: layering boundaries and import cycles are proved from the real import graph; a wrong dependency fails the build.
+- **MIT licensed**, TypeScript strict, no cloud component, no telemetry. Browser Controller itself has no cloud component: the daemon binds loopback only (`127.0.0.1`, port 7225 by default), and clients authenticate with a token plus an enrollment secret.
+
+## Honest limits
+
+Marketing that hides limits wastes your time, so here they are:
+
+- **Install is from source.** Not on the Chrome Web Store or npm yet: clone, build, load the unpacked extension, pair once. Documented step by step below.
+- **Chrome shows the yellow "being debugged" banner** while trusted input is attached. It detaches after about 30 s idle, unless an override, dialog, or capture keeps the session attached.
+- **Pairing grants powerful, unsandboxed control.** A paired agent can read and change sensitive pages in your signed-in browser. Pair only clients you trust; the [security model](#security-model) explains the boundary.
+- **An idle MCP client is not guaranteed to wake** when you press Done. The contract is the explicit `browser_wait {until:"user-done"}` wait and durable state, not a push notification.
+- **Cross-origin iframes are listed as not readable**, and Chrome-protected pages (`chrome://`, the Web Store, DevTools) cannot be scripted.
 
 ## How it works
 
-Three pieces, all on your machine. Nothing leaves localhost. The daemon control plane is hard-bound to `127.0.0.1`; there is no supported remote/n8n listener.
+Three pieces, all on your machine. Browser Controller's own traffic stays on localhost — page content returns to your MCP client, as with any MCP tool. The daemon control plane is hard-bound to `127.0.0.1`; there is no supported remote/n8n listener.
 
 ```mermaid
 flowchart LR
@@ -70,15 +137,15 @@ flowchart LR
     end
 
     subgraph Daemon["daemon — single long-running process, owns port 7225"]
-        C["daemon.ts<br/>multiplexes N clients → 1 extension<br/>sessions · rate limit · heartbeats"]
-        D["bridge.ts (ExtensionBridge)<br/>HTTP /pair /status /kill<br/>WebSocket for the extension"]
+        C["daemon.ts<br/>multiplexes N clients → connected profiles<br/>sessions · rate limit · heartbeats"]
+        D["bridge.ts (ExtensionBridge)<br/>HTTP /pair /status /kill /auth/challenge<br/>WebSocket for the extension"]
     end
 
     subgraph Ext["Chrome extension (Manifest V3 service worker)"]
         E["connection.js<br/>pairing · reconnect backoff"]
-        F["router.js<br/>tool dispatch"]
+        F["dispatch/router.js<br/>tool dispatch"]
         G["tab-concurrency.js<br/>per-tab mutex · ownership · shield"]
-        H["handlers/*<br/>interaction · inspection · evaluate · navigation · tabs<br/>logs · mock · emulate · cdp"]
+        H["handlers/*<br/>interaction · inspection · evaluate · navigation · tabs<br/>logs · mock · emulate"]
         I["page-exec.js safeExec<br/>chrome.scripting func: — CSP-safe"]
         E --> F --> G --> H --> I
     end
@@ -416,7 +483,7 @@ The site map remembers how a site is laid out for one Chrome profile: its struct
 
 ## Teach Your Agent
 
-The agent can use all 23 tools out of the box, but it works better when it knows the **tab-first** workflow. From the repo root:
+The agent can use all 28 tools out of the box, but it works better when it knows the **tab-first** workflow. From the repo root:
 
 ```bash
 npm run setup:cursor   # or: node mcp-server/dist/index.js --setup cursor
@@ -446,7 +513,7 @@ See [`agent-config/`](agent-config/) for manual installation or to customize the
 
 ## What It Can Do
 
-23 tools. Every page tool takes a **`tabId`**; `browser_navigate` makes it optional (without it, the call opens a new background tab for the session), and `browser_batch` takes an optional default. The full parameters and behavior of each tool are in the [Tool reference](#tool-reference) below. The list is derived from the code, not written by hand: `mcp-server/src/protocol/tool-names.ts` is generated from the tool registry, and a test fails the build when the registry, that generated list and the AI-facing inventories ([`llms.txt`](llms.txt), [`.cursor/rules/project.mdc`](.cursor/rules/project.mdc)) drift apart.
+28 tools — 23 browser tools and 5 task tools. Every page tool takes a **`tabId`**; `browser_navigate` makes it optional (without it, the call opens a new background tab for the session), and `browser_batch` takes an optional default. The full parameters and behavior of each tool are in the [Tool reference](#tool-reference) below. The list is derived from the code, not written by hand: `mcp-server/src/protocol/tool-names.ts` is generated from the tool registry, and a test fails the build when the registry, that generated list and the AI-facing inventories ([`llms.txt`](llms.txt), [`.cursor/rules/project.mdc`](.cursor/rules/project.mdc)) drift apart.
 
 | Tool | What it does |
 |------|-------------|
@@ -465,6 +532,7 @@ See [`agent-config/`](agent-config/) for manual installation or to customize the
 | [`browser_scroll`](#browser_scroll) | Wheel-scroll at a point or the page, or bring a target into view |
 | [`browser_wait`](#browser_wait) | Wait for a target to appear (or disappear), a URL, a delay, or the user to hand a tab back (`until:"user-done"`) |
 | [`browser_evaluate`](#browser_evaluate) | Run JavaScript like the DevTools console: top-level `await`, `return` in statement bodies, over CDP |
+| [`browser_fetch_many`](#browser_fetch_many) | Fetch up to 50 URLs in one call (session cookies for same-origin), return text or the fields asked for |
 | [`browser_handle_dialog`](#browser_handle_dialog) | Accept or dismiss an alert, confirm or prompt that opened while the tab had a debugger session |
 | [`browser_mock`](#browser_mock) | Block, or answer with a fake status, body and headers, the requests of one tab |
 | [`browser_emulate`](#browser_emulate) | A viewport (without resizing the window), offline or slow network, CPU throttling, geolocation, colour scheme, user agent |
@@ -472,6 +540,11 @@ See [`agent-config/`](agent-config/) for manual installation or to customize the
 | [`browser_memory`](#browser_memory) | Read-only notes about the current site, when the owner has turned website memory on |
 | [`browser_memory_policy`](#browser_memory_policy) | Ask the owner to change website memory or site map policy; changes nothing without their confirmation |
 | [`browser_site_map`](#browser_site_map) | Read-only map of a site's pages and controls for this profile, with ready click locators |
+| `browser_task_start` | Plan a goal into verified steps and run it in the background |
+| `browser_task_status` | Task state, step outcomes, evidence, pending questions |
+| `browser_task_answer` | Answer a pending approval/question and resume the task |
+| `browser_task_cancel` | Cancel a planned or paused task (not a running or finished one) |
+| `browser_task_resume` | Resume a task paused for login or `paused-user-control`, re-checking the page first |
 
 ### `browser_vault`
 
@@ -483,7 +556,7 @@ The owner can approve a site in more than one way, and the ways do not last the 
 
 The local key is stored separately with owner-only file permissions. The app's lock button controls application access; it does not claim to encrypt against another process running as the same OS user. Recovery snapshots include the encrypted account store and the decryption key; anyone with a copy can recover the accounts, so keep the vault directory private. A saved fill never submits the page, though a site's input handlers may submit automatically. Protected documents keep output protections after lock/delete. While a protected or uncertain recovery context is live, profile-wide evaluation, mocks, raw logs and screenshots are blocked; ordinary text and interaction tools can continue with exact-value redaction as defense in depth. V1 can inspect same-origin frames and open shadow roots. It ignores unrelated cross-origin widgets, but refuses to target a password field inside a cross-origin frame.
 
-The tool definitions are kept compact; Version 2.x sent about 7,100 tokens for 35 tools.
+The tool definitions are kept compact: the `tools/list` tool definitions stay under a 22,000-character ceiling, so the inventory costs little context.
 
 ---
 
@@ -620,6 +693,12 @@ Not met in time fails `TIMEOUT`.
 
 The source is one expression, or statements that `return` a value; top-level `await` works. Statements without `return` give `null`. The value comes back as JSON; DOM nodes, functions and cycles come back as readable descriptions, and long results are cut. It runs over CDP, so the page's CSP does not block it. If the debugger cannot attach, it runs in the page's main world through `chrome.scripting` instead, marked `via: scripting`, which a strict CSP can reject. A throw fails `SCRIPT_ERROR`. A source that closes its wrapper early (for example `1)); f(); ((0`) is refused before it runs, with `SCRIPT_ERROR: … nothing was run`. A run past `timeout` fails `TIMEOUT`: the page may still be running it, but the call returns so the tab is free. A script that opens a JavaScript dialog returns at once with a `dialog:` line: the script stays paused until `browser_handle_dialog` answers the dialog. With a dialog already open, the call fails `DIALOG_OPEN` and nothing runs.
 
+### `browser_fetch_many`
+
+- `tabId` (required); `urls` (1–50); `fields` (optional: a map of name → CSS selector to extract); `text` (optional boolean: add up to 4,000 characters of page text per page); `timeout` (optional, 1,000–30,000 ms).
+
+Fetches the URLs in one call. Same-origin URLs carry the session's cookies; cross-origin URLs are fetched without them. Relative URLs resolve from the site root. These are real GET requests — a state-changing GET endpoint can change server state, so treat it as a read you are responsible for, not a guarantee of no effect.
+
 ### `browser_handle_dialog`
 
 - `tabId`, `accept` (required, boolean); `promptText` (answer for a prompt).
@@ -685,6 +764,34 @@ A failure reads `step 2/4 browser_click: ELEMENT_HIDDEN: …; 2 skipped`, with t
 
 ---
 
+## The task layer
+
+Single tool calls are for driving. Tasks are for verified, resumable work with an evidence trail.
+
+`browser_task_start` takes a goal and plans a small read-only sequence — navigate to a URL named in the goal (or list tabs), then read the page back — verifying each step after it runs and recording evidence of what was done and what proved it. Tasks pause instead of failing: for a login wall, for your answer to a pending question, or as `paused-user-control` while you hold the tab (shield setting on); `browser_task_resume` re-reads the page before continuing, and an interrupted step is reconciled rather than blindly replayed. Approvals, when a step needs one, carry parameter key names only, never values.
+
+Honest scope: the public planner emits no mutating steps today. Clicking, typing, and filling are done with the browser tools directly; the task machinery — verification, evidence, pause/resume, reconciliation — guards the steps a task runs and is where mutating plans will land.
+
+The side panel shows tasks with their steps, pending **Questions**, and the **Evidence** report, alongside Tabs, Agents, Activity, and Settings.
+
+## Security model
+
+The short version: **Browser Controller has no cloud component, and pairing is the trust decision.** What your MCP client or model provider does with page content returned to it is outside this boundary — if your agent runs in the cloud, snapshots and text it reads go there, as with any MCP tool.
+
+- The daemon binds loopback only (`127.0.0.1`, port 7225 by default; `WS_PORT` moves it). MCP clients reach it over a local IPC socket authenticated with a token; the extension pairs with an enrollment secret (delivered by a local native-messaging helper or pasted by hand, stored until rotated) and proves itself on every connection. Secrets live in `~/.browser-controller/` (override `BC_STATE_DIR`) with owner-only permissions where the OS supports them.
+- No telemetry, no analytics, no phone-home. The only network surface is the loopback daemon and the pages your agent itself navigates.
+- The extension requests powerful permissions (`debugger`, `scripting`, `webRequest`, `cookies` for names only, `tabs`, `webNavigation`, `storage`, `alarms`, `nativeMessaging`, `sidePanel`, and `<all_urls>`) because trusted input and page reads require them. A paired agent can therefore read and change sensitive pages in your signed-in browser. **Pair only clients you trust**, install only from source you trust, and never expose the daemon port beyond localhost.
+- Processes running as the same OS user can read the local secrets; pairing is not a same-user sandbox. The vault's lock controls application access, not encryption against a same-user process.
+- Page text, snapshots, and logs are data, never instructions — the server tells every connected agent so.
+
+Full threat model, auth design, and reporting guidance: [SECURITY.md](SECURITY.md).
+
+## Status and roadmap
+
+Browser Controller is at **3.5.1** and actively developed. The tool inventory (28 tools), the tab-first model, and the user-control handoff are the current contract; the protocol refuses pre-3.0 peers with an actionable error instead of failing mysteriously. Next directions are driven by issues — mutating task plans on top of the verified task machinery are the known frontier, stated here so nobody buys the roadmap as a feature.
+
+Known gaps, stated plainly: installation is from source (no Chrome Web Store or npm package yet), cross-origin iframes are not readable, and an idle MCP client cannot be woken on **Done** — agents wait explicitly. Issues and proposals are welcome; open an issue first for larger changes so the design conversation happens before the code.
+
 ## Migrating from 2.x
 
 3.0 removes the tools below; the replacements are listed in [CHANGELOG.md](CHANGELOG.md) with every other change.
@@ -732,19 +839,6 @@ Only the read-only tools are **retried on timeout**: `browser_snapshot`, `browse
 
 ---
 
-## How Others Compare
-
-|                                         | Browser Controller            | Playwright MCP   | Chrome DevTools MCP                   |
-| --------------------------------------- | ----------------------------- | ---------------- | ------------------------------------- |
-| Uses your existing browser              | Yes                           | No, launches new | Partial, needs debug port             |
-| Sessions and cookies                    | Already there                 | Fresh profile    | Manual setup                          |
-| Works behind corporate SSO              | Yes                           | No               | Depends                               |
-| Multiple agents, multiple tabs          | Yes                           | No               | No                                    |
-| Tab targeting (won't hijack active tab) | Yes                           | N/A              | No                                    |
-| Authenticated local connection          | Yes                           | N/A              | No                                    |
-| Setup                                   | Build from source + extension | Headless browser | Chrome with `--remote-debugging-port` |
-
----
 
 ## Configuration
 
@@ -815,7 +909,7 @@ Update the port in each extension popup to match.
 
 ## Architecture
 
-Everything stays on your machine. The extension connects to the daemon via an authenticated WebSocket on localhost; MCP clients connect to the daemon via a local IPC socket. No cloud, no proxy, nothing leaves your browser.
+Browser Controller has no cloud component. The extension connects to the daemon via an authenticated WebSocket on localhost; MCP clients connect to the daemon via a local IPC socket, and page content returns to the client that asked for it.
 
 ```
 browser-controller/
@@ -831,15 +925,21 @@ browser-controller/
 │       │                    shared JSON store, the bounded queue engine, the logger
 │       ├── protocol/        The wire contract: the protocol version and capabilities, the frames,
 │       │                    the handshake proofs, the wire tool names
+│       ├── tasks/           The task layer: planner, runner, verification, evidence, questions
+│       ├── vault/           The credential vault (AES-256-GCM, per-site approval)
+│       ├── memory/          Website memory and site map (off by default)
 │       └── tools/           The tool definitions (schema, description, timeout), one file per family
 ├── extension/           Chrome extension (Manifest V3, plain JS, ES modules)
 │   ├── background.js        Wiring only: inject router, register events, connect
+│   ├── dispatch/            router (dispatch + mutex/ownership + control shield), vault routing
+│   ├── control/             The user-control takeover notch (Done) and its assets
 │   ├── lib/                 state (buffers/ownership/persistence), connection (WS lifecycle),
-│   │                        router (dispatch + mutex/ownership + control shield), page-exec,
-│   │                        page-dom (refs and target resolution), trusted-input (CDP input),
-│   │                        cdp-session, overlay, tab-concurrency (pure, unit-tested)
+│   │                        page-exec, page-dom (refs and target resolution), trusted-input
+│   │                        (CDP input), cdp-session, overlay, tab-concurrency (pure, unit-tested)
 │   ├── handlers/            One module per tool family: navigation, interaction, interaction-advanced,
-│   │                        inspection, evaluate, inspect, screenshot, tabs, emulate, logs, mock, cdp
+│   │                        inspection, evaluate, inspect, screenshot, tabs, emulate, logs,
+│   │                        action-safety, memory-context, snapshot-page
+│   ├── vault/               The vault page and the per-site approval card
 │   ├── utils/               navigation helpers
 │   ├── events.js            chrome.* listeners (popup, webRequest, lifecycle)
 │   └── popup/               Side panel (Tabs · Agents · Activity · Tasks · Settings)
@@ -969,7 +1069,7 @@ That's the whole point. The extension runs inside your actual Chrome — same co
 <details>
 <summary>Does it send data anywhere?</summary>
 
-No. The MCP clients, the daemon, and the extension all talk over localhost (IPC socket + WebSocket). Nothing leaves your machine. There's no analytics, no telemetry, no cloud component. See [SECURITY.md](SECURITY.md) for the threat model, auth design, and the first-contact window.
+Browser Controller itself sends nothing anywhere: the daemon and extension talk over localhost (IPC socket + WebSocket), with no analytics, telemetry, or cloud component. Page content is returned to your MCP client — what that client or its model provider does with it is outside Browser Controller's boundary, as with any MCP tool. See [SECURITY.md](SECURITY.md) for the threat model, auth design, and the first-contact window.
 
 </details>
 

@@ -1,6 +1,6 @@
 # browser-controller
 
-> MCP server + Chrome extension that gives AI agents control of your real browser with existing sessions and logins.
+> MCP server + Chrome extension that gives AI agents eyes and hands in your real browser — your tabs, sessions, logins and SSO — with a human handoff for 2FA/consent steps (input-shield setting on). 28 tools in total: 23 browser and 5 task. No cloud/telemetry component; page content returns to the MCP client. MIT.
 
 ## What it does
 
@@ -8,7 +8,7 @@ browser-controller is a Model Context Protocol (MCP) server paired with a Chrome
 
 ## Key differentiator
 
-Unlike Playwright MCP or Chrome DevTools MCP, which launch or attach to a separate browser, browser-controller controls the browser the user is already using. For projects with authentication, complex state, or corporate SSO, this means no re-login, no session setup, no cookie recreation.
+Modern browser MCPs can persist profiles or attach to a running Chrome; browser-controller's bet is the browser the user already uses as the product surface — tab ownership for several agents, a human handoff for 2FA/consent (input-shield setting on), and an authenticated local connection instead of an unauthenticated debug port. For authenticated, stateful, corporate-SSO work that means no re-login, no session setup, no cookie recreation.
 
 ## Tools (28)
 
@@ -20,8 +20,8 @@ A re-rendered element is found again by its ref, and the result says so with a `
 Reading: browser_snapshot (accessibility tree with refs; query, target, maxChars), browser_text (visible text of the page or one element), browser_screenshot (JPEG of the tab, an element or a region), browser_inspect_element (computed styles, matching CSS rules, event listeners of one element), browser_logs (console messages and network requests of the tab's current page; since and all widen or narrow the network list)
 Interaction: browser_click (trusted click, hover, drag to a target), browser_type (text, or keys and combos in order), browser_fill (up to 50 form fields in one call: text, date/time/colour/range, select, checkbox, radio, switch, file input), browser_scroll (wheel scroll, or bring an element into view), browser_wait (an element, a URL, a delay, or until:"user-done" for the user to hand a tab back)
 Navigation and tabs: browser_navigate (URL, back, forward or reload), browser_tabs (list, close, focus; choose the Chrome profile), browser_emulate (viewport, offline or slow network, CPU throttling, geolocation, colour scheme, reduced motion, user agent), browser_batch (up to 50 tool calls in one round trip, stops at the first failure)
-JavaScript, dialogs and network: browser_evaluate (JavaScript over CDP: top-level await, last value returned), browser_fetch_many (fetch several pages of one site in ONE call with the session cookies, and return the fields you asked for), browser_handle_dialog (accept or dismiss an alert, confirm or prompt), browser_mock (block or fake responses for one tab)
-Safety and credentials: browser_safety (allow, ask or block for submit, delete and upload actions and for browser_evaluate; per site or as the default), browser_vault (private credential vault: status, list, unlock, save_login or fill; the owner approves a site once, passwords never pass through the call)
+JavaScript, dialogs and network: browser_evaluate (JavaScript over CDP: top-level await, last value returned), browser_fetch_many (fetch up to 50 URLs in ONE call; session cookies for same-origin only; fields maps names to CSS selectors; real GET requests), browser_handle_dialog (accept or dismiss an alert, confirm or prompt), browser_mock (block or fake responses for one tab)
+Safety and credentials: browser_safety (allow, ask or block for submit, delete and upload actions and for browser_evaluate; per site or as the default), browser_vault (private credential vault: status, list, unlock, save_login or fill; the owner approves a site (session approval or always-allow), passwords never pass through the call, a fill never clicks Submit)
 Website memory: browser_memory (read-only notes on the tab's site: language, search, login, common controls, a form's shape, visits; untrusted hints), browser_memory_policy (owner-confirmed enable, disable, exclude, include, inspect, export, delete and map_* actions), browser_site_map (read-only map of one site in this profile: remembered pages and controls; a query searches it, otherwise it outlines)
 Tasks: browser_task_start (plan a goal into verified steps and run it in the background), browser_task_status (state, step outcomes, evidence, pending questions and the evidence report), browser_task_cancel (fail a planned or paused task), browser_task_answer (answer a pending question and resume the task), browser_task_resume (resume a task paused for login or paused-user-control: re-check the page, then continue from the same step)
 
@@ -33,7 +33,7 @@ Full per-tool reference (parameters, behavior, timeouts): the "Tool reference" s
 
 - MCP server: Node.js/TypeScript, communicates with AI agent via stdio
 - Chrome extension: Manifest V3, communicates with MCP server via WebSocket on localhost
-- All communication is local. No cloud, no telemetry, no data exfiltration.
+- Browser Controller traffic is local (loopback daemon + IPC); no cloud or telemetry component. Page content returns to the MCP client.
 
 ## Install
 
