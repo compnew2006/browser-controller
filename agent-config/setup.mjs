@@ -8,7 +8,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const target = process.argv[2];
 
 if (!target || !['cursor', 'claude', 'all'].includes(target)) {
-  console.log('Usage: browser-controller --setup <cursor|claude|all>');
+  console.log('Usage: browser-controller setup <cursor|claude|all>');
   console.log('');
   console.log('  cursor  - Install Cursor rule + command');
   console.log('  claude  - Copy AGENTS.md to your project');
@@ -80,4 +80,17 @@ function installClaude() {
 if (target === 'cursor' || target === 'all') installCursor();
 if (target === 'claude' || target === 'all') installClaude();
 
+console.log('');
+console.log('MCP server config for your client (if not added yet):');
+console.log('  {');
+console.log('    "mcpServers": {');
+console.log('      "browser-controller": {');
+console.log('        "command": "npx",');
+console.log('        "args": ["-y", "@compnew2006/browser-controller"]');
+console.log('      }');
+console.log('    }');
+console.log('  }');
+console.log('Local checkout instead: "command": "node",');
+console.log('"args": ["/path/to/browser-controller/mcp-server/dist/index.js"].');
+console.log('Extension + pairing steps: npx -y @compnew2006/browser-controller setup');
 console.log('');

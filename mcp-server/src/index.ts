@@ -20,14 +20,6 @@ import { currentCorrelationId } from './core/logger.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-const setupIdx = process.argv.indexOf('--setup');
-if (setupIdx !== -1) {
-  const target = process.argv[setupIdx + 1] || '';
-  const setupScript = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'agent-config', 'setup.mjs');
-  spawn('node', [setupScript, target], { stdio: 'inherit' });
-  process.exit(0);
-}
-
 /**
  * Parse `--agent <name>` (or `--agent=<name>`) from argv. This is the
  * user-facing way to name the agent in the MCP config, e.g.
@@ -64,6 +56,7 @@ import {
   type UserControlIpcEvent,
 } from './bridge-user-control.js';
 import { Reconnector, type DaemonState } from './daemon-reconnect.js';
+import { handleSetupCli } from './setup-cli.js';
 import { ClientToken } from './daemon-token.js';
 import {
   APP_VERSION,
@@ -76,6 +69,15 @@ import {
   readEnrollmentSecret,
   readToken,
 } from './daemon-config.js';
+
+// `setup` / `--help` are human-facing and exit here; anything else is an MCP
+// stdio launch and falls through to main() untouched (see setup-cli.ts).
+const setupExitCode = handleSetupCli(
+  process.argv,
+  join(dirname(fileURLToPath(import.meta.url)), '..', '..'),
+  APP_VERSION,
+);
+if (setupExitCode !== null) process.exit(setupExitCode);
 
 const SERVER_NAME = 'browser-controller';
 const SERVER_VERSION = APP_VERSION;

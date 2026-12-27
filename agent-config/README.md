@@ -4,6 +4,28 @@ Your AI agent needs to know these tools exist and how to use them. These configs
 
 ## Quick Setup
 
+From npm (no checkout needed):
+
+```bash
+npx -y @compnew2006/browser-controller setup          # extension path + pairing steps
+npx -y @compnew2006/browser-controller setup cursor   # or claude / all
+```
+
+MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "browser-controller": {
+      "command": "npx",
+      "args": ["-y", "@compnew2006/browser-controller"]
+    }
+  }
+}
+```
+
+From a local checkout instead:
+
 ```bash
 # Cursor - installs rule + /check-browser command
 npm run setup:cursor
