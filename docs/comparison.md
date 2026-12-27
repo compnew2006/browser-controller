@@ -49,6 +49,39 @@ The agent browses from outside; Browser Controller browses from inside. They are
 not competitors for the same job — the agent is the mind, this is the road into
 your real browser.
 
+## Measured head-to-head (2026-12-26)
+
+Three interactive tasks run the same day in the same real Chrome on the same
+machine: Browser Controller driven over SSH (each command carried ~3.5 s of SSH
+overhead, included in its wall time) against Muse's live browser tool.
+Response sizes are characters returned to the agent — a token proxy, not a
+token count. Both sides had **0 miss elements** (no missing or wrongly clicked
+element) across all three tasks.
+
+| Task | Browser Controller | Muse live browser |
+|---|---|---|
+| Open Library: search "Pride and Prejudice", open first result | 4 commands, ~2,451 chars, 0 miss steps; reached and opened the first matching result, then the site's human-verification page stopped it | ~11 steps; succeeded, but the verification blocked in the user's browser, the tool moved to a cloud browser and redid the search/result steps there, ~7 min wait |
+| DemoQA practice form: fill 4 fields, no submit | 3 commands, ~987 chars, first-try success, values verified by re-read | 2 steps originally, repeated once after the browser move because unsaved entries did not carry over |
+| DemoQA small modal: open, read, close | 5 commands, ~1,125 chars, first-try success, close verified | 3 steps originally, repeated once after the browser move |
+
+Earlier the same day, targeted extraction (read one fact / first table rows)
+returned **~800–1,000 chars** through Browser Controller where fetching the
+full page text returned **~13,000–14,000 chars** for the same answer — the
+difference between asking the page a question and reading the whole page.
+
+Fair credit: Muse's tool finished the Open Library task because it can leave
+the user's browser for a cloud browser when a bot check blocks it. Browser
+Controller has no such escape hatch by design — it works in your browser or
+stops and says why. If your work is public sites with bot checks, that
+fallback is a real advantage. If your work is your own signed-in tabs
+(localhost admin panels, CRM, ERP), the measured per-task cost above is the
+relevant number, and it favored staying in the real browser.
+
+Caveats: one run per task, one machine, one day; character counts are a
+proxy; the cloud-browser move makes the Muse side not purely "the same
+browser" for tasks 2–3 repeats. Treat this as a dated measurement, not a
+benchmark suite.
+
 ## By the numbers — tokens, time, accuracy
 
 Measured from this codebase; token figures are chars÷4 estimates, labeled as such.

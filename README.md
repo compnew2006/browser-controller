@@ -162,6 +162,26 @@ They are far better known (thousands of stars each, checked 2026-12-27) and Brow
 - **Accuracy is verified, not assumed**: trusted CDP input (`isTrusted`), value read-back (`VALUE_NOT_SET` when a field rejects text), `INPUT_BLOCKED` when a click never lands, honest `CODE: message` failures, and a succeeded mutation is never replayed after a handoff.
 - **600 calls/minute** measured rate limit (216-page sweep, 0 refusals in 3.9 min); **~3,300 tests / 231 files** in CI; 1 loopback daemon on port 7225; **0 passwords** in agent context.
 
+**Measured head-to-head vs a production agent's live browser tool (2026-12-26).**
+Same three interactive tasks, run in the same real Chrome on the same machine,
+against Muse's live browser tool. Response sizes are characters returned to the
+agent (a token proxy, not a token count); both sides had **0 miss elements**.
+
+| Task | Browser Controller | Muse live browser |
+|---|---|---|
+| Open Library: search + open first result | 4 commands, ~2,451 chars; reached and opened the result, then the site's human-verification stopped it | ~11 steps; succeeded after moving to a cloud browser, redoing steps, ~7 min wait |
+| DemoQA form fill (no submit) | 3 commands, ~987 chars, first-try success | 2 steps, then repeated after the browser move |
+| DemoQA small modal open/read/close | 5 commands, ~1,125 chars, first-try success | 3 steps, then repeated after the browser move |
+
+An earlier extraction measurement the same day: targeted reads returned
+**~800–1,000 chars** where fetching the full page text returned
+**~13,000–14,000 chars** for the same answer. Credit where due: the agent's
+tool cleared the human-verification by moving to its cloud browser — an escape
+hatch Browser Controller deliberately does not have, because it never leaves
+your browser. For work inside your own signed-in tabs, the measured cost per
+task was lower here; for public sites with bot checks, the cloud fallback wins.
+Method and caveats: [docs/comparison.md](docs/comparison.md#measured-head-to-head-2026-12-26).
+
 Born from watching a production agent browse from *outside* (cloud browser, fresh profile, re-login everywhere) and porting its careful behaviors — prepare-before-click, username check, ask-don't-guess panels, visible cursor, takeover handoff — into the browser you already use. Detail: [docs/comparison.md](docs/comparison.md#born-from-watching-an-agent-browse).
 
 ## Quick Start
