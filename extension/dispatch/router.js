@@ -1,8 +1,7 @@
 /**
  * Tool router (extracted from background.js): routes daemon WS messages to
- * handlers through the per-tab mutex + lock layer, and owns in-flight abort
- * controllers. The handler registry is a module-level constant — the old
- * dispatch() rebuilt the tool map on every call.
+ * handlers through the per-tab mutex + lock layer, owns in-flight abort
+ * controllers, and keeps the handler registry module-level.
  */
 import { runOnTab as runOnTabLib, tabLockedMessage, CONTROL_LINGER_MS } from '../lib/tab-concurrency.js';
 import {
@@ -14,6 +13,7 @@ import {
   showLockShield, hideLockShield, discardLockShieldState, agentCursorEnabled, agentMouseMovementLockEnabled, clearAgentCursor,
   hasTaskLockShield, lingerLockShield, retainTaskLockShield, setTaskCursorEnabled, beginTaskCursorCall, endTaskCursorCall,
 } from '../lib/overlay.js';
+import { shieldRefusalMessage, shieldUnavailableMessage } from '../lib/shield-failure.js';
 import {
   releaseTaskLockShields, releaseTaskLockShieldsForSession, taskShieldOwners,
 } from '../lib/task-locks.js';
@@ -499,10 +499,19 @@ export async function handleMessage(msg) {
         // to a generic label for anonymous direct-WS callers.
         // A disabled movement lock keeps the historical best-effort shield. When
         // the user enabled it, the action must not run unless the shield is active.
+        let shieldFailure = null;
         if (canDrawShield(tabId)) {
           const showCursor = !!(await overlayStep(agentCursorEnabled(tabId)));
           shieldPromise = showLockShield(tabId, agentName ? `agent ${agentName} controlling the tab` : 'agent controlling the tab', showCursor, movementLockEnabled === true, { sessionId, agentName, taskId });
-          shieldInstalled = (await overlayStep(shieldPromise)) === true;
+          // Distinguish a slow injection from a refused one: the bare
+          // overlayStep timeout used to read as an unexplained failure.
+          const outcome = await Promise.race([
+            shieldPromise.then((v) => ({ v }), (e) => ({ e })),
+            new Promise((r) => setTimeout(() => r({ timeout: true }), OVERLAY_MS)),
+          ]);
+          shieldInstalled = outcome.v === true;
+          if (outcome.timeout) shieldFailure = `shield injection did not answer within ${OVERLAY_MS}ms (page busy, frozen, or still loading)`;
+          else if (outcome.e) shieldFailure = outcome.e?.message || String(outcome.e);
           if (shieldInstalled && movementLockEnabled === true && taskId && sessionId) {
             shieldInstalled = retainTaskLockShield(tabId, sessionId, taskId);
           }
@@ -511,6 +520,8 @@ export async function handleMessage(msg) {
             // once its promise settles so it cannot outlive this call.
             void shieldPromise.then((installed) => installed && hideLockShield(tabId)).catch(() => {});
           }
+        } else {
+          shieldFailure = wedgedTabs.has(tabId) ? 'the tab is wedged/frozen, so no shield can be drawn on it' : 'a JavaScript dialog is open on the tab, so no shield can be drawn yet';
         }
         try {
           // A takeover during the shield step refuses the call not-started,
@@ -519,10 +530,10 @@ export async function handleMessage(msg) {
           const refusedNow = gateRefusal(tabId, tool, p, sessionId, { taskId, grant: tabLocks.grantOf(tabId) });
           if (refusedNow) throw refusedNow;
           if (movementLockEnabled === null) {
-            throw new Error('MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not read the extension setting, so the tab was left untouched.');
+            throw new Error('MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not read the mouse-movement lock setting, so the tab was left untouched. Fix: reload the Browser Controller extension in this profile (chrome://extensions), then retry.');
           }
           if (movementLockEnabled && !shieldInstalled) {
-            throw new Error('MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not install the input shield, so the tool action was not sent.');
+            throw new Error(shieldFailure ? shieldRefusalMessage(shieldFailure) : shieldUnavailableMessage(tabId));
           }
           // The shield step above can take a while: check again before the handler sends anything.
           if (controller.signal.aborted) throw cancelledError();
