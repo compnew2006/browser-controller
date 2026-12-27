@@ -205,6 +205,29 @@ describe('trusted input (CDP)', () => {
     expect(inputs().filter((c) => c.params.type === 'mousePressed').map((c) => c.params.clickCount)).toEqual([1, 2]);
   });
 
+  // A canvas app (Google Remote Desktop) reads event.buttons, not the click:
+  // CDP defaults the buttons bitmask to 0, so a press sent without it reaches
+  // the page as pointerdown with buttons: 0 — nothing held — and is ignored.
+  it('click: the press carries the buttons bitmask a real mouse reports, the move and release carry none', async () => {
+    for (const [button, mask] of [['left', 1], ['right', 2], ['middle', 4]] as const) {
+      cdp.length = 0;
+      pageResults.push({ success: true, x: 100, y: 40, visible: true, focused: false });
+      await handleClick({ tabId: 5, target: '#go', button });
+      expect(inputs().map((c) => [c.params.type, c.params.buttons])).toEqual([
+        ['mouseMoved', 0], ['mousePressed', mask], ['mouseReleased', 0],
+      ]);
+    }
+  });
+
+  it('click: the button stays down for a human-scale hold before it is released', async () => {
+    const sent: Array<{ type: string; at: number }> = [];
+    const send = async (_method: string, params: Record<string, unknown>) => { sent.push({ type: String(params.type), at: Date.now() }); };
+    await ti.cdpClickAt(send, 10, 10);
+    const press = sent.find((s) => s.type === 'mousePressed')!;
+    const release = sent.find((s) => s.type === 'mouseReleased')!;
+    expect(release.at - press.at).toBeGreaterThanOrEqual(12);
+  });
+
   it('reports only acknowledged click presses to the activity recorder', async () => {
     pageResults.push({ success: true, x: 1, y: 2, visible: true });
     const observed: Array<{ method: string; params: Record<string, unknown>; status: string }> = [];

@@ -23,11 +23,22 @@ import { printGuard } from './print-guard.js';
 export { modifierBits, keyDefinition, cdpKeyPress } from './keys.js';
 export { releaseShield, inputBlockedError };
 
+/** The CDP `buttons` bitmask of one mouse button (left=1, right=2, middle=4). */
+export const buttonMask = (button) => ({ left: 1, right: 2, middle: 4 })[button] ?? 0;
+
+// One frame: a press released in the same tick can be coalesced away by a
+// canvas app forwarding the gesture on its next frame (a remote desktop).
+export const PRESS_HOLD_MS = 16;
+
 export async function cdpClickAt(send, x, y, { button = 'left', clickCount = 1, modifiers = 0 } = {}) {
-  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers });
+  // Every dispatch carries the `buttons` bitmask of what is held: CDP defaults
+  // it to 0, so a press without it is pointerdown with buttons: 0 — nothing
+  // held — which canvas apps reading event.buttons (Remote Desktop) ignore.
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: 0, modifiers });
   for (let n = 1; n <= clickCount; n++) {
-    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: n, modifiers });
-    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: n, modifiers });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons: buttonMask(button), clickCount: n, modifiers });
+    await sleep(PRESS_HOLD_MS);
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: n, modifiers });
   }
 }
 

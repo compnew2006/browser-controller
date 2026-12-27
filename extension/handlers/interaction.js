@@ -10,7 +10,7 @@
 import { resolveTab } from '../lib/page-exec.js';
 import { getOpenDialog } from '../lib/cdp-session.js';
 import { parseTarget, targetLabel } from '../lib/target.js';
-import { requireSender, locateTarget, locatePointer, glideTo, stablePoint, expectedFingerprint, focusByClick, selectFocused, releaseShield, cdpClickAt, cdpKeyPress, keyDefinition, modifierBits, cursorTo, assertInputReady, inputSession, dialogSummary, inputBlockedError } from '../lib/trusted-input.js';
+import { requireSender, locateTarget, locatePointer, glideTo, stablePoint, expectedFingerprint, focusByClick, selectFocused, releaseShield, cdpClickAt, buttonMask, cdpKeyPress, keyDefinition, modifierBits, cursorTo, assertInputReady, inputSession, dialogSummary, inputBlockedError } from '../lib/trusted-input.js';
 import { sleep } from '../lib/timing.js';
 import { reboundNote } from '../lib/ref-errors.js';
 import { clearSelection, withFrames, interceptDrags } from '../lib/drag-input.js';
@@ -253,7 +253,7 @@ async function hoverTo(tabId, input, target, mode = 'fast', activityContext, bri
     }
     let after = {};
     try {
-      await withFrames(tabId, input.raw, () => input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: loc.x, y: loc.y }));
+      await withFrames(tabId, input.raw, () => input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: loc.x, y: loc.y, buttons: 0 }));
     } finally {
       if (!input.blocked) after = await releaseShield(tabId);
     }
@@ -340,12 +340,12 @@ async function dragBetween(tabId, input, from, to, mode = 'fast', activityContex
   try {
     try {
       await withFrames(tabId, input.raw, async (keepFrames) => {
-        await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y });
-        pressed = await input.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', clickCount: 1 });
+        await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y, buttons: 0 });
+        pressed = await input.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', buttons: buttonMask('left'), clickCount: 1 });
         // The first move of the gesture stays on the pressed element.
         if (inside && !input.blocked) {
           at = inside;
-          await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y, button: 'left' });
+          await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y, button: 'left', buttons: buttonMask('left') });
         }
         // The agent cursor (when shown) glides to the drop point. The glide is
         // cosmetic: the real moves go out without waiting for it.
@@ -356,7 +356,7 @@ async function dragBetween(tabId, input, from, to, mode = 'fast', activityContex
           if (html5) {
             await dragEvent('dragOver', at);
           } else {
-            await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y, button: 'left' });
+            await input.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y, button: 'left', buttons: buttonMask('left') });
             if (drag.data) { html5 = true; await dragEvent('dragEnter', at); }
           }
           // A move that waits for a frame is a tab that stopped drawing its own:
@@ -369,14 +369,14 @@ async function dragBetween(tabId, input, from, to, mode = 'fast', activityContex
         if (!html5 && !input.blocked && await drag.started()) { html5 = true; await dragEvent('dragEnter', b); }
         releasing = true;
         if (html5) await dragEvent('drop', b);
-        else await input.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', clickCount: 1 });
+        else await input.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', buttons: 0, clickCount: 1 });
       });
     } catch (err) {
       // A failed drag must not leave the button down (or an HTML5 drag open): end it where the press is now.
       if (pressed && !releasing && err?.code !== 'TAB_WEDGED') {
         const end = html5
           ? input.send('Input.dispatchDragEvent', { type: 'cancel', x: at.x, y: at.y, data: drag.data })
-          : input.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+          : input.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', buttons: 0, clickCount: 1 });
         await end.catch(() => {});
       }
       throw err;

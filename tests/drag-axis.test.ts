@@ -130,6 +130,18 @@ describe('the direction of a drag: the gesture starts inside the pressed element
     expect(inside(src, press?.params.x ?? 0, press?.params.y ?? 0)).toBe(true);
   });
 
+  it('every event of the gesture reports the held button in the buttons bitmask', async () => {
+    boxAt('src', 10, 10, 100, 40);
+    boxAt('drop', 200, 200, 100, 40);
+    await handleClick({ tabId: 5, target: '#src', dragTo: '#drop' });
+    // CDP defaults buttons to 0: without the mask the page sees a press with
+    // nothing held and moves that contradict it (canvas apps ignore both).
+    for (const e of gesture()) {
+      expect(e.params.buttons).toBe(e.params.type === 'mouseReleased' ? 0 : 1);
+    }
+    expect(mouseEvents()[0].params).toMatchObject({ type: 'mouseMoved', buttons: 0 });
+  });
+
   it('a drag from a point starts the gesture inside the element under that point', async () => {
     const handle = boxAt('handle', 158, 158, 16, 16);
     boxAt('drop', 400, 400, 100, 40);
