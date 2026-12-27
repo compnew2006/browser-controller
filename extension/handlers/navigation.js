@@ -7,7 +7,7 @@
 import { resolveTab, safeExec, replaceFrozenTab } from '../lib/page-exec.js';
 import { sessionAgentNames } from '../lib/state.js';
 import { lockTabUi } from '../lib/lock-ops.js';
-import { ensureTaskLockShield } from '../lib/overlay.js';
+import { ensureTaskLockShield, shieldUnavailableMessage } from '../lib/overlay.js';
 import { isHashOnlyChange, normalizeNavigationUrl } from '../utils/navigation.js';
 import { watchMainFrame } from '../lib/main-frame.js';
 import { handleSnapshot } from './inspection.js';
@@ -440,7 +440,7 @@ async function navigateTab(params, sessionId, signal, state, activityContext, ag
     const shielded = await ensureTaskLockShield(tab.id, sessionId, taskId, label);
     if (!shielded) {
       await chrome.tabs.remove(tab.id).catch(() => {});
-      throw new Error('MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not install the task input shield before navigation, so the task did not continue.');
+      throw new Error(shieldUnavailableMessage(tab.id, 'the task input shield before navigation', 'the task did not continue'));
     }
   }
   const before = tab.url;

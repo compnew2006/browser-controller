@@ -29,6 +29,29 @@ export const AGENT_MOUSE_MOVEMENT_LOCK_KEY = 'agentMouseMovementLock';
 
 const activeShields = new Map();
 const activeShieldAliases = new Map();
+// Why the last shield install on a tab failed, in Chrome's own words. The
+// movement lock fails closed, so this reason is the only diagnosis the
+// caller gets; swallowing it left a bare MOUSE_MOVEMENT_LOCK_UNAVAILABLE.
+const shieldInstallFailures = new Map();
+
+export function shieldInstallFailure(tabId) {
+  return shieldInstallFailures.get(resolveShieldTabId(tabId)) ?? shieldInstallFailures.get(tabId) ?? null;
+}
+
+function noteShieldFailure(tabId, reason) {
+  shieldInstallFailures.set(tabId, String(reason || 'unknown error'));
+}
+
+/** The fail-closed refusal, with the recorded cause and the actionable fixes. */
+export function shieldUnavailableMessage(tabId, what = 'the input shield', consequence = 'the tool action was not sent') {
+  const reason = shieldInstallFailure(tabId);
+  return `MOUSE_MOVEMENT_LOCK_UNAVAILABLE: could not install ${what}`
+    + (reason ? ` (${reason})` : '')
+    + `, so ${consequence}. The mouse-movement lock is on in this Chrome profile and refuses to run unshielded. `
+    + 'Fix: reload the Browser Controller extension in this profile (chrome://extensions), '
+    + 'grant it site access if Chrome withheld it, use a regular web tab (protected pages such as chrome:// or the Web Store cannot take a shield), '
+    + 'or turn the mouse-movement lock off in the extension settings.';
+}
 
 function resolveShieldTabId(tabId) {
   return activeShieldAliases.get(tabId) ?? tabId;
@@ -52,7 +75,8 @@ export async function ensureTaskLockShield(tabId, sessionId, taskId, label) {
   let enabled;
   try {
     enabled = await agentMouseMovementLockEnabled();
-  } catch {
+  } catch (err) {
+    noteShieldFailure(tabId, `could not read the mouse-movement lock setting: ${err?.message || err}`);
     return false;
   }
   if (!enabled) {
@@ -331,9 +355,15 @@ async function injectLockShield(tabId, options, frameId = null, expiresAt = null
       },
       args: [options.label, options.keepCursor, options.blockMouseMovement, ...(expiresAt ? [expiresAt] : [])],
     });
-    return Array.isArray(results) && results.some(({ result }) => result !== false);
-  } catch {
-    return false; // protected page / closed tab — caller decides how to report
+    const installed = Array.isArray(results) && results.some(({ result }) => result !== false);
+    if (installed) shieldInstallFailures.delete(tabId);
+    else noteShieldFailure(tabId, 'script injection ran but no frame accepted the shield (protected page, or the document was replaced)');
+    return installed;
+  } catch (err) {
+    // Protected page / closed tab / withheld site access: keep Chrome's
+    // message so the refusal can name the cause instead of guessing.
+    noteShieldFailure(tabId, err?.message || String(err));
+    return false;
   }
 }
 
@@ -341,7 +371,10 @@ export async function showLockShield(tabId, label, keepCursor = false, movementL
   // While the user holds control the agent shield must not come back over
   // them; only the Done restore (restoring) may reinstall it. The router
   // gate that refuses the call itself is Task 3.
-  if (!restoring && userControlPhaseFor(tabId) && userControlPhaseFor(tabId) !== 'agent') return false;
+  if (!restoring && userControlPhaseFor(tabId) && userControlPhaseFor(tabId) !== 'agent') {
+    noteShieldFailure(tabId, `the user holds control of this tab (phase: ${userControlPhaseFor(tabId)})`);
+    return false;
+  }
   const options = {
     label: label ?? null,
     keepCursor: keepCursor === true,

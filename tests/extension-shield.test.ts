@@ -495,6 +495,11 @@ describe('pinning a tab draws no frame (the frame is shown only during a tool ca
 
     expect(sent.find((f) => f.id === 'no-shield')).toMatchObject({ success: false });
     expect(sent.find((f) => f.id === 'no-shield')?.error).toContain('MOUSE_MOVEMENT_LOCK_UNAVAILABLE');
+    // The refusal names Chrome's actual injection error and the actionable
+    // fixes, not a bare code (field report: profile with the lock on).
+    expect(sent.find((f) => f.id === 'no-shield')?.error).toContain('cannot inject shield');
+    expect(sent.find((f) => f.id === 'no-shield')?.error).toContain('chrome://extensions');
+    expect(sent.find((f) => f.id === 'no-shield')?.error).toContain('turn the mouse-movement lock off');
   });
 
   it('does not execute a command when the movement-lock setting cannot be read', async () => {
