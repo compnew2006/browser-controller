@@ -12,6 +12,7 @@
     "prebuild": "node scripts/clean-dist.mjs",
     "build": "tsc -p mcp-server/tsconfig.json && npm run tools:gen && tsc -p mcp-server/tsconfig.json",
     "prepack": "npm run build",
+    "prepare": "npm run build",
     "tools:gen": "node scripts/generate-tool-names.mjs --out mcp-server/src/protocol/tool-names.ts && node scripts/generate-extension-contract.mjs",
     "dev": "tsc -p mcp-server/tsconfig.json --watch",
     "start": "node mcp-server/dist/index.js",

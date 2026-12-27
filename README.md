@@ -186,12 +186,13 @@ Born from watching a production agent browse from *outside* (cloud browser, fres
 
 ## Quick Start
 
-Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. Install the MCP server from npm (the extension still loads unpacked — not on the Chrome Web Store yet):
+Node.js 22.18+/24.11+/26+ and Chrome/Chromium/Edge. No npm account needed — install straight from GitHub with `npx` (the extension still loads unpacked — not on the Chrome Web Store yet):
 
 ```bash
-npm install -g @compnew2006/browser-controller
-browser-controller setup   # prints the extension folder + pairing steps
+npx -y github:compnew2006/browser-controller setup   # prints the extension folder + pairing steps
 ```
+
+The scoped npm package `@compnew2006/browser-controller` follows once the maintainer's npm account is set up; until then the GitHub path above is the supported install.
 
 Or from source: `git clone https://github.com/compnew2006/browser-controller.git`, then `npm install && npm run build && npm run setup:pairing`.
 
@@ -203,7 +204,7 @@ Or from source: `git clone https://github.com/compnew2006/browser-controller.git
   "mcpServers": {
     "browser-controller": {
       "command": "npx",
-      "args": ["-y", "@compnew2006/browser-controller"]
+      "args": ["-y", "github:compnew2006/browser-controller"]
     }
   }
 }

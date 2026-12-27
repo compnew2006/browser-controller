@@ -8,12 +8,13 @@ Two parts: the **MCP server** (runs on your machine, talks to your AI agent) and
 
 ### 1. Install the MCP server
 
-From npm (recommended — a global install keeps the extension folder in a stable place):
+Straight from GitHub with `npx` — no npm account needed:
 
 ```bash
-npm install -g @compnew2006/browser-controller
-browser-controller setup   # prints the extension folder + pairing steps
+npx -y github:compnew2006/browser-controller setup   # prints the extension folder + pairing steps
 ```
+
+The scoped npm package `@compnew2006/browser-controller` follows once the maintainer's npm account is set up; until then the GitHub path above is the supported install.
 
 Or from source:
 
@@ -41,7 +42,7 @@ Cursor: Settings → MCP → "Add new MCP server". Claude Desktop: edit `claude_
   "mcpServers": {
     "browser-controller": {
       "command": "npx",
-      "args": ["-y", "@compnew2006/browser-controller"]
+      "args": ["-y", "github:compnew2006/browser-controller"]
     }
   }
 }
@@ -61,7 +62,7 @@ By default the daemon names each connection after its parent IDE ("Cursor", "Cla
       "command": "npx",
       "args": [
         "-y",
-        "@compnew2006/browser-controller",
+        "github:compnew2006/browser-controller",
         "--agent",
         "My Project Agent"
       ]
@@ -79,7 +80,7 @@ The name appears in the popup's **Connected Agents** list. (You can also set the
 Run this once, from the same install you loaded the extension from:
 
 ```bash
-browser-controller setup --pairing   # npm install
+npx -y github:compnew2006/browser-controller setup --pairing   # npx install
 npm run setup:pairing               # source checkout, from the repo root
 ```
 

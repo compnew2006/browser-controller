@@ -37,11 +37,11 @@ Full per-tool reference (parameters, behavior, timeouts): docs/tool-reference.md
 
 ## Install
 
-From source - this project is not published to npm (the npm package named "browser-controller" is an unrelated project) or the Chrome Web Store:
+Straight from GitHub with npx - no npm account needed (the npm package named "browser-controller" is an unrelated project; the scoped @compnew2006/browser-controller follows once the maintainer's npm account is set up). Not on the Chrome Web Store:
 
-1. git clone https://github.com/compnew2006/browser-controller.git, then npm install and npm run build
-2. MCP client config: command "node", args ["/absolute/path/to/browser-controller/mcp-server/dist/index.js"]
-3. Chrome extension: Load unpacked from the extension/ directory, run npm run setup:pairing once, then reload the extension - it pairs itself with the daemon (manual fallback: paste the enrollment secret from ~/.browser-controller/enrollment.json into the popup) - see docs/getting-started.md
+1. npx -y github:compnew2006/browser-controller setup (prints the extension folder + pairing steps)
+2. MCP client config: command "npx", args ["-y", "github:compnew2006/browser-controller"]
+3. Chrome extension: Load unpacked from the extension folder setup prints, run npx -y github:compnew2006/browser-controller setup --pairing once, then reload the extension - it pairs itself with the daemon - see docs/getting-started.md
 
 ## Links
 

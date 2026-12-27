@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Account-free `npx` install straight from GitHub: `npx -y github:compnew2006/browser-controller setup`. A `prepare` script builds `mcp-server/dist/` during the git install, so the `browser-controller` bin exists without a prior clone/build and without an npm account. The scoped npm package `@compnew2006/browser-controller` follows once the maintainer's npm account is set up.
+
 ## 3.5.1
 
 Run `npm run build`, reload the extension at `chrome://extensions` and restart the daemon after updating.
