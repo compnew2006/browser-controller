@@ -1,9 +1,19 @@
 # Changelog
 
-## Unreleased
+## 3.5.2
+
+Run `npm run build`, reload the extension at `chrome://extensions` and restart the daemon after updating.
 
 ### Added
 - Account-free `npx` install straight from GitHub: `npx -y github:compnew2006/browser-controller setup`. A `prepare` script builds `mcp-server/dist/` during the git install, so the `browser-controller` bin exists without a prior clone/build and without an npm account. The scoped npm package `@compnew2006/browser-controller` follows once the maintainer's npm account is set up.
+- Scoped npm packaging (`@compnew2006/browser-controller`), MCP Registry identity (`io.github.compnew2006/browser-controller`) and a `setup` command that prints the extension path and pairing steps; a GitHub Actions workflow publishes to npm on release once the maintainer adds the `NPM_TOKEN` secret.
+- Project website on GitHub Pages with a short selling README, a real demo GIF of agent verification and user handoff, the full reference split into `docs/`, a dated comparison with engineering numbers (tokens/time/accuracy), and a measured head-to-head against Muse's live browser.
+
+### Fixed
+- Human-scale mouse gesture for canvas remote desktops (Chrome Remote Desktop and similar): trusted clicks carry the buttons bitmask and a one-frame hold, and the gesture moves at a scale canvas consoles accept.
+- The input shield names its cause and fix when it cannot install, and a bare shield refusal now names a stale extension build as the likely cause instead of failing unexplained.
+- `drive` flushes large results before exit instead of truncating at the pipe buffer.
+- Task answer-bridge tests wait for the persisted done state instead of reading it racily (CI flake).
 
 ## 3.5.1
 

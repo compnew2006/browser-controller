@@ -6,12 +6,12 @@
     "url": "https://github.com/compnew2006/browser-controller",
     "source": "github"
   },
-  "version": "3.5.1",
+  "version": "3.5.2",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@compnew2006/browser-controller",
-      "version": "3.5.1",
+      "version": "3.5.2",
       "transport": {
         "type": "stdio"
       }
