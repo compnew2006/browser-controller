@@ -2,7 +2,7 @@
 
 ## Status and roadmap
 
-Browser Controller is at **3.5.1** and actively developed. The tool inventory (28 tools), the tab-first model, and the user-control handoff are the current contract; the protocol refuses pre-3.0 peers with an actionable error instead of failing mysteriously. Next directions are driven by issues — mutating task plans on top of the verified task machinery are the known frontier, stated here so nobody buys the roadmap as a feature.
+Browser Controller is at **3.5.2** and actively developed. The tool inventory (28 tools), the tab-first model, and the user-control handoff are the current contract; the protocol refuses pre-3.0 peers with an actionable error instead of failing mysteriously. Next directions are driven by issues — mutating task plans on top of the verified task machinery are the known frontier, stated here so nobody buys the roadmap as a feature.
 
 Known gaps, stated plainly: installation is from source (no Chrome Web Store or npm package yet), cross-origin iframes are not readable, and an idle MCP client cannot be woken on **Done** — agents wait explicitly. Issues and proposals are welcome; open an issue first for larger changes so the design conversation happens before the code.
 
