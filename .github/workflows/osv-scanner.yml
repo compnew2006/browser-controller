@@ -1,0 +1,45 @@
+name: OSV-Scanner
+
+# Report-only dependency vulnerability scan (owner decision 2027-01-02):
+# findings go to Security > Code Scanning via SARIF and never fail a check.
+# Complements the blocking `npm audit` gate in ci.yml with the broader
+# OSV.dev database and a weekly scan that runs even without pushes.
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+  schedule:
+    - cron: "12 12 * * 1"
+  workflow_dispatch:
+
+permissions: read-all
+
+jobs:
+  scan-scheduled:
+    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    permissions:
+      actions: read
+      security-events: write
+      contents: read
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@349feacd90023a148735a5b92b3096cc47e6e9f8" # v2.8.1
+    with:
+      fail-on-vuln: false
+      scan-args: |-
+        --include-git-root
+        -r
+        ./
+  scan-pr:
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      actions: read
+      security-events: write
+      contents: read
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@349feacd90023a148735a5b92b3096cc47e6e9f8" # v2.8.1
+    with:
+      fail-on-vuln: false
+      scan-args: |-
+        --include-git-root
+        -r
+        ./
