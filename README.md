@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="https://cdn.jsdelivr.net/gh/compnew2006/browser-controller@51be0c2338b3ade9ebef1587b872cfa03dc45701/assets/logo.png" alt="Browser Controller" width="100" height="100" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+    <img src="assets/wordmark-light.svg" alt="Browser Controller" width="560">
+  </picture>
 </p>
-
-<h1 align="center">Browser Controller</h1>
 
 <p align="center">
   <strong>Your AI agent wrote the code. Now let it verify the fix — in your real browser.</strong>
@@ -14,29 +16,29 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/compnew2006/browser-controller/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/compnew2006/browser-controller/ci.yml?branch=main&label=CI&style=flat-square" alt="CI" /></a>
-  <a href="https://github.com/compnew2006/browser-controller/releases"><img src="https://img.shields.io/badge/version-3.5.2-blue?style=flat-square" alt="v3.5.2" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow?style=flat-square" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/node-22.18%2B%20%7C%2024.11%2B%20%7C%2026%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node 22.18+, 24.11+, or 26+" />
-  <img src="https://img.shields.io/badge/TypeScript-strict-blue?style=flat-square" alt="TypeScript strict" />
-  <img src="https://img.shields.io/badge/MCP-28%20tools-6f42c1?style=flat-square" alt="28 MCP tools" />
+  <a href="https://github.com/compnew2006/browser-controller"><img src="https://img.shields.io/github/stars/compnew2006/browser-controller?style=flat&labelColor=1a1b27&color=667eea&logo=github" alt="GitHub stars" /></a>
+  <a href="https://github.com/compnew2006/browser-controller/releases"><img src="https://img.shields.io/badge/version-3.5.2-667eea?style=flat&labelColor=1a1b27" alt="v3.5.2" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-764ba2?style=flat&labelColor=1a1b27" alt="License: MIT" /></a>
+  <a href="https://github.com/compnew2006/browser-controller/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/compnew2006/browser-controller/ci.yml?branch=main&label=CI&style=flat&labelColor=1a1b27" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/node-22.18%2B%20%7C%2024.11%2B%20%7C%2026%2B-339933?style=flat&labelColor=1a1b27&logo=nodedotjs&logoColor=white" alt="Node 22.18+, 24.11+, or 26+" />
+  <img src="https://img.shields.io/badge/MCP-28%20tools-6f42c1?style=flat&labelColor=1a1b27" alt="28 MCP tools" />
   <a href="https://glama.ai/mcp/servers/compnew2006/browser-controller"><img src="https://glama.ai/mcp/servers/compnew2006/browser-controller/badges/score.svg" alt="Browser Controller MCP server on Glama" /></a>
 </p>
 
 <p align="center">
-  <a href="#quick-start"><strong>Quick Start</strong></a> ·
-  <a href="#see-it-in-action">See it in action</a> ·
-  <a href="#why-not-a-headless-browser">Why not headless?</a> ·
   <a href="https://compnew2006.github.io/browser-controller/"><strong>Website</strong></a> ·
-  <a href="docs/tool-reference.md">Tool reference</a> ·
-  <a href="docs/security-model.md">Security model</a> ·
-  <a href="docs/faq.md">FAQ</a>
+  <a href="docs/getting-started.md"><strong>Getting Started</strong></a> ·
+  <a href="#quick-start"><strong>Quick Start</strong></a> ·
+  <a href="docs/comparison.md"><strong>Comparison</strong></a> ·
+  <a href="docs/tool-reference.md"><strong>Tool Reference</strong></a> ·
+  <a href="docs/security-model.md"><strong>Security</strong></a> ·
+  <a href="CHANGELOG.md"><strong>Changelog</strong></a>
 </p>
 
 ---
 
 
-<p align="center"><img src="assets/demo.gif" alt="Demo: an AI agent verifies its own fix in a real logged-in Chrome tab, the user takes control for a 2FA code, presses Done, and the agent resumes" width="880" /></p>
+<p align="center"><a href="https://compnew2006.github.io/browser-controller/"><img src="assets/demo.gif" alt="Demo: an AI agent verifies its own fix in a real logged-in Chrome tab, the user takes control for a 2FA code, presses Done, and the agent resumes" width="100%" /></a></p>
 
 ---
 ## The problem
@@ -227,6 +229,24 @@ With *Block manual page input during agent control* on, clicking an empty area o
 - [Task layer](docs/task-layer.md) · [Security model](docs/security-model.md) · [Configuration & timeouts](docs/configuration.md)
 - [Architecture](docs/architecture.md) · [Development](docs/development.md) · [FAQ](docs/faq.md)
 - [ESXi console field guide](docs/esxi-vm-console-automation.md) · [Changelog](CHANGELOG.md)
+
+## Community
+
+Questions, bug reports, and ideas are welcome — please open an issue before larger changes so the design can be discussed first. Security reports go through [SECURITY.md](SECURITY.md), never a public issue.
+
+- 🐛 [Report a bug](https://github.com/compnew2006/browser-controller/issues/new)
+- 💡 [Request a feature](https://github.com/compnew2006/browser-controller/issues/new)
+- ⭐ Star the repo if Browser Controller saves you an alt-tab — it genuinely helps other agent builders find it.
+
+<p align="center">
+  <a href="https://github.com/compnew2006/browser-controller/graphs/contributors">
+    <img src="https://contrib-circles.vercel.app/compnew2006/browser-controller?padding=16&borders=none&transparent=true" alt="Browser Controller contributors" />
+  </a>
+</p>
+
+## Credit
+
+README layout inspired by [React Bits](https://github.com/DavidHDev/react-bits). The browsing behaviors ported here — prepare-before-click, username check, ask-don't-guess, visible cursor, takeover handoff — were learned from watching a production agent browse; see [the comparison notes](docs/comparison.md#born-from-watching-an-agent-browse).
 
 ## License
 
