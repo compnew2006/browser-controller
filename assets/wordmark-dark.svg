@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 150" width="720" height="150" role="img" aria-label="Browser Controller">
+  <defs>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#667eea"/>
+      <stop offset="1" stop-color="#764ba2"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="18" width="114" height="114" rx="26" fill="#0b0b12"/>
+  <rect x="6" y="18" width="114" height="114" rx="26" fill="none" stroke="#2a2a3d" stroke-width="2"/>
+  <circle cx="34" cy="44" r="7" fill="#ff5f57"/>
+  <circle cx="58" cy="44" r="7" fill="#febc2e"/>
+  <circle cx="82" cy="44" r="7" fill="#28c840"/>
+  <rect x="26" y="66" width="74" height="9" rx="4.5" fill="#c7ceff"/>
+  <rect x="26" y="84" width="56" height="9" rx="4.5" fill="#c7ceff"/>
+  <rect x="26" y="102" width="64" height="9" rx="4.5" fill="#8f9bf5"/>
+  <path d="M78 92 L104 122 L92 124 L99 140 L90 144 L83 128 L73 138 Z" fill="#ffffff" stroke="#0b0b12" stroke-width="2" stroke-linejoin="round"/>
+  <text x="148" y="82" font-family="-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" fill="#ffffff" letter-spacing="-1">Browser Controller</text>
+  <rect x="151" y="98" width="180" height="6" rx="3" fill="url(#accent)"/>
+  <text x="151" y="128" font-family="-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" fill="#a7a7bd">Your agent, in your real browser</text>
+</svg>
